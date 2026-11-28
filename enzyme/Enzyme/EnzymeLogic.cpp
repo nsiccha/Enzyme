@@ -30,6 +30,7 @@
 #include "EnzymeLogic.h"
 #include "ActivityAnalysis.h"
 #include "AdjointGenerator.h"
+#include "CApi.h"
 #include "EnzymeLogic.h"
 #include "TypeAnalysis/TypeAnalysis.h"
 #include "llvm/IR/Constant.h"
@@ -161,6 +162,9 @@ writesOnlyUncapturedLocalOrNoaliasArgMemory(Instruction *I,
     case Intrinsic::lifetime_start:
     case Intrinsic::lifetime_end:
     case Intrinsic::assume:
+#if LLVM_VERSION_MAJOR >= 20
+    case Intrinsic::fake_use:
+#endif
 #if LLVM_VERSION_MAJOR >= 13
     case Intrinsic::experimental_noalias_scope_decl:
 #endif
@@ -7964,6 +7968,9 @@ llvm::Function *EnzymeLogic::CreateNoFree(RequestContext context, Function *F) {
   switch (F->getIntrinsicID()) {
   case Intrinsic::lifetime_start:
   case Intrinsic::lifetime_end:
+#if LLVM_VERSION_MAJOR >= 20
+  case Intrinsic::fake_use:
+#endif
   case Intrinsic::memcpy:
   case Intrinsic::memmove:
   case Intrinsic::memset:
@@ -8087,8 +8094,36 @@ llvm::Function *EnzymeLogic::CreateNoFree(RequestContext context, Function *F) {
   return NewF;
 }
 
+void EnzymeLogic::replaceLocalGlobalShadows(GlobalVariable *Global,
+                                            ArrayRef<Constant *> Shadows) {
+  auto Found = LocalGlobalShadows.find(Global);
+  if (Found == LocalGlobalShadows.end())
+    return;
+  for (LocalGlobalShadow &Local : Found->second) {
+    assert(Local.Lane < Shadows.size() &&
+           "a local shadow lane has no shadow global");
+    // The shadow global accumulates derivatives across functions and calls,
+    // so it must not be zeroed where the local shadow was.
+    if (auto *Init =
+            dyn_cast_or_null<CallInst>(static_cast<Value *>(Local.Init))) {
+      Value *Dest = Init->getArgOperand(0);
+      Init->eraseFromParent();
+      if (auto *Cast = dyn_cast<BitCastInst>(Dest))
+        if (Cast->use_empty())
+          Cast->eraseFromParent();
+    }
+    // The alloca itself is left for later cleanup, since its function may
+    // still be being differentiated.
+    if (auto *Alloca =
+            dyn_cast_or_null<AllocaInst>(static_cast<Value *>(Local.Shadow)))
+      Alloca->replaceAllUsesWith(Shadows[Local.Lane]);
+  }
+  LocalGlobalShadows.erase(Found);
+}
+
 void EnzymeLogic::clear() {
   PPC.clear();
+  LocalGlobalShadows.clear();
   AugmentedCachedFunctions.clear();
   ReverseCachedFunctions.clear();
   NoFreeCachedFunctions.clear();
