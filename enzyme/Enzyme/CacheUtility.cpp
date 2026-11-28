@@ -2419,8 +2419,8 @@ void CacheUtility::storeInstructionInCache(LimitContext ctx,
   StoreInst *storeinst = v.CreateStore(tostore, loc);
 
   // If the value stored doesnt change (per efficient bool cache),
-  // mark it as invariant
-  if (tostore == val) {
+  // mark it as invariant, unless another store may overwrite this slot.
+  if (tostore == val && !OverwrittenCaches.count(cache)) {
     if (ValueInvariantGroups.find(cache) == ValueInvariantGroups.end()) {
       MDNode *invgroup = MDNode::getDistinct(cache->getContext(), {});
       ValueInvariantGroups[cache] = invgroup;
@@ -2602,13 +2602,15 @@ llvm::Value *CacheUtility::loadFromCachePointer(Type *T,
   auto result = BuilderM.CreateLoad(T, cptr);
 
   // Apply requisite invariant, alignment, etc
-  if (ValueInvariantGroups.find(cache) == ValueInvariantGroups.end()) {
-    MDNode *invgroup = MDNode::getDistinct(cache->getContext(), {});
-    ValueInvariantGroups[cache] = invgroup;
-  }
   CacheLookups.insert(result);
-  result->setMetadata(LLVMContext::MD_invariant_group,
-                      ValueInvariantGroups[cache]);
+  if (!OverwrittenCaches.count(cache)) {
+    if (ValueInvariantGroups.find(cache) == ValueInvariantGroups.end()) {
+      MDNode *invgroup = MDNode::getDistinct(cache->getContext(), {});
+      ValueInvariantGroups[cache] = invgroup;
+    }
+    result->setMetadata(LLVMContext::MD_invariant_group,
+                        ValueInvariantGroups[cache]);
+  }
   ConstantInt *byteSizeOfType = ConstantInt::get(
       Type::getInt64Ty(cache->getContext()),
       newFunc->getParent()->getDataLayout().getTypeAllocSizeInBits(

@@ -355,6 +355,12 @@ private:
   std::map<llvm::Value *, llvm::MDNode *> ValueInvariantGroups;
 
 protected:
+  /// Caches of which one slot may be stored more than once, with different
+  /// values, before it is read. A store into such a cache and a load from it
+  /// get no invariant group: the group tells LLVM that every load and store
+  /// through one pointer carries the same value.
+  llvm::SmallPtrSet<llvm::Value *, 4> OverwrittenCaches;
+
   /// A map of values being cached to their underlying allocation/limit context
   std::map<llvm::Value *,
            std::pair<llvm::AssertingVH<llvm::AllocaInst>, LimitContext>>

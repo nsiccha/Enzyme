@@ -10053,6 +10053,31 @@ nofast:;
     }
     assert(targets.size() > 0);
 
+    // Each predecessor stores the index of its target before its terminator,
+    // whether or not it then branches to this block. A predecessor that can
+    // also branch elsewhere may be followed, in the same iteration, by another
+    // predecessor, which stores a different index into the same slot: a block
+    // that either jumps to the merge or goes on to a later arm of it. The slot
+    // then holds several values in turn, and the reverse pass must read the
+    // last one. With an invariant group on these stores LLVM may take the
+    // first one for the value of the slot, and replace the load in the reverse
+    // pass by it once the two addresses are the same value, as in a first
+    // reverse iteration that loop unrolling peels off.
+    for (const auto &pair : storing) {
+      bool onlyBranchesHere = hasTerminator(pair.first);
+      if (onlyBranchesHere)
+        for (BasicBlock *succ : successors(pair.first)) {
+          bool recorded = false;
+          for (const auto &targpair : pair.second)
+            recorded |= is_contained(targpair.second, succ);
+          onlyBranchesHere &= recorded;
+        }
+      if (!onlyBranchesHere) {
+        OverwrittenCaches.insert(cache);
+        break;
+      }
+    }
+
     for (const auto &pair : storing) {
       IRBuilder<> pbuilder(pair.first);
 
