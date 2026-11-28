@@ -78,7 +78,9 @@ exit:                                             ; preds = %end2
 !8 = !{!"any pointer", !4, i64 0}
 !9 = !{!"long", !4, i64 0}
 
-; CHECK: define internal i64 @augmented_subfn(double* nocapture %place, double* nocapture %"place'", i64* nocapture readonly %m_rows)
+; The store after @subfn stores a differentiable value, so it cannot overwrite
+; the constant %m_rows: the reverse pass reloads the row count.
+; CHECK: define internal void @augmented_subfn(double* nocapture %place, double* nocapture %"place'", i64* nocapture readonly %m_rows)
 ; CHECK-NEXT: entry:
 ; CHECK-NEXT:   %rows = load i64, i64* %m_rows, align 8
 ; CHECK-NEXT:   br label %for1
@@ -107,11 +109,12 @@ exit:                                             ; preds = %end2
 ; CHECK-NEXT:   br i1 %cond1, label %exit, label %for1
 
 ; CHECK: exit:                                             ; preds = %end2
-; CHECK-NEXT:   ret i64 %rows
+; CHECK-NEXT:   ret void
 ; CHECK-NEXT: }
 
-; CHECK: define internal void @diffesubfn(double* nocapture %place, double* nocapture %"place'", i64* nocapture readonly %m_rows, i64 %rows)
+; CHECK: define internal void @diffesubfn(double* nocapture %place, double* nocapture %"place'", i64* nocapture readonly %m_rows)
 ; CHECK-NEXT: entry:
+; CHECK-NEXT:   %rows = load i64, i64* %m_rows
 ; CHECK-NEXT:   %[[_unwrap:.+]] = add i64 %rows, -2
 ; CHECK-NEXT:   br label %invertend2
 

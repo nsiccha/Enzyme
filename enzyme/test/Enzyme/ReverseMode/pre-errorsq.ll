@@ -78,20 +78,18 @@ exit:                                             ; preds = %end2
 !8 = !{!"any pointer", !4, i64 0}
 !9 = !{!"long", !4, i64 0}
 
-; CHECK: define internal { i64, double* } @augmented_subfn(double* %place, double* %"place'", i64* %m_rows)
+; The store after @subfn stores a differentiable value, so it cannot overwrite
+; the constant %m_rows: the reverse pass reloads the row count, and the tape
+; holds only the cache of %loaded.
+; CHECK: define internal double* @augmented_subfn(double* %place, double* %"place'", i64* %m_rows)
 ; CHECK-NEXT: entry:
-; CHECK-NEXT:   %0 = alloca { i64, double* }
 ; CHECK-NEXT:   %rows = load i64, i64* %m_rows, align 8
-; CHECK-NEXT:   %1 = getelementptr inbounds { i64, double* }, { i64, double* }* %0, i32 0, i32 0
-; CHECK-NEXT:   store i64 %rows, i64* %1
 ; CHECK-NEXT:   %[[rowsm2:.+]] = add i64 %rows, -2
 ; CHECK-NEXT:   %[[a1:.+]] = add nsw i64 %[[rowsm2]], 1
 ; CHECK-NEXT:   %[[m4:.+]] = mul nuw nsw i64 %[[a1]], 4
 ; CHECK-NEXT:   %mallocsize = mul nuw nsw i64 %[[m4]], 8
 ; CHECK-NEXT:   %malloccall = tail call noalias nonnull i8* @malloc(i64 %mallocsize)
 ; CHECK-NEXT:   %loaded_malloccache = bitcast i8* %malloccall to double*
-; CHECK-NEXT:   %[[loc:.+]] = getelementptr inbounds { i64, double* }, { i64, double* }* %0, i32 0, i32 1
-; CHECK-NEXT:   store double* %loaded_malloccache, double** %[[loc]]
 ; CHECK-NEXT:   br label %for1
 
 ; CHECK: for1:                                             ; preds = %end2, %entry
@@ -122,19 +120,17 @@ exit:                                             ; preds = %end2
 ; CHECK-NEXT:   br i1 %cond1, label %exit, label %for1
 
 ; CHECK: exit:                                             ; preds = %end2
-; CHECK-NEXT:   %[[res:.+]] = load { i64, double* }, { i64, double* }* %0
-; CHECK-NEXT:   ret { i64, double* } %[[res]]
+; CHECK-NEXT:   ret double* %loaded_malloccache
 ; CHECK-NEXT: }
 
-; CHECK: define internal void @diffesubfn(double* %place, double* %"place'", i64* %m_rows, { i64, double* } %tapeArg)
+; CHECK: define internal void @diffesubfn(double* %place, double* %"place'", i64* %m_rows, double* %tapeArg)
 ; CHECK-NEXT: entry:
-; CHECK-NEXT:   %0 = extractvalue { i64, double* } %tapeArg, 1
-; CHECK-NEXT:   %rows = extractvalue { i64, double* } %tapeArg, 0
+; CHECK-NEXT:   %rows = load i64, i64* %m_rows, align 8
 ; CHECK-NEXT:   %[[_unwrap:.+]] = add i64 %rows, -2
 ; CHECK-NEXT:   br label %invertend2
 
 ; CHECK: invertentry:                                      ; preds = %invertfor1
-; CHECK-NEXT:   %[[tofree:.+]] = bitcast double* %0 to i8*
+; CHECK-NEXT:   %[[tofree:.+]] = bitcast double* %tapeArg to i8*
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %[[tofree]])
 ; CHECK-NEXT:   ret void
 
@@ -148,13 +144,12 @@ exit:                                             ; preds = %end2
 
 ; CHECK: invertfor2:                                       ; preds = %invertend2, %incinvertfor2
 ; CHECK-NEXT:   %"iv1'ac.0" = phi i64 [ %[[_unwrap]], %invertend2 ], [ %[[sub:.+]], %incinvertfor2 ]
-; CHECK-DAG:   %[[ruw:.+]] = extractvalue { i64, double* } %tapeArg, 0
-; CHECK-DAG:   %[[_unwrap2:.+]] = add i64 %[[ruw]], -2
-; CHECK-DAG:   %[[_unwrap3:.+]] = add nsw i64 %[[_unwrap2]], 1
-; CHECK-DAG:   %[[ev:.+]] = extractvalue { i64, double* } %tapeArg, 1
-; CHECK-DAG:   %[[mul:.+]] = mul nuw nsw i64 %"iv'ac.0", %[[_unwrap3]]
-; CHECK-DAG:   %[[idx:.+]] = add nuw nsw i64 %"iv1'ac.0", %[[mul]]
-; CHECK-NEXT:   %[[gepidx:.+]] = getelementptr inbounds double, double* %[[ev]], i64 %[[idx]]
+; CHECK-NEXT:   %rows_unwrap = load i64, i64* %m_rows, align 8
+; CHECK-NEXT:   %[[_unwrap2:.+]] = add i64 %rows_unwrap, -2
+; CHECK-NEXT:   %[[_unwrap3:.+]] = add nsw i64 %[[_unwrap2]], 1
+; CHECK-NEXT:   %[[mul:.+]] = mul nuw nsw i64 %"iv'ac.0", %[[_unwrap3]]
+; CHECK-NEXT:   %[[idx:.+]] = add nuw nsw i64 %"iv1'ac.0", %[[mul]]
+; CHECK-NEXT:   %[[gepidx:.+]] = getelementptr inbounds double, double* %tapeArg, i64 %[[idx]]
 ; CHECK-NEXT:   %[[ld:.+]] = load double, double* %[[gepidx]], align 8, !tbaa !2, !invariant.group ![[fda:.+]]
 ; CHECK-NEXT:   %[[m0diffeloaded:.+]] = fmul fast double %[[dadd:.+]], %[[ld]]
 ; CHECK-NEXT:   %[[m1diffeloaded:.+]] = fmul fast double %[[dadd]], %[[ld]]

@@ -656,6 +656,17 @@ static const CallOverwriteInfo *lookupCallWrites(GradientUtils *gutils,
   return &found->second;
 }
 
+/// The write kinds of EnzymeLogic.cpp (SubsequentWriteAny = 1,
+/// SubsequentWritePointers = 2) as callers of this API know them. A write of
+/// differentiable data alone (SubsequentWriteDifferentiable = 4) misses only
+/// memory reached from a constant argument, which a caller cannot tell from
+/// the rest, so it is reported as any write.
+static uint8_t reportedWriteKinds(uint8_t writes) {
+  if (writes & 4)
+    return 1;
+  return writes;
+}
+
 /// The writes that follow the call orig and that its callee cannot see: those
 /// later in orig's function, and those after any call of that function. Such a
 /// write may overwrite memory the callee reads through a pointer it loads, for
@@ -673,7 +684,7 @@ uint8_t EnzymeGradientUtilsGetSubsequentWrites(GradientUtils *gutils,
   auto info = lookupCallWrites(gutils, orig);
   if (!info)
     return 0;
-  *writes = info->subsequentWrites;
+  *writes = reportedWriteKinds(info->subsequentWrites);
   return 1;
 }
 
@@ -689,7 +700,7 @@ int64_t EnzymeGradientUtilsGetSubsequentStores(GradientUtils *gutils,
   auto info = lookupCallWrites(gutils, orig);
   if (!info)
     return -1;
-  *unclassified = info->unclassifiedWrites;
+  *unclassified = reportedWriteKinds(info->unclassifiedWrites);
   if (stores && capacity >= info->stores.size()) {
     for (size_t i = 0; i < info->stores.size(); ++i)
       stores[i] = wrap(static_cast<Value *>(info->stores[i]));

@@ -122,6 +122,12 @@ cl::opt<bool> EnzymeJuliaAddrLoad(
     "enzyme-julia-addr-load", cl::init(false), cl::Hidden,
     cl::desc("Mark all loads resulting in an addr(13)* to be legal to redo"));
 
+cl::opt<bool> EnzymeConstOriginWrites(
+    "enzyme-const-origin-writes", cl::init(true), cl::Hidden,
+    cl::desc("Under static activity, do not count a later write of "
+             "differentiable data alone as overwriting memory reached from a "
+             "constant argument"));
+
 cl::opt<bool> EnzymeAssumeUnknownNoFree(
     "enzyme-assume-unknown-nofree", cl::init(false), cl::Hidden,
     cl::desc("Assume unknown instructions are nofree as needed"));
@@ -207,12 +213,23 @@ writesOnlyUncapturedLocalOrNoaliasArgMemory(Instruction *I,
 // aliasing, and Julia keeps object references only where its garbage
 // collector looks for them, never inside numeric data. Stores of numbers stay
 // Any: Julia may reinterpret floating-point data as integers in place.
+// SubsequentWriteDifferentiable covers writes that store only differentiable
+// floating-point data through differentiable pointers, as activity analysis
+// classifies them under static activity (writesOnlyDifferentiableData). Such a
+// write cannot overwrite memory reached from a constant argument
+// (isConstantOrigin): activity analysis holds every pointer derived from a
+// constant argument, or loaded through one, inactive without searching for
+// stores into it, which is Enzyme's documented contract that a Const argument's
+// memory holds no differentiable values (FAQ, "Activity of temporary
+// storage"). It may overwrite any other memory, as Any does.
 enum : uint8_t {
   SubsequentWriteAny = 1,
   SubsequentWritePointers = 2,
+  SubsequentWriteDifferentiable = 4,
 };
 
-// The kind of subsequent write that I is.
+// The kind of subsequent write that I is, before asking whether it writes
+// only differentiable data.
 static uint8_t subsequentWriteKind(Instruction *I) {
   if (auto SI = dyn_cast<StoreInst>(I))
     if (SI->getValueOperand()->getType()->isPointerTy())
@@ -232,13 +249,19 @@ static bool holdsNoPointers(ConcreteType CT) {
   return CT == BaseType::Integer || CT.isFloat();
 }
 
-// Whether writes may overwrite memory read as values of type read.
-static bool subsequentWritesMayOverwrite(uint8_t writes, ConcreteType read) {
+// Whether writes may overwrite memory read as values of type read. constOrigin
+// says that the memory is reached from a constant argument (isConstantOrigin).
+static bool subsequentWritesMayOverwrite(uint8_t writes, ConcreteType read,
+                                         bool constOrigin) {
   if (writes == 0)
     return false;
   if (writes & SubsequentWriteAny)
     return true;
-  return !holdsNoPointers(read);
+  if ((writes & SubsequentWritePointers) && !holdsNoPointers(read))
+    return true;
+  if ((writes & SubsequentWriteDifferentiable) && !constOrigin)
+    return true;
+  return false;
 }
 
 struct CacheAnalysis {
@@ -261,6 +284,9 @@ struct CacheAnalysis {
   std::map<Value *, bool> seen;
   AllocWrittenBeforeLoadCache allocWrittenBeforeLoad;
   bool omp;
+  // The function's own activity analysis, already run
+  // (forceActiveDetection), or null where none is available.
+  GradientUtils *gutils;
   CacheAnalysis(
       const ValueMap<const CallInst *, SmallPtrSet<const CallInst *, 1>>
           &allocationsWithGuaranteedFree,
@@ -270,13 +296,189 @@ struct CacheAnalysis {
       LoopInfo &OrigLI, DominatorTree &OrigDT, TargetLibraryInfo &TLI,
       const SmallPtrSetImpl<BasicBlock *> &unnecessaryBlocks,
       uint8_t subsequent_calls_may_write,
-      const std::vector<bool> &overwritten_args, DerivativeMode mode, bool omp)
+      const std::vector<bool> &overwritten_args, DerivativeMode mode, bool omp,
+      GradientUtils *gutils = nullptr)
       : allocationsWithGuaranteedFree(allocationsWithGuaranteedFree),
         rematerializableAllocations(rematerializableAllocations), TR(TR),
         AA(AA), oldFunc(oldFunc), SE(SE), OrigLI(OrigLI), OrigDT(OrigDT),
         TLI(TLI), unnecessaryBlocks(unnecessaryBlocks),
         subsequent_calls_may_write(subsequent_calls_may_write),
-        overwritten_args(overwritten_args), mode(mode), omp(omp) {}
+        overwritten_args(overwritten_args), mode(mode), omp(omp),
+        gutils(gutils) {}
+
+  // Whether this function's activity is decided when it is compiled, so that
+  // a constant argument's memory holds no differentiable values. With runtime
+  // activity a pointer may be active statically and constant when it runs.
+  //
+  // A derivative that another derivative differentiates again (a module with
+  // the flag enzyme_no_tape_arena, which Enzyme.jl sets on the inner derivative
+  // of a nested one) keeps its copies as well. Reading a constant argument's
+  // memory again instead of a copy keeps a pointer into that memory in the
+  // tape, and an outer derivative cannot yet differentiate a tape that holds
+  // a pointer to constant memory beside active ones: Forward over Reverse of a
+  // BLAS product with nothing written after it fails that way already.
+  bool staticActivity() const {
+    return EnzymeConstOriginWrites && gutils && !gutils->runtimeActivity &&
+           !oldFunc->getParent()->getModuleFlag("enzyme_no_tape_arena");
+  }
+
+  // Whether V, a pointer, is reached from a constant argument of this function
+  // only: the argument itself, a pointer derived from it or loaded through such
+  // a pointer, or a merge of those. Activity analysis holds every such pointer
+  // inactive by definition, without searching for stores into the memory it
+  // points to (ActivityAnalyzer::isConstantValue, "arg const from orig" and
+  // "inactive from inactive origin").
+  bool isConstantOrigin(Value *V) {
+    if (!staticActivity())
+      return false;
+    SmallPtrSet<Value *, 4> visiting;
+    return isConstantOrigin(V, visiting);
+  }
+  bool isConstantOrigin(Value *V, SmallPtrSetImpl<Value *> &visiting) {
+    V = getBaseObject(V);
+    // A merge that reaches itself again holds what its other incoming values
+    // hold.
+    if (!visiting.insert(V).second)
+      return true;
+    if (auto arg = dyn_cast<Argument>(V))
+      return arg->getParent() == oldFunc && !arg->hasByValAttr() &&
+             arg->getArgNo() < gutils->ArgDiffeTypes.size() &&
+             gutils->ArgDiffeTypes[arg->getArgNo()] == DIFFE_TYPE::CONSTANT;
+    if (auto LI = dyn_cast<LoadInst>(V))
+      return isConstantOrigin(LI->getPointerOperand(), visiting);
+    if (auto EVI = dyn_cast<ExtractValueInst>(V))
+      return isConstantOrigin(EVI->getAggregateOperand(), visiting);
+    if (auto PN = dyn_cast<PHINode>(V)) {
+      for (auto &op : PN->incoming_values())
+        if (!isConstantOrigin(op, visiting))
+          return false;
+      return true;
+    }
+    if (auto SI = dyn_cast<SelectInst>(V))
+      return isConstantOrigin(SI->getTrueValue(), visiting) &&
+             isConstantOrigin(SI->getFalseValue(), visiting);
+    return false;
+  }
+
+  // Whether I, a write that follows a load or a call in this function, stores
+  // only differentiable floating-point data through differentiable pointers
+  // (SubsequentWriteDifferentiable): a store whose value and pointer activity
+  // analysis holds active, or a call that writes such data alone
+  // (calleeStoresOnlyDifferentiableData).
+  std::map<Instruction *, bool> differentiableWrites;
+  bool writesOnlyDifferentiableData(Instruction *I) {
+    if (!staticActivity())
+      return false;
+    auto found = differentiableWrites.find(I);
+    if (found != differentiableWrites.end())
+      return found->second;
+    bool result = false;
+    // An atomic load stronger than unordered counts as a write for LLVM
+    // (Instruction::mayWriteToMemory), as Julia's safepoint poll does, but it
+    // writes nothing.
+    if (isa<LoadInst>(I)) {
+      result = true;
+    } else if (auto SI = dyn_cast<StoreInst>(I)) {
+      result = !SI->isVolatile() &&
+               SI->getValueOperand()->getType()->isFPOrFPVectorTy() &&
+               !gutils->isConstantValue(SI->getValueOperand()) &&
+               !gutils->isConstantValue(SI->getPointerOperand());
+    } else if (auto CB = dyn_cast<CallBase>(I)) {
+      if (!isa<IntrinsicInst>(CB))
+        result = calleeStoresOnlyDifferentiableData(CB);
+    }
+    return differentiableWrites[I] = result;
+  }
+
+  // Whether every store the callee of call makes outside memory it creates
+  // stores floating-point data through a pointer, both of which the callee's
+  // own activity analysis holds active for the activity of the call's
+  // operands, and the callee calls nothing else that writes memory. Such a call
+  // writes only differentiable data, like finish!(z, y) storing exp.(y) into
+  // z: a pointer the callee's activity analysis holds active derives from an
+  // operand this function's activity analysis holds active.
+  bool calleeStoresOnlyDifferentiableData(CallBase *call) {
+    auto F = call->getCalledFunction();
+    if (!F || F->empty() || F->isVarArg() ||
+        F->getCallingConv() != call->getCallingConv() ||
+        F->arg_size() != call->arg_size() || hasSretLikeArgument(call))
+      return false;
+
+    SmallPtrSet<Value *, 4> constants;
+    SmallPtrSet<Value *, 4> actives;
+    for (auto &arg : F->args()) {
+      if (arg.hasByValAttr())
+        return false;
+      if (gutils->isConstantValue(call->getArgOperand(arg.getArgNo())))
+        constants.insert(&arg);
+      else
+        actives.insert(&arg);
+    }
+    DIFFE_TYPE returnActivity = DIFFE_TYPE::CONSTANT;
+    if (!F->getReturnType()->isVoidTy() && !gutils->isConstantValue(call))
+      returnActivity = gutils->TR.anyPointer(call) ? DIFFE_TYPE::DUP_ARG
+                                                   : DIFFE_TYPE::OUT_DIFF;
+    const auto unreachable = getGuaranteedUnreachable(F);
+    TypeResults calleeTR =
+        gutils->TA.analyzeFunction(gutils->TR.getCallInfo(*call, *F));
+    ActivityAnalyzer calleeActivity(
+        gutils->Logic.PPC, gutils->Logic.PPC.getAAResultsFromFunction(F),
+        unreachable, TLI, constants, actives, returnActivity);
+
+    for (auto &BB : *F) {
+      if (unreachable.count(&BB))
+        continue;
+      for (auto &I : BB) {
+        // An atomic load writes nothing (writesOnlyDifferentiableData).
+        if (!I.mayWriteToMemory() || isa<FenceInst>(&I) || isa<LoadInst>(&I))
+          continue;
+        if (auto SI = dyn_cast<StoreInst>(&I)) {
+          // A store into memory the callee creates cannot overwrite memory
+          // that existed when it was called.
+          Value *obj = getBaseObject(SI->getPointerOperand());
+          if (isa<AllocaInst>(obj))
+            continue;
+          if (auto CB = dyn_cast<CallBase>(obj))
+            if (isNoAlias(CB))
+              continue;
+          if (SI->isVolatile() ||
+              !SI->getValueOperand()->getType()->isFPOrFPVectorTy() ||
+              calleeActivity.isConstantValue(calleeTR,
+                                             SI->getValueOperand()) ||
+              calleeActivity.isConstantValue(calleeTR,
+                                             SI->getPointerOperand()))
+            return false;
+          continue;
+        }
+        if (auto CB = dyn_cast<CallBase>(&I)) {
+          if (CB->onlyAccessesInaccessibleMemory() || isReadOnlyOrThrow(CB))
+            continue;
+          if (auto II = dyn_cast<IntrinsicInst>(CB)) {
+            switch (II->getIntrinsicID()) {
+            case Intrinsic::lifetime_start:
+            case Intrinsic::lifetime_end:
+            case Intrinsic::assume:
+#if LLVM_VERSION_MAJOR >= 13
+            case Intrinsic::experimental_noalias_scope_decl:
+#endif
+              continue;
+            default:
+              return false;
+            }
+          }
+          StringRef name = getFuncNameFromCall(CB);
+          if (isAllocationFunction(name, TLI) ||
+              isDeallocationFunction(name, TLI) || isJuliaWriteBarrier(name) ||
+              name == "julia.safepoint" ||
+              isDebugFunction(CB->getCalledFunction()))
+            continue;
+          return false;
+        }
+        return false;
+      }
+    }
+    return true;
+  }
 
   // Whether call may write through an sret-like pointer argument: the only
   // existing memory a local read-only-or-throw function may write
@@ -1041,12 +1243,17 @@ struct CacheAnalysis {
   /// overwritten after this function returns. Unknown writes
   /// (subsequent_calls_may_write) may overwrite any memory not local to this
   /// function, except that stores of pointers only cannot overwrite memory
-  /// read as integers or floats. Otherwise the caller only wrote to its own
-  /// uncaptured memory, which this function can only reach through an
-  /// argument, so only an argument marked overwritten can be.
+  /// read as integers or floats, and stores of differentiable data only cannot
+  /// overwrite memory reached from a constant argument. Otherwise the caller
+  /// only wrote to its own uncaptured memory, which this function can only
+  /// reach through an argument, so only an argument marked overwritten can be.
   bool is_origin_overwritten(Value *obj,
                              ConcreteType read = BaseType::Unknown) {
-    if (subsequentWritesMayOverwrite(subsequent_calls_may_write, read))
+    bool constOrigin = false;
+    if (subsequent_calls_may_write & SubsequentWriteDifferentiable)
+      constOrigin = isConstantOrigin(obj);
+    if (subsequentWritesMayOverwrite(subsequent_calls_may_write, read,
+                                     constOrigin))
       return is_value_mustcache_from_origin(obj);
     return is_overwritten_argument(obj);
   }
@@ -1258,6 +1465,10 @@ struct CacheAnalysis {
     // Check if pointer operand is overwritten after this function returns.
     bool can_modref = is_origin_overwritten(obj, TR.query(&li)[{-1}]);
 
+    // Writes of differentiable data alone cannot overwrite memory reached from
+    // a constant argument (SubsequentWriteDifferentiable).
+    const bool constOrigin = isConstantOrigin(obj);
+
     if (!can_modref && checkFunction) {
       allFollowersOf(&li, [&](Instruction *inst2) {
         if (!inst2->mayWriteToMemory())
@@ -1269,6 +1480,9 @@ struct CacheAnalysis {
         if (unnecessaryBlocks.count(inst2->getParent())) {
           return false;
         }
+
+        if (constOrigin && writesOnlyDifferentiableData(inst2))
+          return false;
         if (auto CI = dyn_cast<CallInst>(inst2)) {
           if (auto F = CI->getCalledFunction()) {
             if (F->getName() == "__kmpc_for_static_fini") {
@@ -1442,6 +1656,13 @@ struct CacheAnalysis {
     SmallVector<bool, 4> args_safe;
     // Whether each argument points to memory known to hold no pointers.
     SmallVector<bool, 4> args_no_pointers;
+    // Whether each argument points to memory reached from a constant argument
+    // of this function (isConstantOrigin).
+    SmallVector<bool, 4> args_const_origin;
+    // Whether the callee may read memory reached from a constant argument
+    // through an operand this function's activity analysis holds constant.
+    // Only then can the kind of a later write matter to it.
+    bool reads_constant_memory = false;
 
     // First, we need to propagate the uncacheable status from the parent
     // function to the callee.
@@ -1458,6 +1679,15 @@ struct CacheAnalysis {
 
       ConcreteType read = pointeeType(callsite_op->getArgOperand(i));
       args_no_pointers.push_back(holdsNoPointers(read));
+
+      const bool constOrigin =
+          callsite_op->getArgOperand(i)->getType()->isPointerTy() &&
+          isConstantOrigin(obj);
+      args_const_origin.push_back(constOrigin);
+      if (staticActivity() &&
+          callsite_op->getArgOperand(i)->getType()->isPointerTy() &&
+          gutils->isConstantValue(callsite_op->getArgOperand(i)))
+        reads_constant_memory = true;
 
       bool init_safe = !is_origin_overwritten(obj, read);
       if (!init_safe) {
@@ -1544,7 +1774,14 @@ struct CacheAnalysis {
           rewritesUnchangedSlotValue(inst2, callsite_op))
         return false;
 
-      const uint8_t kind = subsequentWriteKind(inst2);
+      uint8_t kind = subsequentWriteKind(inst2);
+      // A write of differentiable data alone cannot overwrite what the callee
+      // reads from memory reached from a constant argument, directly or
+      // through pointers it loads. Classifying it runs activity analysis on a
+      // later call's callee, so only do so where the callee reads such memory.
+      if (kind == SubsequentWriteAny && reads_constant_memory &&
+          writesOnlyDifferentiableData(inst2))
+        kind = SubsequentWriteDifferentiable;
 
       // A write to uncaptured local memory is not an unknown write: the callee
       // can only reach that memory through an argument, which is marked
@@ -1578,6 +1815,11 @@ struct CacheAnalysis {
         // A store of a pointer does not overwrite memory that holds no
         // pointers (see SubsequentWritePointers).
         if (kind == SubsequentWritePointers && args_no_pointers[i])
+          continue;
+
+        // A write of differentiable data alone does not overwrite memory
+        // reached from a constant argument (see SubsequentWriteDifferentiable).
+        if (kind == SubsequentWriteDifferentiable && args_const_origin[i])
           continue;
 
         if (!callsite_op->getArgOperand(i)->getType()->isPointerTy() ||
@@ -3569,7 +3811,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
                    PPC.FAM.getResult<ScalarEvolutionAnalysis>(*gutils->oldFunc),
                    *gutils->OrigLI, *gutils->OrigDT, TLI, guaranteedUnreachable,
                    subsequent_calls_may_write, _overwritten_argsPP,
-                   DerivativeMode::ReverseModePrimal, omp);
+                   DerivativeMode::ReverseModePrimal, omp, gutils);
   const CallOverwriteMap overwritten_args_map =
       CA.compute_overwritten_args_for_callsites();
   gutils->overwritten_args_map_ptr = &overwritten_args_map;
@@ -5515,7 +5757,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
                    PPC.FAM.getResult<ScalarEvolutionAnalysis>(*gutils->oldFunc),
                    *gutils->OrigLI, *gutils->OrigDT, TLI, guaranteedUnreachable,
                    key.subsequent_calls_may_write, _overwritten_argsPP,
-                   key.mode, omp);
+                   key.mode, omp, gutils);
   const CallOverwriteMap overwritten_args_map =
       augmenteddata ? augmenteddata->overwritten_args_map
                     : CA.compute_overwritten_args_for_callsites();
@@ -6232,7 +6474,7 @@ Function *EnzymeLogic::CreateForwardDiff(
         gutils->oldFunc,
         PPC.FAM.getResult<ScalarEvolutionAnalysis>(*gutils->oldFunc),
         *gutils->OrigLI, *gutils->OrigDT, TLI, guaranteedUnreachable,
-        subsequent_calls_may_write, _overwritten_argsPP, mode, omp);
+        subsequent_calls_may_write, _overwritten_argsPP, mode, omp, gutils);
     const CallOverwriteMap overwritten_args_map =
         CA.compute_overwritten_args_for_callsites();
     gutils->overwritten_args_map_ptr = &overwritten_args_map;

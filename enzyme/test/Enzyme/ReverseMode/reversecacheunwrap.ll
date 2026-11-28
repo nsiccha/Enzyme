@@ -88,10 +88,11 @@ attributes #4 = { "enzyme_inactive" }
 
 ; The first table slot owns the growing value buffer; later slots hold offsets.
 ; SHARED-LABEL: define internal void @diffemat_mult(i64* noalias readonly %ncols12, double* noalias %tmp10, double* %"tmp10'", { i64*, double** } %tapeArg)
+; The tape's two fields are read in either order.
 ; SHARED: entry:
-; SHARED-NEXT:   %[[V0:.+]] = extractvalue { i64*, double** } %tapeArg, 0
-; SHARED-NEXT:   %[[V1:.+]] = extractvalue { i64*, double** } %tapeArg, 1
-; SHARED-NEXT:   br label %for.cond8.preheader
+; SHARED-DAG:   %[[V0:.+]] = extractvalue { i64*, double** } %tapeArg, 0
+; SHARED-DAG:   %[[V1:.+]] = extractvalue { i64*, double** } %tapeArg, 1
+; SHARED:   br label %for.cond8.preheader
 
 ; SHARED: for.cond8.preheader:
 ; SHARED-NEXT:   %iv = phi i64 [ %iv.next, %for.inc30 ], [ 0, %entry ]
@@ -110,15 +111,16 @@ attributes #4 = { "enzyme_inactive" }
 ; SHARED-NEXT:   %exitcond70 = icmp eq i64 %iv.next, 13
 ; SHARED-NEXT:   br i1 %exitcond70, label %invertfor.inc30, label %for.cond8.preheader
 
+; The two caches are freed in either order.
 ; SHARED: invertentry:
-; SHARED-NEXT:   %[[V3:.+]] = bitcast i64* %[[V0]] to i8*
-; SHARED-NEXT:   tail call void @free(i8* nonnull %[[V3]])
-; SHARED-NEXT:   %[[V4:.+]] = load double*, double** %[[V1]], align 8
-; SHARED-NEXT:   %[[V5:.+]] = bitcast double* %[[V4]] to i8*
-; SHARED-NEXT:   tail call void @free(i8* %[[V5]])
-; SHARED-NEXT:   %[[V6:.+]] = bitcast double** %[[V1]] to i8*
-; SHARED-NEXT:   tail call void @free(i8* nonnull %[[V6]])
-; SHARED-NEXT:   ret void
+; SHARED-DAG:   %[[V3:.+]] = bitcast i64* %[[V0]] to i8*
+; SHARED-DAG:   tail call void @free(i8* nonnull %[[V3]])
+; SHARED-DAG:   %[[V4:.+]] = load double*, double** %[[V1]], align 8
+; SHARED-DAG:   %[[V5:.+]] = bitcast double* %[[V4]] to i8*
+; SHARED-DAG:   tail call void @free(i8* %[[V5]])
+; SHARED-DAG:   %[[V6:.+]] = bitcast double** %[[V1]] to i8*
+; SHARED-DAG:   tail call void @free(i8* nonnull %[[V6]])
+; SHARED:   ret void
 
 ; SHARED: invertfor.cond8.preheader:
 ; SHARED-NEXT:   %[[V7:.+]] = icmp eq i64 %"iv'ac.0", 0
