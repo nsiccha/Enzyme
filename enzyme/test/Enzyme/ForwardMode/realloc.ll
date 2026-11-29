@@ -17,9 +17,22 @@ entry:
 
 declare dso_local double* @__enzyme_fwddiff(i8*, ...)
 
+; The shadow is reallocated unless it is the primal buffer itself, which the
+; primal call has already reallocated.
+
 ; CHECK: define internal double* @fwddiffef(double* %x, double* %"x'", i64 %arg)
 ; CHECK-NEXT: entry:
 ; CHECK-NEXT:   %call = call noalias double* @realloc(double* %x, i64 %arg)
-; CHECK-NEXT:   %0 = call noalias double* @realloc(double* %"x'", i64 %arg)
-; CHECK-NEXT:   ret double* %0
+; CHECK-NEXT:   %0 = icmp eq double* %x, %"x'"
+; CHECK-NEXT:   %1 = icmp ne double* %x, null
+; CHECK-NEXT:   %2 = and i1 %0, %1
+; CHECK-NEXT:   br i1 %2, label %__enzyme_checked_realloc.exit, label %grow.i
+
+; CHECK: grow.i:
+; CHECK-NEXT:   %3 = call noalias double* @realloc(double* %"x'", i64 %arg)
+; CHECK-NEXT:   br label %__enzyme_checked_realloc.exit
+
+; CHECK: __enzyme_checked_realloc.exit:
+; CHECK-NEXT:   %4 = phi double* [ %call, %entry ], [ %3, %grow.i ]
+; CHECK-NEXT:   ret double* %4
 ; CHECK-NEXT: }

@@ -3555,11 +3555,49 @@ bool AdjointGenerator::handleKnownCallDerivatives(
 
         auto dbgLoc = gutils->getNewFromOriginal(&call)->getDebugLoc();
 
+        // The buffer may be its own shadow: memory that activity analysis
+        // proved inactive (the integer loop cache of an inner reverse pass
+        // before it first grows), or a pointer that is inactive at run time.
+        // The primal call has already reallocated that buffer, so the shadow
+        // call must not reallocate it again (getOrInsertCheckedRealloc). A
+        // primal call that is erased (eraseIfUnused) reallocates nothing,
+        // which leaves the plain call.
+        bool primalKept = unnecessaryInstructions.find(&call) ==
+                          unnecessaryInstructions.end();
+        if (!primalKept) {
+          auto found = gutils->knownRecomputeHeuristic.find(&call);
+          if (found != gutils->knownRecomputeHeuristic.end() && !found->second)
+            primalKept = true;
+        }
+        Function *checkedRealloc =
+            primalKept ? getOrInsertCheckedRealloc(*call.getModule(), &call)
+                       : nullptr;
+
         auto rule = [&](Value *ip) {
           ValueType BundleTypes[2] = {ValueType::Shadow, ValueType::Primal};
 
           auto Defs = gutils->getInvertedBundles(&call, BundleTypes, Builder2,
                                                  /*lookup*/ false);
+
+          if (checkedRealloc) {
+            // As for a checked free, a buffer the primal no longer holds has
+            // no pointer to compare the shadow with.
+            Value *primalBuffer =
+                gutils->getNewFromOriginal(call.getOperand(0));
+            if (auto instArg = dyn_cast<Instruction>(call.getOperand(0)))
+              if (unnecessaryInstructions.find(instArg) !=
+                  unnecessaryInstructions.end())
+                primalBuffer =
+                    Constant::getNullValue(call.getOperand(0)->getType());
+            llvm::Value *args[4] = {
+                primalBuffer, ip, gutils->getNewFromOriginal(&call),
+                gutils->getNewFromOriginal(call.getOperand(1))};
+            CallInst *CI = Builder2.CreateCall(
+                checkedRealloc->getFunctionType(), checkedRealloc, args, Defs);
+            CI->setCallingConv(checkedRealloc->getCallingConv());
+            CI->setDebugLoc(dbgLoc);
+            return CI;
+          }
 
           llvm::Value *args[2] = {
               ip, gutils->getNewFromOriginal(call.getOperand(1))};

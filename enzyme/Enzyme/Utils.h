@@ -1020,6 +1020,11 @@ llvm::Function *getOrInsertDifferentialFloatMemmove(
 llvm::Function *getOrInsertCheckedFree(llvm::Module &M, llvm::CallInst *call,
                                        llvm::Type *Type, unsigned width);
 
+/// Create function that reallocates one shadow of the buffer `call`, a call to
+/// realloc, grows, unless that buffer is its own shadow.
+llvm::Function *getOrInsertCheckedRealloc(llvm::Module &M,
+                                          llvm::CallInst *call);
+
 /// Create function for type that performs the derivative MPI_Wait
 llvm::Function *getOrInsertDifferentialMPI_Wait(llvm::Module &M,
                                                 llvm::ArrayRef<llvm::Type *> T,

@@ -3161,6 +3161,96 @@ Function *getOrInsertCheckedFree(Module &M, CallInst *call, Type *Ty,
   return F;
 }
 
+/// Forward mode: reallocate one shadow of the buffer a `realloc` call grows.
+///
+///   shadow' = (shadow == primal && primal != null) ? grown
+///                                                  : realloc(shadow, size)
+///
+/// A buffer that is its own shadow has no shadow buffer to reallocate: memory
+/// that activity analysis proved inactive, or a pointer that is inactive at
+/// run time. The primal call has already reallocated it, so a second realloc
+/// of the same pointer would free it twice. The grown buffer is then its own
+/// shadow as well, which is what the second call returned whenever the first
+/// one grew the buffer in place. A null buffer is a new allocation, and its
+/// shadow is allocated like any other.
+Function *getOrInsertCheckedRealloc(Module &M, CallInst *call) {
+  FunctionType *ReallocTy = call->getFunctionType();
+  Value *Realloc = call->getCalledOperand();
+  AttributeList ReallocAttributes = call->getAttributes();
+  CallingConv::ID CallingConvention = call->getCallingConv();
+
+  Type *BufferTy = call->getArgOperand(0)->getType();
+  Type *GrownTy = call->getType();
+  Type *SizeTy = call->getArgOperand(1)->getType();
+
+  // A function can be realloc by attribute ("enzyme_math") under another name.
+  std::string name = "__enzyme_checked_realloc";
+  if (auto called = getFunctionFromCall(call))
+    if (called->getName() != "realloc")
+      name += "_" + called->getName().str();
+
+  Type *types[] = {BufferTy, BufferTy, GrownTy, SizeTy};
+  FunctionType *FT = FunctionType::get(GrownTy, types, false);
+
+  // With typed pointers two call sites can differ in their pointer types.
+  Function *F = nullptr;
+  for (unsigned suffix = 0;; suffix++) {
+    std::string candidate =
+        suffix == 0 ? name : name + "." + std::to_string(suffix);
+    Function *existing = M.getFunction(candidate);
+    if (!existing) {
+      F = Function::Create(FT, Function::LinkageTypes::InternalLinkage,
+                           candidate, &M);
+      break;
+    }
+    if (existing->getFunctionType() == FT) {
+      F = existing;
+      break;
+    }
+  }
+
+  if (!F->empty())
+    return F;
+
+  F->addFnAttr(Attribute::NoUnwind);
+  F->addFnAttr(Attribute::AlwaysInline);
+
+  Argument *primal = F->arg_begin();
+  primal->setName("primal");
+  Argument *shadow = F->arg_begin() + 1;
+  shadow->setName("shadow");
+  Argument *grown = F->arg_begin() + 2;
+  grown->setName("grown");
+  Argument *size = F->arg_begin() + 3;
+  size->setName("size");
+
+  BasicBlock *entry = BasicBlock::Create(M.getContext(), "entry", F);
+  BasicBlock *grow = BasicBlock::Create(M.getContext(), "grow", F);
+  BasicBlock *end = BasicBlock::Create(M.getContext(), "end", F);
+
+  IRBuilder<> EntryBuilder(entry);
+  Value *isSame = EntryBuilder.CreateICmpEQ(primal, shadow);
+  Value *isAllocated =
+      EntryBuilder.CreateICmpNE(primal, Constant::getNullValue(BufferTy));
+  Value *isOwnShadow = EntryBuilder.CreateAnd(isSame, isAllocated);
+  EntryBuilder.CreateCondBr(isOwnShadow, end, grow);
+
+  IRBuilder<> GrowBuilder(grow);
+  Value *args[] = {shadow, size};
+  CallInst *CI = GrowBuilder.CreateCall(ReallocTy, Realloc, args);
+  CI->setAttributes(ReallocAttributes);
+  CI->setCallingConv(CallingConvention);
+  GrowBuilder.CreateBr(end);
+
+  IRBuilder<> EndBuilder(end);
+  PHINode *result = EndBuilder.CreatePHI(GrownTy, 2);
+  result->addIncoming(grown, entry);
+  result->addIncoming(CI, grow);
+  EndBuilder.CreateRet(result);
+
+  return F;
+}
+
 /// Create function to computer nearest power of two
 llvm::Value *nextPowerOfTwo(llvm::IRBuilder<> &B, llvm::Value *V) {
   assert(V->getType()->isIntegerTy());
