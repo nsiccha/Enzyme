@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme",
     "ref": "dogfood",
-    "sha": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+    "sha": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme",
     "ref": "main",
-    "sha": "723afd5fcaf61145280e5cfdb504f1a26e6ed2ea"
+    "sha": "8fc3136ca458fff85e35b261bbdbddd8d6924513"
   },
-  "prepared_at": "2026-11-22T05:46:03+00:00",
+  "prepared_at": "2026-11-29T04:19:26+00:00",
   "problems": [
     {
       "id": "mlir-custom-reverse-rules",
@@ -257,6 +257,28 @@
             "enzyme/test/MLIR/ReverseMode/wrap_lowers_custom_rules.mlir"
           ],
           "native_build": "b1722662c27bd0cda00d5b981b8aaeaced551c6d2978c217d2df57e58ac5f2b8"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 24 MLIR optimizer built from the compiled Enzyme revision 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/MLIR/Batch/custom_rule.mlir",
+            "enzyme/test/MLIR/ReverseMode/custom_rule_control_flow.mlir",
+            "enzyme/test/MLIR/ReverseMode/custom_rule_multi_call.mlir",
+            "enzyme/test/MLIR/ReverseMode/custom_rule_sets.mlir",
+            "enzyme/test/MLIR/ReverseMode/custom_rule_tensor.mlir",
+            "enzyme/test/MLIR/ReverseMode/func.mlir",
+            "enzyme/test/MLIR/ReverseMode/func_call_write.mlir",
+            "enzyme/test/MLIR/ReverseMode/mul_strongzero.mlir",
+            "enzyme/test/MLIR/ReverseMode/multiret2.mlir",
+            "enzyme/test/MLIR/ReverseMode/need_rule_set.mlir",
+            "enzyme/test/MLIR/ReverseMode/nested_custom_rule.mlir",
+            "enzyme/test/MLIR/ReverseMode/recursion.mlir",
+            "enzyme/test/MLIR/ReverseMode/split_mode.mlir",
+            "enzyme/test/MLIR/ReverseMode/wrap_lowers_custom_rules.mlir"
+          ],
+          "native_build": "14e8ec886f69f798f6db8d853d48ed4a43ad4c2ab39c8e7e1ca1b65cdaf6af9c"
         }
       ],
       "draft": {
@@ -418,6 +440,15 @@
             "enzyme/test/Enzyme/ReverseMode/tapebyref.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/tapebyref.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [],
@@ -579,6 +610,35 @@
             "enzyme/test/ActivityAnalysis/reevaluation.cpp"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/ActivityAnalysis/reevaluation.cpp"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 15 library on Julia 1.10.12. 52 assertions passed, 0 failed, 0 errored and 1 were marked broken.",
+          "tests": [
+            "test/inlined_loop_nest.jl"
+          ],
+          "julia": "1.10.12",
+          "native_build": "f109cb1d731ee1cee0436e31ad038f4fc0059570f62b30e906f3db9cff542ecd"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 18 library on Julia 1.12.7. 47 assertions passed, 0 failed, 0 errored and 2 were marked broken.",
+          "tests": [
+            "test/inlined_loop_nest.jl"
+          ],
+          "julia": "1.12.7",
+          "native_build": "2bd733d17e217097893d390856e37776a7cc2db5cc63a9000a54e091ca5dae02"
         }
       ],
       "requires": [
@@ -699,6 +759,15 @@
             "enzyme/test/ActivityAnalysis/memorysearch.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/ActivityAnalysis/memorysearch.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -883,6 +952,16 @@
             "enzyme/test/Enzyme/ForwardMode/blas/gemv_f_c_only_y.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ForwardMode/blas/gemm_f_c_only_C.ll",
+            "enzyme/test/Enzyme/ForwardMode/blas/gemv_f_c_only_y.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -1330,6 +1409,38 @@
             "enzyme/test/Enzyme/ReverseMode/blas_diffuse.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ForwardMode/blas/copy_f_only_y.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/cblas_dgemm_active_alpha.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/copy_f.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/dlacpy.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/gemm_f.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/gemm_f_c.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/gemm_f_c_lacpy_runtime_act.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/gemm_f_c_loop.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/gemm_f_c_split.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/gemm_f_c_split_lacpy.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/gemm_f_c_split_transpose_lacpy.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/gemm_f_c_transpose_lacpy.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/gemm_f_change_ld.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/gemm_f_over.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/gemm_f_over_lacpy.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/gemv_c_loop2.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/gemv_c_loop3_matcopy.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/gemv_f_c_split_blascpy.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/gemv_f_c_split_blascpy_runtime_act.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/gemv_f_c_split_memcpy.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/gemv_f_overwritten_y.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/spmv_f_c_lacpy.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/syrk_f.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas_diffuse.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -1573,6 +1684,18 @@
             "enzyme/test/TypeAnalysis/nonstrictdangling.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/TypeAnalysis/julia_boxed_elements.ll",
+            "enzyme/test/TypeAnalysis/julia_dispatch_layout.ll",
+            "enzyme/test/TypeAnalysis/julia_distinct_boxes.ll",
+            "enzyme/test/TypeAnalysis/nonstrictdangling.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -1737,6 +1860,15 @@
             "enzyme/test/Enzyme/ReverseMode/multiwaymergepredicates.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/multiwaymergepredicates.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -1901,6 +2033,15 @@
             "enzyme/test/Enzyme/ReverseMode/combinedcondret.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/combinedcondret.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -2148,6 +2289,15 @@
             "enzyme/test/Enzyme/ReverseMode/strict-log-exp.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/strict-log-exp.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -2312,6 +2462,15 @@
             "enzyme/test/Enzyme/ReverseMode/mincut-derived-load.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/mincut-derived-load.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -2476,6 +2635,15 @@
             "enzyme/test/TypeAnalysis/explicit_large_layout.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/TypeAnalysis/explicit_large_layout.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -2865,6 +3033,27 @@
             "enzyme/test/Enzyme/ForwardModeVector/divreduce2.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ForwardMode/div.ll",
+            "enzyme/test/Enzyme/ForwardMode/divconst.ll",
+            "enzyme/test/Enzyme/ForwardMode/divf.ll",
+            "enzyme/test/Enzyme/ForwardMode/divl.ll",
+            "enzyme/test/Enzyme/ForwardMode/divreduce.ll",
+            "enzyme/test/Enzyme/ForwardMode/divreduce2.ll",
+            "enzyme/test/Enzyme/ForwardMode/fdiv_overflow.ll",
+            "enzyme/test/Enzyme/ForwardModeSplit/div.ll",
+            "enzyme/test/Enzyme/ForwardModeSplit/divreduce.ll",
+            "enzyme/test/Enzyme/ForwardModeSplit/divreduce2.ll",
+            "enzyme/test/Enzyme/ForwardModeVector/div.ll",
+            "enzyme/test/Enzyme/ForwardModeVector/divreduce.ll",
+            "enzyme/test/Enzyme/ForwardModeVector/divreduce2.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -3113,6 +3302,18 @@
             "enzyme/test/Enzyme/ReverseMode/blas/dlascl.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ForwardMode/blas/dlascl.ll",
+            "enzyme/test/Enzyme/ForwardMode/blas/gemm_f_active_beta.ll",
+            "enzyme/test/Enzyme/ForwardMode/nodefinition-twice.ll",
+            "enzyme/test/Enzyme/ReverseMode/blas/dlascl.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -3277,6 +3478,15 @@
             "enzyme/test/Enzyme/ForwardMode/constantfree.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ForwardMode/constantfree.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -3507,6 +3717,18 @@
             "enzyme/test/Enzyme/ReverseMode/unwrapload.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ForwardMode/xortapetype.ll",
+            "enzyme/test/Enzyme/JuliaCallingConvention/sret_typed_tracked_root.ll",
+            "enzyme/test/Enzyme/ReverseMode/tapevaluetype.ll",
+            "enzyme/test/Enzyme/ReverseMode/unwrapload.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -3754,6 +3976,43 @@
             "enzyme/test/Enzyme/ReverseMode/owned-pointer.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/captured-pointer-int.ll",
+            "enzyme/test/Enzyme/ReverseMode/captured-pointer.ll",
+            "enzyme/test/Enzyme/ReverseMode/captured-size.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-pointer-earlier.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-pointer-offset.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-pointer-overwritten.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-pointer-unmarked.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-pointer-wrongfield.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-pointer.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 15 library on Julia 1.10.12. 68 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "test/fresh_buffer_cache.jl"
+          ],
+          "julia": "1.10.12",
+          "native_build": "f109cb1d731ee1cee0436e31ad038f4fc0059570f62b30e906f3db9cff542ecd"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 18 library on Julia 1.12.7. 66 assertions passed, 0 failed, 0 errored and 2 were marked broken.",
+          "tests": [
+            "test/fresh_buffer_cache.jl"
+          ],
+          "julia": "1.12.7",
+          "native_build": "2bd733d17e217097893d390856e37776a7cc2db5cc63a9000a54e091ca5dae02"
         }
       ],
       "requires": [
@@ -4069,6 +4328,47 @@
             "enzyme/test/Enzyme/ReverseMode/fresh-storage-writer.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/fresh-argument-writer-captured.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-argument-writer-operand.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-argument-writer-prior.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-argument-writer-replaced.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-argument-writer-returned-input.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-argument-writer-unannotated.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-argument-writer.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-storage-writer-merged-existing.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-storage-writer-merged.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-storage-writer-overwritten.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-storage-writer-unmarked.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-storage-writer-wrongfield.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-storage-writer.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 15 library on Julia 1.10.12. 68 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "test/fresh_buffer_cache.jl"
+          ],
+          "julia": "1.10.12",
+          "native_build": "f109cb1d731ee1cee0436e31ad038f4fc0059570f62b30e906f3db9cff542ecd"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 18 library on Julia 1.12.7. 66 assertions passed, 0 failed, 0 errored and 2 were marked broken.",
+          "tests": [
+            "test/fresh_buffer_cache.jl"
+          ],
+          "julia": "1.12.7",
+          "native_build": "2bd733d17e217097893d390856e37776a7cc2db5cc63a9000a54e091ca5dae02"
         }
       ],
       "requires": [
@@ -4316,6 +4616,43 @@
             "enzyme/test/Enzyme/ReverseMode/readonly-or-throw-follower.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/fresh-object-earlier.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-object-maybealias.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-object.ll",
+            "enzyme/test/Enzyme/ReverseMode/local-readonly-or-throw-follower-sret.ll",
+            "enzyme/test/Enzyme/ReverseMode/local-readonly-or-throw-follower.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-pointer-merged-existing.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-pointer-merged.ll",
+            "enzyme/test/Enzyme/ReverseMode/readonly-or-throw-follower-unmarked.ll",
+            "enzyme/test/Enzyme/ReverseMode/readonly-or-throw-follower.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 15 library on Julia 1.10.12. 68 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "test/fresh_buffer_cache.jl"
+          ],
+          "julia": "1.10.12",
+          "native_build": "f109cb1d731ee1cee0436e31ad038f4fc0059570f62b30e906f3db9cff542ecd"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 18 library on Julia 1.12.7. 66 assertions passed, 0 failed, 0 errored and 2 were marked broken.",
+          "tests": [
+            "test/fresh_buffer_cache.jl"
+          ],
+          "julia": "1.12.7",
+          "native_build": "2bd733d17e217097893d390856e37776a7cc2db5cc63a9000a54e091ca5dae02"
         }
       ],
       "requires": [
@@ -4665,6 +5002,50 @@
             "enzyme/test/Enzyme/ReverseMode/received-pointer-slot.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/fresh-array-resized-operand.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-array-resized.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-storage-filled-by-calls-replaced.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-storage-filled-by-calls.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-storage-filled-with-new-arrays-replaced.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-storage-filled-with-new-arrays.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-storage-loop-iteration-replaced.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-storage-loop-iteration.ll",
+            "enzyme/test/Enzyme/ReverseMode/mutually-recursive-writer-operand.ll",
+            "enzyme/test/Enzyme/ReverseMode/mutually-recursive-writer.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-writer-product-input.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-writer-product-unmarked.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-writer-product.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-writer-recursive.ll",
+            "enzyme/test/Enzyme/ReverseMode/received-pointer-slot-derived.ll",
+            "enzyme/test/Enzyme/ReverseMode/received-pointer-slot.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 15 library on Julia 1.10.12. 68 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "test/fresh_buffer_cache.jl"
+          ],
+          "julia": "1.10.12",
+          "native_build": "f109cb1d731ee1cee0436e31ad038f4fc0059570f62b30e906f3db9cff542ecd"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 18 library on Julia 1.12.7. 66 assertions passed, 0 failed, 0 errored and 2 were marked broken.",
+          "tests": [
+            "test/fresh_buffer_cache.jl"
+          ],
+          "julia": "1.12.7",
+          "native_build": "2bd733d17e217097893d390856e37776a7cc2db5cc63a9000a54e091ca5dae02"
         }
       ],
       "requires": [
@@ -4845,6 +5226,16 @@
             "enzyme/test/Enzyme/ReverseMode/julia_gc_alloc_zeroing_bundles.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ForwardMode/julia_gc_alloc_zeroing_bundles.ll",
+            "enzyme/test/Enzyme/ReverseMode/julia_gc_alloc_zeroing_bundles.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -5009,6 +5400,15 @@
             "enzyme/test/Enzyme/ReverseMode/fromstack_ascast_pointee.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/fromstack_ascast_pointee.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -5216,6 +5616,39 @@
             "enzyme/test/Enzyme/ReverseMode/owned-output-loop-pointer-read.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/load-local-readonly-or-throw-follower-sret.ll",
+            "enzyme/test/Enzyme/ReverseMode/load-local-readonly-or-throw-follower.ll",
+            "enzyme/test/Enzyme/ReverseMode/load-readonly-or-throw-follower-unmarked.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-loop-numbers-read.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-loop-pointer-read.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 15 library on Julia 1.10.12. 52 assertions passed, 0 failed, 0 errored and 1 were marked broken.",
+          "tests": [
+            "test/inlined_loop_nest.jl"
+          ],
+          "julia": "1.10.12",
+          "native_build": "f109cb1d731ee1cee0436e31ad038f4fc0059570f62b30e906f3db9cff542ecd"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 18 library on Julia 1.12.7. 47 assertions passed, 0 failed, 0 errored and 2 were marked broken.",
+          "tests": [
+            "test/inlined_loop_nest.jl"
+          ],
+          "julia": "1.12.7",
+          "native_build": "2bd733d17e217097893d390856e37776a7cc2db5cc63a9000a54e091ca5dae02"
         }
       ],
       "requires": [
@@ -5336,6 +5769,15 @@
             "enzyme/test/TypeAnalysis/sdivknownzero.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/TypeAnalysis/sdivknownzero.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -5507,6 +5949,15 @@
             "enzyme/test/Enzyme/ReverseMode/loop-carried-allocation.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/loop-carried-allocation.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -5636,6 +6087,16 @@
             "enzyme/test/Enzyme/ReverseMode/loopyreduction-select-inloop-use.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/loopyreduction-fdiv-inloop-use.ll",
+            "enzyme/test/Enzyme/ReverseMode/loopyreduction-select-inloop-use.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -5905,6 +6366,21 @@
             "enzyme/test/Enzyme/ReverseMode/usedinlastiter.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ForwardModeSplit/rwloop.ll",
+            "enzyme/test/Enzyme/ForwardModeSplit/sumsimple.ll",
+            "enzyme/test/Enzyme/ForwardModeSplit/sumsimpleoptnone.ll",
+            "enzyme/test/Enzyme/ReverseMode/loopinvariantcache.ll",
+            "enzyme/test/Enzyme/ReverseMode/reorderrep.ll",
+            "enzyme/test/Enzyme/ReverseMode/rwrloop.ll",
+            "enzyme/test/Enzyme/ReverseMode/usedinlastiter.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -6025,6 +6501,15 @@
             "enzyme/test/Enzyme/ReverseMode/mergesplitcond.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/mergesplitcond.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -6196,6 +6681,15 @@
             "enzyme/test/TypeAnalysis/norecur_cast_seed.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/TypeAnalysis/norecur_cast_seed.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -6412,6 +6906,20 @@
             "enzyme/test/Enzyme/ReverseMode/owned-pointer-earlier.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/owned-output-loop-backedge.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-loop-operand.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-loop-private.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-loop-published.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-loop-replaced.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-pointer-earlier.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -6661,6 +7169,16 @@
             "enzyme/test/Enzyme/ReverseMode/triangular.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/ragged-cache-group.ll",
+            "enzyme/test/Enzyme/ReverseMode/triangular.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -6902,6 +7420,20 @@
             "enzyme/test/Enzyme/ReverseMode/triangular.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ForwardModeSplit/rwloop.ll",
+            "enzyme/test/Enzyme/ReverseMode/metacachelicm.ll",
+            "enzyme/test/Enzyme/ReverseMode/metacachelicm2.ll",
+            "enzyme/test/Enzyme/ReverseMode/ragged-cache-chunk.ll",
+            "enzyme/test/Enzyme/ReverseMode/reversecacheunwrap.ll",
+            "enzyme/test/Enzyme/ReverseMode/triangular.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -7075,6 +7607,16 @@
             "enzyme/test/Enzyme/ReverseMode/ragged-cache-chunk.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/hoisted_negative_sublimit.ll",
+            "enzyme/test/Enzyme/ReverseMode/ragged-cache-chunk.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -7239,6 +7781,15 @@
             "enzyme/test/Enzyme/ReverseMode/julia_array_data_remat_call.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/julia_array_data_remat_call.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -7403,6 +7954,15 @@
             "enzyme/test/Enzyme/ReverseMode/rematerialized-store-cycle.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/rematerialized-store-cycle.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -7532,6 +8092,16 @@
             "enzyme/test/Enzyme/ReverseMode/dynamicloop-replay-once.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/dynamicloop-replay-once-directuse.ll",
+            "enzyme/test/Enzyme/ReverseMode/dynamicloop-replay-once.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -7710,6 +8280,15 @@
             "enzyme/test/Enzyme/ReverseMode/readonlyorthrow_returned_memory.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/readonlyorthrow_returned_memory.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -7915,6 +8494,16 @@
             "enzyme/test/Enzyme/ReverseMode/loopentryavailable.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/cacheSizing.ll",
+            "enzyme/test/Enzyme/ReverseMode/loopentryavailable.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -8237,6 +8826,26 @@
             "enzyme/test/Enzyme/ReverseMode/unwrap_group.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/callundefinphi.ll",
+            "enzyme/test/Enzyme/ReverseMode/callundefinphi2.ll",
+            "enzyme/test/Enzyme/ReverseMode/fwdsolve.ll",
+            "enzyme/test/Enzyme/ReverseMode/insertsort.ll",
+            "enzyme/test/Enzyme/ReverseMode/loopentryrecompute.ll",
+            "enzyme/test/Enzyme/ReverseMode/matdescent.ll",
+            "enzyme/test/Enzyme/ReverseMode/mm.ll",
+            "enzyme/test/Enzyme/ReverseMode/mm2.ll",
+            "enzyme/test/Enzyme/ReverseMode/overwrite_outer_loop.ll",
+            "enzyme/test/Enzyme/ReverseMode/rwrloop.ll",
+            "enzyme/test/Enzyme/ReverseMode/sharedcachefwd.ll",
+            "enzyme/test/Enzyme/ReverseMode/unwrap_group.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -8401,6 +9010,15 @@
             "enzyme/test/Enzyme/ReverseMode/loopentrymerge.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/loopentrymerge.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -8521,6 +9139,15 @@
             "enzyme/test/Enzyme/ReverseMode/switchunreachableremat_case.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/switchunreachableremat_case.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -8719,6 +9346,16 @@
             "enzyme/test/Enzyme/ReverseMode/selectstrongzero.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/negating-sign-closed-form.ll",
+            "enzyme/test/Enzyme/ReverseMode/selectstrongzero.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -8890,6 +9527,15 @@
             "enzyme/test/Enzyme/ReverseMode/selectstrongzero.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/selectstrongzero.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -9065,6 +9711,15 @@
             "enzyme/test/Enzyme/ReverseMode/cache_for_reverse_arg.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/cache_for_reverse_arg.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -9229,6 +9884,15 @@
             "enzyme/test/Enzyme/ReverseMode/siblingloopload.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/siblingloopload.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -9415,6 +10079,17 @@
             "enzyme/test/Enzyme/ReverseMode/adjoint-reduction-tiny.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/adjoint-reduction-permission-extra.ll",
+            "enzyme/test/Enzyme/ReverseMode/adjoint-reduction-permission.ll",
+            "enzyme/test/Enzyme/ReverseMode/adjoint-reduction-tiny.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -9579,6 +10254,15 @@
             "enzyme/test/Enzyme/ReverseMode/phisplitcond.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/phisplitcond.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -9759,6 +10443,16 @@
             "enzyme/test/Enzyme/ReverseMode/strongzero_math.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ForwardMode/strongzero_math.ll",
+            "enzyme/test/Enzyme/ReverseMode/strongzero_math.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -9930,6 +10624,15 @@
             "enzyme/test/Enzyme/ReverseMode/strict-log-exp.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/strict-log-exp.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -10135,6 +10838,16 @@
             "enzyme/test/Enzyme/SimpleGVN/indirect_callee.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/constant-indirect-callee.ll",
+            "enzyme/test/Enzyme/SimpleGVN/indirect_callee.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -10299,6 +11012,15 @@
             "enzyme/test/Enzyme/ReverseMode/typedlaterwrite.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/typedlaterwrite.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -10463,6 +11185,15 @@
             "enzyme/test/Enzyme/JuliaCallingConvention/restored_returnroots_removed_args.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/JuliaCallingConvention/restored_returnroots_removed_args.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ],
       "requires": [
@@ -10738,6 +11469,15 @@
             "enzyme/test/Enzyme/ReverseMode/blas/ccall_library_copy.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/blas/ccall_library_copy.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ]
     },
@@ -10789,6 +11529,19 @@
             "enzyme/test/Enzyme/ReverseMode/reversecacheunwrap.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/fixlcssabug.ll",
+            "enzyme/test/Enzyme/ReverseMode/loadisload.ll",
+            "enzyme/test/Enzyme/ReverseMode/ragged-cache-levels.ll",
+            "enzyme/test/Enzyme/ReverseMode/ragged-cache-records.ll",
+            "enzyme/test/Enzyme/ReverseMode/reversecacheunwrap.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ]
     },
@@ -10855,6 +11608,15 @@
             "enzyme/test/Enzyme/ReverseMode/gcpres-branch.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/gcpres-branch.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ]
     },
@@ -10907,6 +11669,15 @@
             "enzyme/test/Enzyme/ReverseMode/hoisted-guard.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/hoisted-guard.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ]
     },
@@ -10958,6 +11729,15 @@
             "enzyme/test/Enzyme/ReverseMode/hoisted-guard-compare.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/hoisted-guard-compare.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ]
     },
@@ -11004,6 +11784,26 @@
           ],
           "julia": "1.12.7",
           "native_build": "0f39835fdd2c7eb92f1b22753f682e5fe9b1a694e90ed137478766175dc9a81f"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 15 library on Julia 1.10.12. 490 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/rules/overwritten_references.jl"
+          ],
+          "julia": "1.10.12",
+          "native_build": "f109cb1d731ee1cee0436e31ad038f4fc0059570f62b30e906f3db9cff542ecd"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 18 library on Julia 1.12.7. 482 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/rules/overwritten_references.jl"
+          ],
+          "julia": "1.12.7",
+          "native_build": "2bd733d17e217097893d390856e37776a7cc2db5cc63a9000a54e091ca5dae02"
         }
       ]
     },
@@ -11057,6 +11857,16 @@
             "enzyme/test/Enzyme/ReverseMode/owned-output-loop-write-barrier.ll"
           ],
           "native_build": "3df9b0483d538df9fed788a926b83cfcaa7b5d10"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/owned-output-loop-write-barrier-published.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-loop-write-barrier.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
         }
       ]
     },
@@ -11209,6 +12019,979 @@
           ],
           "julia": "1.12.7",
           "native_build": "0f39835fdd2c7eb92f1b22753f682e5fe9b1a694e90ed137478766175dc9a81f"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/arena-combined-cache.ll",
+            "enzyme/test/Enzyme/ReverseMode/caller-owned-float-tape.ll",
+            "enzyme/test/Enzyme/ReverseMode/caller-owned-tape.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 15 library on Julia 1.10.12. 50 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/tape_arena.jl"
+          ],
+          "julia": "1.10.12",
+          "native_build": "f109cb1d731ee1cee0436e31ad038f4fc0059570f62b30e906f3db9cff542ecd"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 15 library on Julia 1.10.12. 52 assertions passed, 0 failed, 0 errored and 1 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/inlined_loop_nest.jl"
+          ],
+          "julia": "1.10.12",
+          "native_build": "f109cb1d731ee1cee0436e31ad038f4fc0059570f62b30e906f3db9cff542ecd"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 18 library on Julia 1.12.7. 50 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/tape_arena.jl"
+          ],
+          "julia": "1.12.7",
+          "native_build": "2bd733d17e217097893d390856e37776a7cc2db5cc63a9000a54e091ca5dae02"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 18 library on Julia 1.12.7. 47 assertions passed, 0 failed, 0 errored and 2 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/inlined_loop_nest.jl"
+          ],
+          "julia": "1.12.7",
+          "native_build": "2bd733d17e217097893d390856e37776a7cc2db5cc63a9000a54e091ca5dae02"
+        }
+      ]
+    },
+    {
+      "id": "native-returning-branch-predicates",
+      "role": "fix",
+      "title": "Replaying a four-way merge in a loop asks for a bounds check that split reverse removed",
+      "summary": "Reverse mode decides which arm of a merge inside a loop ran by recomputing the branch conditions. When one arm ends in a bounds check whose failing edge never returns, split reverse has no use for that comparison and removes it, and the replay then looked the removed value up. On Julia 1.10 a regression that gathers four coefficients from views of one parameter vector stopped with \"Invalid legalRecompute query on ficticious phi\". The replay now follows the only successor that can return, for branches and switches, before it checks or looks up a condition.",
+      "repairs": [
+        {
+          "id": "returning_branch_predicates",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "branch": "dogfood",
+        "commits": [
+          {
+            "sha": "1a12ab074ddfe5a6d8b25385bf5beb4439b6300f",
+            "title": "Skip nonreturning edges when replaying a multiway merge",
+            "original": [
+              "1a12ab074ddfe5a6d8b25385bf5beb4439b6300f"
+            ]
+          }
+        ],
+        "why_together": "One native commit changes how the selected arm is reconstructed and adds the IR regression test."
+      },
+      "depends_on": [
+        "native-branch-predicates"
+      ],
+      "requires": [
+        {
+          "name": "Enzyme.jl repair record",
+          "repo": "nsiccha/Enzyme.jl",
+          "sha": "fda38c2d760a29de0a9ec310facaa7d4f2e8830f",
+          "why": "deps/dogfood_repairs/returning_branch_predicates.toml, recorded libenzyme_build 9ab984199ebf029c4356423c5c5060767d1158ca."
+        }
+      ],
+      "draft": {
+        "title": "Reverse mode queries a removed bounds-check condition when it replays a merge of four paths in a loop",
+        "body": "A loop body merges four paths. One of them runs a bounds check whose failing edge calls a function that never returns. In split reverse mode nothing needs the result of that check, so its comparison is removed. When the reverse pass reconstructs which path each iteration took from recomputed branch conditions, it still asks for that comparison and the compile stops with `Invalid legalRecompute query on ficticious phi`.\n\nReaching the merge already proves that the check passed, so the replay can take the only successor that can return without evaluating the condition. This applies to conditional branches and to switches.\n\nThe linked LLVM IR case has such a four-way merge and checks that the reverse function contains no comparison against the bound.\n\n[multiwaymerge-noreturn.ll](https://github.com/nsiccha/Enzyme/blob/1a12ab074ddfe5a6d8b25385bf5beb4439b6300f/enzyme/test/Enzyme/ReverseMode/multiwaymerge-noreturn.ll)",
+        "prepared_at": "2026-11-28T01:30:00+00:00"
+      },
+      "validation": [
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/multiwaymerge-noreturn.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
+        }
+      ]
+    },
+    {
+      "id": "native-later-store-targets",
+      "role": "fix",
+      "title": "A custom rule cannot tell which local stores follow its call",
+      "summary": "For a call with a custom rule, Enzyme told the frontend only whether some write the rule cannot see may follow the call. A store of the rule's result into a caller's box then looked the same as a write to the data the rule read, so a rule over a wrapper that holds an array or a dictionary saved that data on every call. Enzyme now reports each local store that follows the call separately from the kinds of write it could not classify, so a frontend can compare the stores' destinations with what the argument can reach.",
+      "repairs": [
+        {
+          "id": "later_store_targets",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [
+        {
+          "relation": "related",
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3955"
+        }
+      ],
+      "fix": {
+        "branch": "dogfood",
+        "commits": [
+          {
+            "sha": "a0d5b610558ba4fe31610cb86fabef3105d45ea7",
+            "title": "Expose local stores following a custom call separately from unclassified writes",
+            "original": [
+              "a0d5b610558ba4fe31610cb86fabef3105d45ea7"
+            ]
+          },
+          {
+            "sha": "24b444434b8a1a90cc8dcc33bd9c997698a39d3c",
+            "title": "Read operand flags from the call record in generated BLAS analysis",
+            "original": [
+              "24b444434b8a1a90cc8dcc33bd9c997698a39d3c"
+            ]
+          }
+        ],
+        "why_together": "The first commit records the local stores per call and exposes them through the C API with an IR regression test. The second moves the generated BLAS use analysis to the call record the first one introduces."
+      },
+      "depends_on": [
+        "native-overwritten-reachable-data"
+      ],
+      "requires": [
+        {
+          "name": "Enzyme.jl repair record",
+          "repo": "nsiccha/Enzyme.jl",
+          "sha": "fda38c2d760a29de0a9ec310facaa7d4f2e8830f",
+          "why": "deps/dogfood_repairs/later_store_targets.toml, recorded libenzyme_build e43aeb4f41e88ac543f0a76667a706a23408371e."
+        }
+      ],
+      "draft": {
+        "title": "Report the local stores that follow a custom-rule call separately from unclassified writes",
+        "body": "Enzyme records, per call, whether a write the callee cannot see may follow it. A frontend uses that record to tell a custom reverse rule whether it may reread an argument in its reverse pass or must save what it read.\n\nThe record is one flag. A function that calls a rule and then stores the result into a box its caller passed gets the same answer as a function that overwrites the data the rule read. The frontend cannot tell that the store writes to an object the rule's argument cannot reach, and the rule copies its data on every call.\n\nProposed change: keep the individual local stores that follow each call, and the kinds of write that remain unclassified (calls, stores through unknown pointers), and expose both to the frontend. The frontend can then walk the argument's type and accept a later store whose destination the argument cannot reach. An opaque call after a store still counts as an unclassified write.\n\nThe linked LLVM IR case checks both: a caller with one local store, and a caller whose store is followed by an opaque call.\n\n[custom-rule-later-stores.ll](https://github.com/nsiccha/Enzyme/blob/a0d5b610558ba4fe31610cb86fabef3105d45ea7/enzyme/test/Enzyme/ReverseMode/custom-rule-later-stores.ll)",
+        "prepared_at": "2026-11-28T01:30:00+00:00"
+      },
+      "validation": [
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/custom-rule-later-stores.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
+        }
+      ]
+    },
+    {
+      "id": "native-combined-moved-users",
+      "role": "fix",
+      "title": "Two combined calls in different blocks leave a moved instruction without its operand",
+      "summary": "In combined reverse mode Enzyme may run a call's forward pass inside its reverse pass and move the instructions that use the call's result after it. When two such calls sit in different blocks and one returned sum uses both results, the call visited first moves the whole sum and the second then moves part of it into a block that runs earlier. LLVM's verifier aborts with \"Instruction does not dominate all uses!\". A derivative that returns its primal failed this way for a density with two non-inlined log terms and a loop between them. A call is now not combined when an instruction it would move already sits in the reverse code of another block.",
+      "repairs": [
+        {
+          "id": "combined_moved_users",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "branch": "dogfood",
+        "commits": [
+          {
+            "sha": "577fdb825cb2412e460cce57cf366a92397d50f4",
+            "title": "Do not combine a call whose users another combined call already moved",
+            "original": [
+              "577fdb825cb2412e460cce57cf366a92397d50f4"
+            ]
+          }
+        ],
+        "why_together": "One native commit adds the check and its IR regression test."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "Enzyme.jl repair record",
+          "repo": "nsiccha/Enzyme.jl",
+          "sha": "fda38c2d760a29de0a9ec310facaa7d4f2e8830f",
+          "why": "deps/dogfood_repairs/combined_moved_users.toml, recorded libenzyme_build 577fdb825cb2412e460cce57cf366a92397d50f4."
+        }
+      ],
+      "draft": {
+        "title": "Combined reverse mode fails verification when two calls in different blocks feed one returned value",
+        "body": "`legalCombinedForwardReverse` lets a call run its forward pass inside its reverse pass and moves the instructions that use the call's result behind it, into the call's reverse block.\n\nTake two calls of non-inlined functions in different blocks, for example with a loop between them, and return a sum of both results from a derivative that also returns the primal. The reverse pass visits blocks in function order. The call in the earlier block moves the whole sum into its reverse block. The call in the later block then moves the part of the sum that uses its own result into its reverse block, which runs first. The operand computed from the earlier call stays behind and LLVM reports\n\n```\nInstruction does not dominate all uses!\n```\n\nProposed change: do not combine a call when an instruction it would move, or the store of the primal return value, already sits in the reverse code of another primal block. Its forward pass then runs as an ordinary call. Two calls in one block are unaffected.\n\n[combinedmovedusers.ll](https://github.com/nsiccha/Enzyme/blob/577fdb825cb2412e460cce57cf366a92397d50f4/enzyme/test/Enzyme/ReverseMode/combinedmovedusers.ll) reproduces the verifier failure without the change.",
+        "prepared_at": "2026-11-28T01:30:00+00:00"
+      },
+      "validation": [
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/combinedmovedusers.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 15 library on Julia 1.10.12. 111 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/combined_moved_users.jl"
+          ],
+          "julia": "1.10.12",
+          "native_build": "f109cb1d731ee1cee0436e31ad038f4fc0059570f62b30e906f3db9cff542ecd"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 18 library on Julia 1.12.7. 111 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/combined_moved_users.jl"
+          ],
+          "julia": "1.12.7",
+          "native_build": "2bd733d17e217097893d390856e37776a7cc2db5cc63a9000a54e091ca5dae02"
+        }
+      ]
+    },
+    {
+      "id": "native-packed-float-lanes",
+      "role": "fix",
+      "title": "Floats shifted between the lanes of an integer lose their type",
+      "summary": "SROA can copy a pair of floats, such as a single-precision complex number, as one i64. It unpacks the upper float with lshr and trunc and packs the halves again with zext, shl and a disjoint or. Type analysis typed a shift of an all-float integer as unknown, so a phi that merges an unpacked float with a computed one lost its float type. Forward mode then stopped with \"cannot handle unknown binary operator: shl\" and reverse mode with \"Cannot deduce adding type\". Julia 1.10 emits this when it copies the Hermitian view of a single-precision complex matrix. A shift by a whole number of floats and a disjoint or of such integers now keep the float type.",
+      "repairs": [
+        {
+          "id": "packed_float_lanes",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [
+        {
+          "relation": "related",
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3463"
+        }
+      ],
+      "fix": {
+        "branch": "dogfood",
+        "commits": [
+          {
+            "sha": "a0fc745243b5dda41a4ff0c25b857832189a0c85",
+            "title": "Keep the float type of floats shifted between the lanes of an integer",
+            "original": [
+              "a0fc745243b5dda41a4ff0c25b857832189a0c85"
+            ]
+          }
+        ],
+        "why_together": "One native commit extends type analysis and adds a type-analysis test and a forward and a reverse IR regression test."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "Enzyme.jl repair record",
+          "repo": "nsiccha/Enzyme.jl",
+          "sha": "fda38c2d760a29de0a9ec310facaa7d4f2e8830f",
+          "why": "deps/dogfood_repairs/packed_float_lanes.toml, recorded libenzyme_build e5c084386609e8b8e1387cbee5171188f2a3e60c."
+        }
+      ],
+      "draft": {
+        "title": "Type analysis loses the float type of floats shifted between the lanes of an integer",
+        "body": "#3463 added derivative rules for floats that SROA packs into an integer (`zext`, `shl`, `or disjoint`). The rules apply only where type analysis still knows the integer holds floats.\n\nType analysis gives `lshr` and `shl` of an integer that holds only floats the type unknown. When a phi merges a float unpacked with `lshr 32` and `trunc` with a computed float, the phi loses its float type and the packing that follows is no longer recognised. Forward mode stops with `cannot handle unknown binary operator: ... shl nuw i64 ..., 32` and reverse mode with `Cannot deduce adding type (cast) of ... trunc i64 ... to i32`.\n\nJulia 1.10 produces this IR for `copyto!(similar(B), Hermitian(B))` with `B::Matrix{ComplexF32}`: a stored element's imaginary part is unpacked, a mirrored element's is negated, a diagonal element's is zero, and the merged halves are packed again.\n\nProposed change: a shift of an integer that holds only floats of one type, by a whole number of floats, keeps that float type, and so does a disjoint `or` of two such integers whose zero fields cover whole floats. Vacated lanes hold zero bits, which `zext` already treats as a float zero.\n\n[packed-float-pair-phi.ll](https://github.com/nsiccha/Enzyme/blob/a0fc745243b5dda41a4ff0c25b857832189a0c85/enzyme/test/Enzyme/ForwardMode/packed-float-pair-phi.ll) · [packed-float-pair-phi.ll](https://github.com/nsiccha/Enzyme/blob/a0fc745243b5dda41a4ff0c25b857832189a0c85/enzyme/test/Enzyme/ReverseMode/packed-float-pair-phi.ll) · [packed_float_lanes.ll](https://github.com/nsiccha/Enzyme/blob/a0fc745243b5dda41a4ff0c25b857832189a0c85/enzyme/test/TypeAnalysis/packed_float_lanes.ll)",
+        "prepared_at": "2026-11-28T01:30:00+00:00"
+      },
+      "validation": [
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ForwardMode/packed-float-pair-phi.ll",
+            "enzyme/test/Enzyme/ReverseMode/packed-float-pair-phi.ll",
+            "enzyme/test/TypeAnalysis/packed_float_lanes.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 15 library on Julia 1.10.12. 100 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/packed_float_lanes.jl"
+          ],
+          "julia": "1.10.12",
+          "native_build": "f109cb1d731ee1cee0436e31ad038f4fc0059570f62b30e906f3db9cff542ecd"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 18 library on Julia 1.12.7. 100 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/packed_float_lanes.jl"
+          ],
+          "julia": "1.12.7",
+          "native_build": "2bd733d17e217097893d390856e37776a7cc2db5cc63a9000a54e091ca5dae02"
+        }
+      ]
+    },
+    {
+      "id": "native-complex-forward-blas",
+      "role": "fix",
+      "title": "Forward mode through complex BLAS and LAPACK routines returns wrong tangents",
+      "summary": "The BLAS rule generator wrote each rule constant v for a complex routine as the pair (v, v), which is v + v*im. The forward rules of gemv, gemm, symv, symm and syrk add every tangent term after the first with a constant one, so with two or more active arguments those terms came out multiplied by 1 + im, without an error. The forward rule of potrf was the real symmetric formula: it transposed where a Hermitian factor needs the conjugate transpose, copied the stored triangle of the tangent without conjugating it and kept the imaginary part of the diagonal. Complex routines now get (v, 0) and a conjugating potrf rule. Real routines produce the same code as before.",
+      "repairs": [
+        {
+          "id": "complex_forward_blas",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "branch": "dogfood",
+        "commits": [
+          {
+            "sha": "6afeef2e79be65f342441414160f977a64db367c",
+            "title": "Emit complex BLAS rule constants as (v, 0) and conjugate in complex potrf Forward",
+            "original": [
+              "6afeef2e79be65f342441414160f977a64db367c"
+            ]
+          }
+        ],
+        "why_together": "One native commit changes the rule constants and the complex potrf rule and adds one IR regression test for each."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "Enzyme.jl repair record",
+          "repo": "nsiccha/Enzyme.jl",
+          "sha": "fda38c2d760a29de0a9ec310facaa7d4f2e8830f",
+          "why": "deps/dogfood_repairs/complex_forward_blas.toml, recorded libenzyme_build c504dd83812c122f343c693c82b4b5f387c3ffe2."
+        }
+      ],
+      "draft": {
+        "title": "Forward-mode BLAS rules multiply tangent terms of complex routines by 1 + i",
+        "body": "A complex BLAS routine takes its scalars as a pair (re, im). The rule generator emits every constant `v` of a rule as `ConstantFP::get(<2 x T>, v)`, the splat `(v, v)`, which is `v + v*i`.\n\nThe forward rules of `gemv`, `gemm`, `symv`, `symm` and `syrk` add each tangent term after the first with `beta = 1`. For `zgemv` with the matrix and the vector both active the result is `dA*x + (1 + i)*A*dx`. No error is raised. With one active argument the tangent is right.\n\nThe forward rule of `potrf` is also the real symmetric formula for complex routines. It uses a transpose where a Hermitian factor needs the conjugate transpose, copies the stored triangle of the tangent without conjugating it, and keeps the imaginary part of the tangent's diagonal, which `zpotrf` never reads.\n\nProposed change: emit `(v, 0)` for a complex routine; for complex `potrf` use `'C'`, conjugate the copied triangle (`?lacgv`) and drop the imaginary part of the diagonal. Real routines keep their IR.\n\n[zgemv_f_complex_constant.ll](https://github.com/nsiccha/Enzyme/blob/6afeef2e79be65f342441414160f977a64db367c/enzyme/test/Enzyme/ForwardMode/blas/zgemv_f_complex_constant.ll) · [zpotrf_f_hermitian.ll](https://github.com/nsiccha/Enzyme/blob/6afeef2e79be65f342441414160f977a64db367c/enzyme/test/Enzyme/ForwardMode/blas/zpotrf_f_hermitian.ll)",
+        "prepared_at": "2026-11-28T01:30:00+00:00"
+      },
+      "validation": [
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ForwardMode/blas/zgemv_f_complex_constant.ll",
+            "enzyme/test/Enzyme/ForwardMode/blas/zpotrf_f_hermitian.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 15 library on Julia 1.10.12. 40 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/complex_forward_blas.jl"
+          ],
+          "julia": "1.10.12",
+          "native_build": "f109cb1d731ee1cee0436e31ad038f4fc0059570f62b30e906f3db9cff542ecd"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 18 library on Julia 1.12.7. 40 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/complex_forward_blas.jl"
+          ],
+          "julia": "1.12.7",
+          "native_build": "2bd733d17e217097893d390856e37776a7cc2db5cc63a9000a54e091ca5dae02"
+        }
+      ]
+    },
+    {
+      "id": "native-unexposed-memory-storage",
+      "role": "fix",
+      "title": "Writes into a function's own arrays count as overwriting what an earlier call read on Julia 1.11 and later",
+      "summary": "Enzyme decides per call whether a later write may overwrite what the call read. Two kinds of later write that cannot do so still counted on Julia 1.11 and later. The first is a write into an array the function allocated itself: its elements live in a separate memory object that is merged with a shared empty one, allocated inline, or moved to the stack, and the proof for fresh storage followed none of these. The second is a store that writes back the value a stack slot already holds, as Julia does before each call in a loop when it passes a struct by reference. Reverse passes saved the call's inputs and custom rules copied their arguments on every call. Both kinds are now recognised; a store that changes the data or the slot still counts.",
+      "repairs": [
+        {
+          "id": "unexposed_memory_storage",
+          "covers": [
+            "native-prerequisite"
+          ]
+        },
+        {
+          "id": "unchanged_slot_stores",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [
+        {
+          "relation": "related",
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/3955"
+        }
+      ],
+      "fix": {
+        "branch": "dogfood",
+        "commits": [
+          {
+            "sha": "af08f51056e104f33e84e3203ddd4ae1b40e3507",
+            "title": "Keep a custom rule's struct argument cacheable across Julia 1.11+ plate loops",
+            "original": [
+              "af08f51056e104f33e84e3203ddd4ae1b40e3507"
+            ]
+          }
+        ],
+        "why_together": "One native commit extends the cache analysis for both kinds of write. It adds positive and negative IR regression tests for each storage shape and updates one BLAS test, whose reverse pass now reads by-reference scalars from their slots."
+      },
+      "depends_on": [
+        "native-unexposed-storage-barriers",
+        "native-overwritten-reachable-data"
+      ],
+      "requires": [
+        {
+          "name": "Enzyme.jl repair record",
+          "repo": "nsiccha/Enzyme.jl",
+          "sha": "fda38c2d760a29de0a9ec310facaa7d4f2e8830f",
+          "why": "deps/dogfood_repairs/unexposed_memory_storage.toml, recorded libenzyme_build 9cbce74ffd295a6d6a92e2972b7df7f3101cea71."
+        },
+        {
+          "name": "Enzyme.jl repair record",
+          "repo": "nsiccha/Enzyme.jl",
+          "sha": "fda38c2d760a29de0a9ec310facaa7d4f2e8830f",
+          "why": "deps/dogfood_repairs/unchanged_slot_stores.toml, recorded libenzyme_build 9cbce74ffd295a6d6a92e2972b7df7f3101cea71."
+        }
+      ],
+      "draft": {
+        "title": "Cache analysis treats writes into a function's own Memory-backed arrays as overwriting earlier calls",
+        "body": "For each call the cache analysis decides whether a later write may overwrite what the call read. If so, the reverse pass keeps a copy of the call's inputs, and a custom rule is told that its argument was overwritten.\n\nTwo kinds of later write cannot change what the call read but are counted for code that Julia 1.11 and later emit.\n\n**A write into an array the function allocated itself.** From Julia 1.11 an array keeps its elements in a separate `Memory` object. The proof that a pointer leads to fresh storage does not follow these shapes:\n\n- a `Memory` of run-time length, whose data pointer is merged with the data of the shared empty `Memory`; with bounds checks forced on, the two objects are merged and the data pointer is loaded from the merged header;\n- a data pointer that is stored into the new array's header and loaded back before each access (Julia 1.13);\n- a `Memory` of short constant length that is allocated inline and stores the address of its own data into its data field;\n- the same object after it was moved to the stack.\n\n**A store of the value a stack slot already holds.** Julia passes an immutable struct that holds references to a call through a stack slot and stores the struct into the slot right before the call. In a loop that store runs again after each call, with the same value.\n\nA loop that calls a function and stores each result into an array allocated before the loop meets the first kind. A loop that passes a struct taken from a container meets the second. In both, the reverse pass saves the call's inputs on every iteration.\n\nProposed change: follow the base objects of a merged data pointer and skip the empty singleton; accept a data pointer loaded back from a field that a single dominating store filled; accept a data field that holds the address of its own object's storage; accept a direct write into a stack slot or allocation that nothing exposes to the call; and accept a store that dominates the call, whose value is not recomputed after it and whose slot does not escape. The linked tests include a negative case for each shape, where the storage is exposed, replaced or written with another value.\n\n[owned-output-loop-memory-merged.ll](https://github.com/nsiccha/Enzyme/blob/af08f51056e104f33e84e3203ddd4ae1b40e3507/enzyme/test/Enzyme/ReverseMode/owned-output-loop-memory-merged.ll) · [owned-output-loop-memory-merged-header.ll](https://github.com/nsiccha/Enzyme/blob/af08f51056e104f33e84e3203ddd4ae1b40e3507/enzyme/test/Enzyme/ReverseMode/owned-output-loop-memory-merged-header.ll) · [owned-output-loop-memory-inline.ll](https://github.com/nsiccha/Enzyme/blob/af08f51056e104f33e84e3203ddd4ae1b40e3507/enzyme/test/Enzyme/ReverseMode/owned-output-loop-memory-inline.ll) · [owned-output-loop-memory-stack.ll](https://github.com/nsiccha/Enzyme/blob/af08f51056e104f33e84e3203ddd4ae1b40e3507/enzyme/test/Enzyme/ReverseMode/owned-output-loop-memory-stack.ll) · [owned-output-reloaded-data.ll](https://github.com/nsiccha/Enzyme/blob/af08f51056e104f33e84e3203ddd4ae1b40e3507/enzyme/test/Enzyme/ReverseMode/owned-output-reloaded-data.ll) · [rewritten-slot-loop.ll](https://github.com/nsiccha/Enzyme/blob/af08f51056e104f33e84e3203ddd4ae1b40e3507/enzyme/test/Enzyme/ReverseMode/rewritten-slot-loop.ll)",
+        "prepared_at": "2026-11-28T01:30:00+00:00"
+      },
+      "validation": [
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/blas/gemm_f_c_loop.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-object-earlier-unexposed.ll",
+            "enzyme/test/Enzyme/ReverseMode/fresh-object-earlier.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-loop-memory-inline-replaced.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-loop-memory-inline.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-loop-memory-merged-exposed.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-loop-memory-merged-header-other.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-loop-memory-merged-header-replaced.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-loop-memory-merged-header.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-loop-memory-merged-other.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-loop-memory-merged.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-loop-memory-stack-exposed.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-loop-memory-stack.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-reloaded-data-captured.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-reloaded-data-replaced.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-reloaded-data-second.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-reloaded-data-written.ll",
+            "enzyme/test/Enzyme/ReverseMode/owned-output-reloaded-data.ll",
+            "enzyme/test/Enzyme/ReverseMode/rewritten-slot-loop-escaped.ll",
+            "enzyme/test/Enzyme/ReverseMode/rewritten-slot-loop-replaced.ll",
+            "enzyme/test/Enzyme/ReverseMode/rewritten-slot-loop-varying.ll",
+            "enzyme/test/Enzyme/ReverseMode/rewritten-slot-loop.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
+        }
+      ]
+    },
+    {
+      "id": "native-nested-caller-tape-arena",
+      "role": "fix",
+      "title": "The tape arena of a reverse call does not reach the callees of a non-inlined function",
+      "summary": "A combined reverse derivative owns one arena for the bounded loop caches of the functions it calls in a loop. Only its direct callees received the arena. A non-inlined wrapper around a function with such caches, for example around a small matrix exponential, could not pass it on, so every cache of the inner function was allocated and freed separately on each call. The augmented forward pass of a callee now forwards the arena to its own callees, also when it has no cache of its own.",
+      "repairs": [
+        {
+          "id": "nested_caller_tape_arena",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "branch": "dogfood",
+        "commits": [
+          {
+            "sha": "70203e0e8ba295b119e3bb509505a5510f825674",
+            "title": "Forward the combined reverse tape arena through augmented callees",
+            "original": [
+              "70203e0e8ba295b119e3bb509505a5510f825674"
+            ]
+          },
+          {
+            "sha": "eb5570f7aed8ea06777f35cab0d4f7d1b992016b",
+            "title": "Check the shared and independently freed tape layouts in one module",
+            "original": [
+              "eb5570f7aed8ea06777f35cab0d4f7d1b992016b"
+            ]
+          }
+        ],
+        "why_together": "The first commit forwards the arena through augmented callees and adds the IR regression test. The second extends that test to check the shared layout and the independently freed layout in one module."
+      },
+      "depends_on": [
+        "native-caller-owned-loop-tapes"
+      ],
+      "requires": [
+        {
+          "name": "Enzyme.jl repair record",
+          "repo": "nsiccha/Enzyme.jl",
+          "sha": "fda38c2d760a29de0a9ec310facaa7d4f2e8830f",
+          "why": "deps/dogfood_repairs/nested_caller_tape_arena.toml, recorded libenzyme_build eb5570f7aed8ea06777f35cab0d4f7d1b992016b."
+        }
+      ],
+      "draft": {
+        "title": "Forward the caller-owned tape arena through augmented callees",
+        "body": "This builds on a change that is not upstream yet. In it, a combined reverse derivative owns one arena for the bounded, pointer-free loop caches of the functions it calls inside a loop. Those caches are reserved from the arena and released together when the derivative returns, instead of costing one `malloc` and one `free` per cache and call.\n\nWith the arena passed only to direct callees, an intermediate function without caches of its own breaks the chain. A loop that calls a wrapper, which calls a leaf with bounded caches, still allocates each of the leaf's caches separately on every iteration.\n\nProposed change: the augmented forward pass of a callee takes the arena and forwards it to the callees that need it. Its reverse uses the matching tape layout even when its own tape has no borrowed slot. The same functions called outside a loop keep caches they own and free; the two layouts coexist in one module.\n\n[nested-caller-owned-tape.ll](https://github.com/nsiccha/Enzyme/blob/eb5570f7aed8ea06777f35cab0d4f7d1b992016b/enzyme/test/Enzyme/ReverseMode/nested-caller-owned-tape.ll)",
+        "prepared_at": "2026-11-28T01:30:00+00:00"
+      },
+      "validation": [
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/nested-caller-owned-tape.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
+        }
+      ]
+    },
+    {
+      "id": "mlir-mincut-tape-bytes",
+      "role": "fix",
+      "title": "The MLIR cache cut minimises the number of taped values instead of their bytes",
+      "summary": "When Enzyme removes its cache operations from a loop, a minimum cut chooses which values the forward loop tapes for the reverse loop. Every value had the same weight, so the cut could tape one large tensor in place of several small values computed from it. A loop whose body reads three 64-element columns of a 64 by 64 carry taped the whole carry on every trip, about thirteen times the bytes that taping the needed values directly takes. The cut now weighs each value by its estimated size and never exceeds the direct tape.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "relation": "related",
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3815"
+        }
+      ],
+      "fix": {
+        "branch": "dogfood",
+        "commits": [
+          {
+            "sha": "8309d3252dcf362fc8e49266da164c30d7d54c18",
+            "title": "Minimize estimated tape bytes in the MLIR cache cut",
+            "original": [
+              "8309d3252dcf362fc8e49266da164c30d7d54c18"
+            ]
+          }
+        ],
+        "why_together": "One commit changes the cut in the MLIR removal utilities, adds a test for the tape sizes and updates one existing loop test."
+      },
+      "depends_on": [],
+      "requires": [],
+      "draft": {
+        "title": "[MLIR] The min-cut cache selection can tape more bytes than caching the needed values directly",
+        "body": "`minCutCache` picks the values a forward loop pushes for its reverse loop. Each value's split edge has capacity one, so the flow minimises the number of cached values. Two cuts of different counts can differ in size the other way round, and the size guard applied afterwards only keeps a cut from growing while it is moved.\n\nReverse mode of a counted `stablehlo.while` in Enzyme-JAX, whose loop remover calls this function, shows it. The body reads three `64x1` columns of a `64x64` carry and writes one column back. With the cut, the forward loop tapes the whole carry on every trip (`tensor<62x64x64xf64>`, 1.94 MiB for 62 trips). With the cut disabled it tapes five column-sized tensors and three indices (0.15 MiB). Taping every needed value directly is itself a valid cut, so the chosen cut should never be larger.\n\nProposed change: give each value one split edge whose capacity is its estimated tape size, bounded by the size of the original tape; keep values without a size estimate available independently, so unrelated loop indices and pointers can still be recomputed; and keep the later refinement from replacing a smaller cut with a larger tensor.\n\nThe linked test covers two elements of one tensor, a rank-reducing gather, unknown and overflowing sizes, an empty cache and an element type without a size model.\n\n[mincut_tape_size.mlir](https://github.com/nsiccha/Enzyme/blob/8309d3252dcf362fc8e49266da164c30d7d54c18/enzyme/test/MLIR/Passes/mincut_tape_size.mlir) · [scf_for_mincut_multiuse.mlir](https://github.com/nsiccha/Enzyme/blob/8309d3252dcf362fc8e49266da164c30d7d54c18/enzyme/test/MLIR/ReverseMode/scf_for_mincut_multiuse.mlir)",
+        "prepared_at": "2026-11-28T01:30:00+00:00"
+      },
+      "validation": [
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 24 MLIR optimizer built from the compiled Enzyme revision 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/MLIR/Passes/mincut_tape_size.mlir",
+            "enzyme/test/MLIR/ReverseMode/scf_for_mincut_multiuse.mlir"
+          ],
+          "native_build": "14e8ec886f69f798f6db8d853d48ed4a43ad4c2ab39c8e7e1ca1b65cdaf6af9c"
+        }
+      ]
+    },
+    {
+      "id": "native-replayed-cache-limits",
+      "role": "fix",
+      "title": "Reverse mode writes past a recreated array when stored steps are refilled strip by strip",
+      "summary": "A reverse cache whose inner extent is known only inside the loop nest is allocated in chunks, and reading it computes that extent again. It did so from the reverse pass's own loop counters, whatever counters the caller supplied. When the reverse pass recreates an array and replays the loops that fill it, those counters are not set, and the lookup left a loop bound read at a stale index behind. From the second iteration of the enclosing loop on, the replay compared against the wrong bound and stored past the end of the array. On Julia 1.10 the first reverse gradient of a recurrence stored 128 steps at a time crashed or corrupted the heap as soon as one group took three strips. The extent is now computed for the counters the caller looks up.",
+      "repairs": [
+        {
+          "id": "replayed_cache_limits",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [
+        {
+          "relation": "reports",
+          "url": "https://github.com/EnzymeAD/Enzyme.jl/issues/4138"
+        }
+      ],
+      "fix": {
+        "branch": "dogfood",
+        "commits": [
+          {
+            "sha": "f2ed2bc69e310f8966c832e2c71c85713d9fba31",
+            "title": "Compute a reverse cache's inner limits for the iteration the caller looks up",
+            "original": [
+              "f2ed2bc69e310f8966c832e2c71c85713d9fba31"
+            ]
+          }
+        ],
+        "why_together": "One native commit passes the caller's counters to the extent computation. It has no IR test: the LLVM transcriptions that were tried keep the array instead of replaying its loops."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "Enzyme.jl repair record",
+          "repo": "nsiccha/Enzyme.jl",
+          "sha": "fda38c2d760a29de0a9ec310facaa7d4f2e8830f",
+          "why": "deps/dogfood_repairs/replayed_cache_limits.toml, recorded libenzyme_build f2ed2bc69e310f8966c832e2c71c85713d9fba31."
+        }
+      ],
+      "validation": [
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 15 library on Julia 1.10.12. 102 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/replayed_cache_limits.jl"
+          ],
+          "julia": "1.10.12",
+          "native_build": "f109cb1d731ee1cee0436e31ad038f4fc0059570f62b30e906f3db9cff542ecd"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 18 library on Julia 1.12.7. 102 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/replayed_cache_limits.jl"
+          ],
+          "julia": "1.12.7",
+          "native_build": "2bd733d17e217097893d390856e37776a7cc2db5cc63a9000a54e091ca5dae02"
+        }
+      ]
+    },
+    {
+      "id": "native-taped-gather-index",
+      "role": "fix",
+      "title": "An address index saved on a reverse tape loses its integer type in an outer derivative",
+      "summary": "The reverse pass saves a computed array index on its tape by inserting it into an aggregate beside floating-point values. That insertion is a use the index did not have when it was computed, and a bounds check can expose part of the index expression to an error path. Type analysis of the outer pass in Forward over Reverse then no longer proved the saved index an integer, and a gather through a reshaped array stopped with a runtime activity error under static activity. Enzyme now marks an index that is used only to address memory when it is taped, and type analysis keeps such an index an integer across the insertion.",
+      "repairs": [
+        {
+          "id": "taped_gather_index",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [],
+      "fix": {
+        "branch": "dogfood",
+        "commits": [
+          {
+            "sha": "5f7ed4259e1d7eb661c3095aee68fa579d8f1d1c",
+            "title": "Preserve the integer role of saved address indices across nested differentiation",
+            "original": [
+              "5f7ed4259e1d7eb661c3095aee68fa579d8f1d1c"
+            ]
+          }
+        ],
+        "why_together": "One native commit marks taped address indices, teaches type analysis the mark and adds a type-analysis regression test."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "Enzyme.jl repair record",
+          "repo": "nsiccha/Enzyme.jl",
+          "sha": "fda38c2d760a29de0a9ec310facaa7d4f2e8830f",
+          "why": "deps/dogfood_repairs/taped_gather_index.toml, recorded libenzyme_build 5f7ed4259e1d7eb661c3095aee68fa579d8f1d1c."
+        }
+      ],
+      "draft": {
+        "title": "Type analysis treats an address index saved on a reverse tape as a possible float",
+        "body": "When a reverse pass caches a computed array index, it inserts the index into the tape aggregate next to the floating-point values it also saves. Differentiating that function again, as Forward over Reverse does, runs type analysis on the insertion.\n\nThe index was used only in `inbounds` address computations and in comparisons such as a bounds check. The `insertvalue` is a new use. Where a bounds check exposes an intermediate of the index expression to an error path, `mustRemainInteger` no longer holds, the saved index is typed `Anything`, and the outer pass reports that it needs runtime activity for a value that is an integer.\n\nProposed change: when a value that is only used as an address index is cached, tag it (`!enzyme_taped_index`). Type analysis lets the tape insertion of a tagged value keep the integer type and still checks every other use, including a reinterpretation of the bits.\n\nThe linked test compares a tagged index, an untagged one, one whose bits are reinterpreted and one behind a bounds check.\n\n[taped-index.ll](https://github.com/nsiccha/Enzyme/blob/5f7ed4259e1d7eb661c3095aee68fa579d8f1d1c/enzyme/test/TypeAnalysis/taped-index.ll)",
+        "prepared_at": "2026-11-28T01:30:00+00:00"
+      },
+      "validation": [
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/TypeAnalysis/taped-index.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 15 library on Julia 1.10.12. 7 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/taped_gather_index.jl"
+          ],
+          "julia": "1.10.12",
+          "native_build": "f109cb1d731ee1cee0436e31ad038f4fc0059570f62b30e906f3db9cff542ecd"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 18 library on Julia 1.12.7. 7 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/taped_gather_index.jl"
+          ],
+          "julia": "1.12.7",
+          "native_build": "2bd733d17e217097893d390856e37776a7cc2db5cc63a9000a54e091ca5dae02"
+        }
+      ]
+    },
+    {
+      "id": "native-heap-slot-zero-init",
+      "role": "fix",
+      "title": "A record moved to the heap is left unzeroed when its shadow is created only in the reverse pass",
+      "summary": "A frontend marks the call that initialises an allocation's reference slots, and Julia issues one for every stack slot that Enzyme moves to the garbage-collected heap. Enzyme's handler for that call also zeroes the shadow. When the shadow is created only in the reverse pass, the handler removed the call from the forward pass, and with it the zeroing of the allocation itself. From Julia 1.12 a function that returns a record of references and numbers writes only the numbers into its return buffer, so the buffer reached the heap with an unwritten reference slot and the next collection followed it. A Reverse gradient through a dynamically dispatched call of a function with a custom rule that returns a tuple of an array and a number died in gc_mark_obj8 or with \"GC error (probable corruption)\". The call now stays wherever the original function runs, and the shadow is zeroed in the pass that creates it, as before.",
+      "repairs": [
+        {
+          "id": "heap_slot_zero_init",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [
+        {
+          "relation": "related",
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/2672"
+        }
+      ],
+      "fix": {
+        "branch": "dogfood",
+        "commits": [
+          {
+            "sha": "355bde76aa04901596676558fcf14499d84b0fa1",
+            "title": "Keep the zeroing of a record in the forward pass when only its shadow waits for the reverse pass",
+            "original": [
+              "355bde76aa04901596676558fcf14499d84b0fa1"
+            ]
+          }
+        ],
+        "why_together": "One native commit keeps the zeroing call in the passes that run the original function and adds the IR regression test."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "Enzyme.jl repair record",
+          "repo": "nsiccha/Enzyme.jl",
+          "sha": "376fb4e57e3546bb111d010a9335730cc2db9573",
+          "why": "deps/dogfood_repairs/heap_slot_zero_init.toml, recorded libenzyme_build 355bde76aa04901596676558fcf14499d84b0fa1."
+        }
+      ],
+      "draft": {
+        "title": "Reverse mode erases the zeroing of a heap-moved allocation when its shadow is created only in the reverse pass",
+        "body": "A frontend can mark the call that initialises an allocation's reference slots with `\"enzyme_math\"=\"enzyme_zerotype\"`. Enzyme.jl does this for every stack slot that is moved to the garbage-collected heap. The handler in `handleKnownCallDerivatives` treats the call as serving two objects: the call itself zeroes the primal allocation, and the handler emits the same call on the shadow.\n\nWhen the shadow of the allocation is created only in the reverse pass, the forward pass must not zero it. Since #2672 the handler does that by force-erasing the original call in every mode that does not zero the shadow. In the augmented and the combined pass this also removes the zeroing of the primal allocation, although the primal runs there.\n\nThat matters whenever the primal does not write every slot itself. From Julia 1.12 a function that returns a record of references and numbers writes the numbers into its `sret` buffer and the references into a separate array of return roots, so the buffer's reference slot is never written. Moved to the heap without its zeroing, the buffer is a garbage-collected object with an undefined pointer field, and the tape keeps it reachable. The next collection follows that word: a segmentation fault in `gc_mark_obj8`, or `GC error (probable corruption)`. On Julia 1.12 and 1.13 this happens for a `Reverse` derivative through a dynamically dispatched call of a function with a custom rule that returns a tuple of an array and a floating-point number.\n\nProposed change: keep the call wherever the primal runs (`ReverseModePrimal` and `ReverseModeCombined`), and decide which pass zeroes the shadow as before.\n\nThe linked LLVM IR case allocates a record of a pointer and a number, zeroes it through a marked function and loads only the number back. It checks that the augmented function still zeroes the record and that the reverse function zeroes the shadow it creates.\n\n[zerotype-primal.ll](https://github.com/nsiccha/Enzyme/blob/355bde76aa04901596676558fcf14499d84b0fa1/enzyme/test/Enzyme/ReverseMode/zerotype-primal.ll)",
+        "prepared_at": "2026-11-28T07:45:00+00:00"
+      },
+      "validation": [
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/zerotype-primal.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 15 library on Julia 1.10.12. 54 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/mixed_return_buffer.jl"
+          ],
+          "julia": "1.10.12",
+          "native_build": "f109cb1d731ee1cee0436e31ad038f4fc0059570f62b30e906f3db9cff542ecd"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 18 library on Julia 1.12.7. 57 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/mixed_return_buffer.jl"
+          ],
+          "julia": "1.12.7",
+          "native_build": "2bd733d17e217097893d390856e37776a7cc2db5cc63a9000a54e091ca5dae02"
+        }
+      ]
+    },
+    {
+      "id": "native-const-origin-later-writes",
+      "role": "fix",
+      "title": "A later write of differentiable data makes a call copy what it read from a constant argument",
+      "summary": "A call's augmented pass copies what its reverse pass reads from memory that a later write may overwrite, and Enzyme counted every later store and every later call that may write as such a write. Julia's `mul!` reaches BLAS through a `gemv!` call that is not inlined. With a constant matrix, any later write into another array, such as `exp.(y)` stored into a buffer that existed before the product, made every gradient copy the whole matrix, because alias analysis cannot tell the buffer's data from the matrix's. Under static activity the memory of a constant argument holds no differentiable values, so a write that stores only differentiable data cannot reach it. Such writes are now a kind of their own, and they no longer make a call or a load cache what it reads from memory of constant origin. Runtime activity is unchanged, and so is a derivative that another derivative differentiates again.",
+      "repairs": [
+        {
+          "id": "const_origin_writes",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [
+        {
+          "relation": "related",
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3325"
+        }
+      ],
+      "fix": {
+        "branch": "dogfood",
+        "commits": [
+          {
+            "sha": "1d7334547281980ad429a2d344dce9595cd3d625",
+            "title": "Do not count writes of differentiable data as overwriting Const memory",
+            "original": [
+              "1d7334547281980ad429a2d344dce9595cd3d625"
+            ]
+          }
+        ],
+        "why_together": "One native commit adds the write kind and the two analyses that decide it, updates four IR tests whose caches go away or change order, and adds two."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "Enzyme.jl repair record",
+          "repo": "nsiccha/Enzyme.jl",
+          "sha": "31b8ae1f75c0044f90ad1bb83a41e9f415b5b554",
+          "why": "deps/dogfood_repairs/const_origin_writes.toml, recorded libenzyme_build 1d7334547281980ad429a2d344dce9595cd3d625."
+        }
+      ],
+      "draft": {
+        "title": "Reverse mode copies what a call reads from a constant argument when a later write stores only differentiable data",
+        "body": "A call's augmented pass caches what its reverse pass reads from memory that a later write may overwrite. `CacheAnalysis` counts every later store, and every later call that may write, as such a write unless alias analysis separates the two locations.\n\nStatic activity allows more. Memory reached from a constant argument holds no differentiable values: activity analysis holds every pointer derived from a constant argument, or loaded through one, inactive without searching for stores into it, which is the documented contract for `Const` storage. A store of an active floating-point value through an active pointer therefore cannot be a store into that memory. Neither can a call whose callee, analysed with the activity of the call's operands, makes only such stores and calls nothing else that writes.\n\nThe cost shows in Julia. `mul!(y, A, x)` reaches BLAS through `gemv!`, which Julia does not inline. With `A` constant, any later write into another array the function received, such as `exp.(y)` stored into a buffer that existed before the product, makes the `gemv` rule copy the whole matrix on every gradient.\n\nProposed change: a third kind of subsequent write, for writes that store only differentiable data. `compute_overwritten_args_for_one_callsite`, `is_origin_overwritten` and `is_load_uncacheable` skip such a write for memory of constant origin, which is memory reached from a constant argument through loads, `extractvalue` and merges. A load writes nothing, although LLVM counts an atomic load stronger than unordered as a write; Julia 1.13 opens every non-inlined function with such a load, its safepoint poll. Nothing changes under runtime activity. Nothing changes either in a module that another derivative differentiates again, which Enzyme.jl marks with the module flag `enzyme_no_tape_arena`: reading the matrix again keeps a pointer to constant memory in the tape, and an outer derivative cannot differentiate such a tape yet. `-enzyme-const-origin-writes=0` turns the change off.\n\nThe first linked test covers later stores and calls of differentiable data and of constants, also after an atomic load in the caller or the callee. The second covers the module flag.\n\n[constoriginlaterwrite.ll](https://github.com/nsiccha/Enzyme/blob/1d7334547281980ad429a2d344dce9595cd3d625/enzyme/test/Enzyme/ReverseMode/constoriginlaterwrite.ll)\n[constoriginlaterwrite-nested.ll](https://github.com/nsiccha/Enzyme/blob/1d7334547281980ad429a2d344dce9595cd3d625/enzyme/test/Enzyme/ReverseMode/constoriginlaterwrite-nested.ll)",
+        "prepared_at": "2026-11-29T01:40:00+00:00"
+      },
+      "validation": [
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/constoriginlaterwrite-nested.ll",
+            "enzyme/test/Enzyme/ReverseMode/constoriginlaterwrite.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 15 library on Julia 1.10.12. 17 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/const_origin_writes.jl"
+          ],
+          "julia": "1.10.12",
+          "native_build": "f109cb1d731ee1cee0436e31ad038f4fc0059570f62b30e906f3db9cff542ecd"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 18 library on Julia 1.12.7. 17 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/const_origin_writes.jl"
+          ],
+          "julia": "1.12.7",
+          "native_build": "2bd733d17e217097893d390856e37776a7cc2db5cc63a9000a54e091ca5dae02"
+        }
+      ]
+    },
+    {
+      "id": "native-branch-cache-invariant-group",
+      "role": "fix",
+      "title": "One loop iteration follows the wrong arm in reverse when its branch cache slot was stored more than once",
+      "summary": "Where several paths merge inside a loop and the conditions that chose the path cannot be computed again, each predecessor of the merge stores the index of its target into a cache slot before its terminator. A block that either jumps to the merge or goes on to a later arm stores on both paths, and the later arm stores again, so one iteration writes two or three indices into one slot and the reverse pass must read the last. All these stores and the load carried one invariant group, which tells LLVM that they hold the same value. Where loop unrolling peeled the first reverse iteration off, LLVM replaced the load by the first store, and the derivative of that iteration followed the wrong arm without an error. Julia's static Reverse lost the last cell's derivative, at every odd cell count on a znver3 host, in a loop whose body sums an array of length zero, one or more. Forward mode and runtime activity were right. Such a cache now carries no invariant group.",
+      "repairs": [
+        {
+          "id": "overwritten_branch_cache",
+          "covers": [
+            "native-prerequisite"
+          ]
+        }
+      ],
+      "upstream_refs": [
+        {
+          "relation": "related",
+          "url": "https://github.com/EnzymeAD/Enzyme/pull/3814"
+        }
+      ],
+      "fix": {
+        "branch": "dogfood",
+        "commits": [
+          {
+            "sha": "7eda089c5f91fb78549b95ff5f103874fddb4ece",
+            "title": "Leave the invariant group off a branch cache that one iteration stores more than once",
+            "original": [
+              "7eda089c5f91fb78549b95ff5f103874fddb4ece"
+            ]
+          }
+        ],
+        "why_together": "One native commit records a cache with more than one store per iteration as overwritten, so that its stores and loads get no invariant group, and adds the IR regression test."
+      },
+      "depends_on": [],
+      "requires": [
+        {
+          "name": "Enzyme.jl repair record",
+          "repo": "nsiccha/Enzyme.jl",
+          "sha": "17f1a4ac6fe2db8bfd410b469506c6234b928264",
+          "why": "deps/dogfood_repairs/overwritten_branch_cache.toml; deps/dogfood_libenzyme.toml at this commit declares libEnzyme 7eda089c5f91fb78549b95ff5f103874fddb4ece."
+        }
+      ],
+      "draft": {
+        "title": "Reverse mode puts an invariant group on a branch cache that one loop iteration stores more than once",
+        "body": "When several predecessors merge into a block inside a loop and the conditions that chose the path cannot be recomputed, `branchToCorrespondingTarget` records the choice: each predecessor stores the index of its target into a cache, one slot per iteration, before its terminator.\n\nA predecessor stores whether or not it then branches to the merge. A block that either jumps to the merge or goes on to a later arm stores its index on both paths, and the later arm, itself a predecessor, stores another index into the same slot. The reverse pass has to read the last one.\n\n`storeInstructionInCache` gives every store into a cache that cache's `!invariant.group`, and `loadFromCachePointer` gives it to the load. The group states that all loads and stores through one pointer carry the same value, which does not hold for such a slot. LLVM may take the first store, the one in the block that dominates the others, for the value. It does so once the address of the load is the same value as that store's address, as in a first reverse iteration that runtime loop unrolling peels off as its remainder. The reverse pass then follows the arm of the block that stored first, whichever arm the iteration took. The derivative of that one iteration is wrong, and nothing reports it.\n\nObserved from Julia in a loop over cells whose body sums an array: an empty, a one-element and a longer sum merge, the first two straight from the blocks that test the length. Static `Reverse` lost the last cell's derivative at every odd cell count on a `znver3` host, where LLVM unrolls the reverse loop by two with a remainder, and was right on a host LLVM names `generic`. Forward mode and runtime activity were right.\n\nProposed change: when some storing block has a successor other than the merge, record the cache as overwritten, so that its stores and loads get no invariant group. A cache that each iteration stores once keeps its group.\n\nThe linked LLVM IR case has both shapes. In `@earlyarms` two predecessors branch either to the merge or on to a later arm, and the test checks that no store into its caches and no load from them carries an invariant group. In `@latearms` every predecessor branches to the merge only, and its stores and loads keep theirs.\n\n[branchcacheoverwrite.ll](https://github.com/nsiccha/Enzyme/blob/7eda089c5f91fb78549b95ff5f103874fddb4ece/enzyme/test/Enzyme/ReverseMode/branchcacheoverwrite.ll)",
+        "prepared_at": "2026-11-29T01:40:00+00:00"
+      },
+      "validation": [
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "LLVM 16 plugin built from native Enzyme 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The listed fixtures recorded PASS.",
+          "tests": [
+            "enzyme/test/Enzyme/ReverseMode/branchcacheoverwrite.ll"
+          ],
+          "native_build": "0d4d40c11f2b766a7eb452e9a0e8f712d3161e98"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 15 library on Julia 1.10.12. 244 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/overwritten_branch_cache.jl"
+          ],
+          "julia": "1.10.12",
+          "native_build": "f109cb1d731ee1cee0436e31ad038f4fc0059570f62b30e906f3db9cff542ecd"
+        },
+        {
+          "base": "8fc3136ca458fff85e35b261bbdbddd8d6924513",
+          "result": "passed",
+          "detail": "Enzyme.jl 17f1a4ac6fe2db8bfd410b469506c6234b928264 with only the test checkout’s native pin changed to 0d4d40c11f2b766a7eb452e9a0e8f712d3161e98. The test loaded the staged LLVM 18 library on Julia 1.12.7. 244 assertions passed, 0 failed, 0 errored and 0 were marked broken.",
+          "tests": [
+            "Enzyme.jl test/overwritten_branch_cache.jl"
+          ],
+          "julia": "1.12.7",
+          "native_build": "2bd733d17e217097893d390856e37776a7cc2db5cc63a9000a54e091ca5dae02"
         }
       ]
     }
