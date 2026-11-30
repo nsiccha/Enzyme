@@ -1285,6 +1285,20 @@ bool writesToMemoryReadBy(const TypeResults *TR, llvm::AAResults &AA,
                           llvm::Instruction *maybeReader,
                           llvm::Instruction *maybeWriter);
 
+/// Return whether maybeWriter can write to memory that maybeReader reads in
+/// any iteration of the loops around it. writesToMemoryReadBy compares the two
+/// addresses as one iteration computes them, where a[i] and a[i - 1] never
+/// overlap; a copy of everything the load will read, taken before the loop,
+/// has to hold across iterations, where they do. So only facts that hold for
+/// every iteration are used: the object the load reads from, its TBAA type and
+/// the types TR found, but neither the offset within that object nor scoped
+/// noalias metadata.
+bool writesToMemoryReadByAnyIteration(const TypeResults *TR,
+                                      llvm::AAResults &AA,
+                                      llvm::TargetLibraryInfo &TLI,
+                                      llvm::LoadInst *maybeReader,
+                                      llvm::Instruction *maybeWriter);
+
 /// For each load out of a fresh allocation or alloca, whether memory that the
 /// load reads may be written between the allocation and the load (see
 /// arePointersGuaranteedNoAlias). The answer depends on the load alone, so a

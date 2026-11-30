@@ -3997,6 +3997,33 @@ bool overwritesToMemoryReadBy(const TypeResults *TR, llvm::AAResults &AA,
   return true;
 }
 
+/// Whether maybeWriter is a store of another type than li loads, by the type
+/// of the value it stores or of the memory it stores to: such a store does not
+/// write what li reads, whichever iteration either one runs in.
+static bool storesOtherTypeThanLoaded(const TypeResults &TR, llvm::LoadInst *li,
+                                      llvm::Instruction *maybeWriter) {
+  using namespace llvm;
+  auto si = dyn_cast<StoreInst>(maybeWriter);
+  if (!si)
+    return false;
+  auto TT = TR.query(li)[{-1}];
+  if (TT == BaseType::Unknown || TT == BaseType::Anything)
+    return false;
+  auto TT2 = TR.query(si->getValueOperand())[{-1}];
+  if (TT2 != BaseType::Unknown && TT2 != BaseType::Anything) {
+    if (TT != TT2)
+      return true;
+  }
+  auto &dl = li->getParent()->getParent()->getParent()->getDataLayout();
+  auto len = (dl.getTypeSizeInBits(si->getValueOperand()->getType()) + 7) / 8;
+  TT2 = TR.query(si->getPointerOperand()).Lookup(len, dl)[{-1}];
+  if (TT2 != BaseType::Unknown && TT2 != BaseType::Anything) {
+    if (TT != TT2)
+      return true;
+  }
+  return false;
+}
+
 static bool writesToMemoryReadBy(const TypeResults *TR, llvm::AAResults &AA,
                                  llvm::TargetLibraryInfo &TLI,
                                  const llvm::MemoryLocation *maybeReaderLoc,
@@ -4275,26 +4302,8 @@ static bool writesToMemoryReadBy(const TypeResults *TR, llvm::AAResults &AA,
   }
 
   if (auto li = dyn_cast_or_null<LoadInst>(maybeReader)) {
-    if (TR) {
-      auto TT = TR->query(li)[{-1}];
-      if (TT != BaseType::Unknown && TT != BaseType::Anything) {
-        if (auto si = dyn_cast<StoreInst>(maybeWriter)) {
-          auto TT2 = TR->query(si->getValueOperand())[{-1}];
-          if (TT2 != BaseType::Unknown && TT2 != BaseType::Anything) {
-            if (TT != TT2)
-              return false;
-          }
-          auto &dl = li->getParent()->getParent()->getParent()->getDataLayout();
-          auto len =
-              (dl.getTypeSizeInBits(si->getValueOperand()->getType()) + 7) / 8;
-          TT2 = TR->query(si->getPointerOperand()).Lookup(len, dl)[{-1}];
-          if (TT2 != BaseType::Unknown && TT2 != BaseType::Anything) {
-            if (TT != TT2)
-              return false;
-          }
-        }
-      }
-    }
+    if (TR && storesOtherTypeThanLoaded(*TR, li, maybeWriter))
+      return false;
     if (!isModSet(getModRefInfo(AA, maybeWriter, MemoryLocation::get(li))))
       return false;
   }
@@ -4375,6 +4384,27 @@ bool writesToMemoryReadBy(const TypeResults *TR, llvm::AAResults &AA,
                           llvm::Instruction *maybeWriter) {
   return writesToMemoryReadBy(TR, AA, TLI, /*maybeReaderLoc=*/nullptr,
                               maybeReader, maybeWriter);
+}
+
+/// Return whether maybeWriter can write to memory that maybeReader reads in
+/// any iteration of the loops around it
+bool writesToMemoryReadByAnyIteration(const TypeResults *TR,
+                                      llvm::AAResults &AA,
+                                      llvm::TargetLibraryInfo &TLI,
+                                      llvm::LoadInst *maybeReader,
+                                      llvm::Instruction *maybeWriter) {
+  using namespace llvm;
+  if (TR && storesOtherTypeThanLoaded(*TR, maybeReader, maybeWriter))
+    return false;
+  // Every iteration reads somewhere in the object the load's pointer is based
+  // on, as the type its TBAA tag names. The load's scoped noalias metadata is
+  // left out: like the pointer's offset, it describes a single iteration.
+  AAMDNodes tags;
+  tags.TBAA = maybeReader->getMetadata(LLVMContext::MD_tbaa);
+  return writesToMemoryReadBy(
+      AA, TLI,
+      MemoryLocation::getBeforeOrAfter(maybeReader->getPointerOperand(), tags),
+      maybeWriter);
 }
 
 // Find the base pointer of ptr and the offset in bytes from the start of
