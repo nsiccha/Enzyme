@@ -209,6 +209,9 @@ extern "C" {
 /// Print additional debug info relevant to performance
 extern llvm::cl::opt<bool> EnzymePrintPerf;
 extern llvm::cl::opt<bool> EnzymeNonPower2Cache;
+/// Refuse, rather than warn about, a pointer to data of an enzyme_const
+/// argument for which static activity analysis has no derivative storage
+extern llvm::cl::opt<bool> EnzymeMixedActivityError;
 extern llvm::cl::opt<bool> EnzymeBlasCopy;
 extern llvm::cl::opt<bool> EnzymeLapackCopy;
 extern llvm::cl::opt<bool> EnzymeJuliaAddrLoad;
@@ -354,6 +357,32 @@ public:
                 const llvm::Function *CodeRegion);
 };
 
+/// Metadata on a store of a pointer into a slot proven to hold only data of
+/// constant arguments (ConstantPlaces.h). Every load from such a slot is
+/// marked "enzyme_inactive", so nothing reads the slot's derivative.
+static constexpr const char *ConstantPlaceStoreMD = "enzyme_constant_place";
+
+/// Attribute on a pointer argument, in the copies ConstantPlaces.h makes, that
+/// may refer to data of an enzyme_const argument of the request.
+static constexpr const char *ConstantArgumentDataAttr =
+    "enzyme_constant_argument_data";
+
+/// What a mismatched-activity error says beyond naming the value. Without
+/// runtime activity the only derivative storage Enzyme has for a constant
+/// pointer is the data it points to, so continuing can write derivatives into
+/// that data. It is an error where that data belongs to an enzyme_const
+/// argument of the request.
+static constexpr const char *MixedActivityErrorHint =
+    ". This pointer leads to data of an enzyme_const argument, and it reaches "
+    "memory from which an active pointer may be read back. Static activity "
+    "analysis has no separate derivative storage for it: continuing would "
+    "use the pointer itself, so derivatives could be written into the "
+    "enzyme_const data. Enzyme proves a slot safe when it is stack or heap "
+    "memory allocated inside the differentiated code that only ever receives "
+    "pointers derived from enzyme_const arguments and whose every use is "
+    "visible; this one is not. -enzyme-mixed-activity-error=0 reports this "
+    "as a warning and continues, as earlier versions did";
+
 // Forward declaration needed for EmitFailure template
 llvm::Function *getFirstFunctionDefinition(llvm::Module &M);
 
@@ -403,6 +432,21 @@ static inline llvm::Function *isCalledFunction(llvm::Value *val) {
 
 class GradientUtils;
 struct RequestContext;
+/// Report a constant pointer used where static activity analysis needs a
+/// derivative pointer for it, when no frontend handles the case itself: an
+/// error if \p ConstantArgument (and EnzymeMixedActivityError), in which case
+/// continuing would write into data the request declared enzyme_const,
+/// otherwise the warning.
+static inline void ReportMixedActivity(const llvm::Instruction &I,
+                                       const std::string &Message,
+                                       bool ConstantArgument) {
+  if (ConstantArgument && EnzymeMixedActivityError) {
+    const char *Hint = MixedActivityErrorHint;
+    EmitFailure("MixedActivityError", I.getDebugLoc(), &I, Message, Hint);
+  } else
+    EmitWarningAlways("MixedActivityError", I, Message, MixedActivityHint);
+}
+
 llvm::Value *EmitNoDerivativeError(const std::string &message,
                                    llvm::Instruction &inst,
                                    GradientUtils *gutils, llvm::IRBuilder<> &B,

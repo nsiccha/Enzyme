@@ -1,4 +1,4 @@
-; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %OPnewLoadEnzyme -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg,adce)" -enzyme-preopt=false -S | FileCheck %s; fi
+; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %OPnewLoadEnzyme -enzyme-mixed-activity-error=0 -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg,adce)" -enzyme-preopt=false -S | FileCheck %s; fi
 
 ; The pointer of %v is a phi whose incoming values are the alloca %x and a
 ; pointer into the readonly argument %q. After the loop, %x is overwritten by %r, so

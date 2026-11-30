@@ -122,6 +122,12 @@ llvm::cl::opt<bool> EnzymeCheckDerivativeNaN(
 llvm::cl::opt<bool> EnzymeNonPower2Cache(
     "enzyme-non-power2-cache", cl::init(false), cl::Hidden,
     cl::desc("Disable caching of integers which are not a power of 2"));
+
+llvm::cl::opt<bool> EnzymeMixedActivityError(
+    "enzyme-mixed-activity-error", cl::init(true), cl::Hidden,
+    cl::desc("Refuse, rather than warn about, a pointer to data of an "
+             "enzyme_const argument for which static activity analysis has "
+             "no derivative storage"));
 }
 
 #define addAttribute addAttributeAtIndex

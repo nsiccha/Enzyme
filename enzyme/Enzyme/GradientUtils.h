@@ -574,6 +574,22 @@ public:
 
   llvm::ArrayRef<DIFFE_TYPE> ArgDiffeTypes;
 
+  /// The constant arguments of the function being differentiated that the
+  /// constant \p V comes from: those it is derived from or was loaded through,
+  /// by their numbers. None if \p V cannot carry a pointer, or is known to
+  /// point to integers only, which have no derivative.
+  void constantArgumentsOf(llvm::Value *V,
+                           llvm::SmallVectorImpl<unsigned> &Formals);
+
+  /// The constant \p V is used by \p I where static activity analysis needs
+  /// a derivative pointer for it, and no frontend handles the case itself.
+  /// Report \p Message: an error if \p V comes from an argument marked
+  /// ConstantArgumentDataAttr, where using the pointer itself would write
+  /// derivatives into enzyme_const data, else a warning. Collect it instead
+  /// while Logic.MixedActivitySink is set.
+  void mixedActivity(llvm::Instruction &I, llvm::Value *V,
+                     const std::string &Message);
+
 public:
   GradientUtils(EnzymeLogic &Logic, llvm::Function *newFunc_,
                 llvm::Function *oldFunc_, llvm::TargetLibraryInfo &TLI_,

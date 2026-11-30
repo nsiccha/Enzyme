@@ -478,9 +478,26 @@ public:
   std::string mangleFrom() const { return from.to_string(); }
 };
 
+/// A mismatched-activity diagnostic that was collected instead of reported.
+struct MixedActivityRecord {
+  /// The instruction it is about, null once that instruction is deleted.
+  llvm::WeakVH Where;
+  /// The function that was being differentiated, as GradientUtils::oldFunc.
+  llvm::Function *Differentiated;
+  std::string Message;
+  /// The constant arguments of that function its pointer comes from
+  /// (GradientUtils::constantArgumentsOf).
+  llvm::SmallVector<unsigned, 2> ConstantFormals;
+};
+
 class EnzymeLogic {
 public:
   PreProcessCache PPC;
+
+  /// While this is set, GradientUtils::mixedActivity appends to it and reports
+  /// nothing. The plugin sets it for a first attempt at a derivative, to learn
+  /// whether the request needs the proof in ConstantPlaces.h.
+  std::vector<MixedActivityRecord> *MixedActivitySink = nullptr;
 
   /// \p PostOpt is whether to perform basic
   ///  optimization of the function after synthesis

@@ -2546,8 +2546,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
                                                gutils, wrap(valOp), BR));
               finishCallbackBuilder(BR, BuilderZ);
             } else
-              EmitWarningAlways("MixedActivityError", call, ss.str(),
-                                MixedActivityHint);
+              gutils->mixedActivity(call, valOp, ss.str());
           }
           if (!dval)
             dval = gutils->invertPointerM(valOp, BuilderZ,

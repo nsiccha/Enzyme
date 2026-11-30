@@ -1445,7 +1445,11 @@ public:
 
       Value *diff = nullptr;
       bool needs_writebarrier = false;
-      if (!gutils->runtimeActivity && constantval) {
+      if (constantval && I.getMetadata(ConstantPlaceStoreMD)) {
+        // Every load from this slot is marked inactive, so nothing reads the
+        // slot's shadow, and the constant data is not offered as one.
+        diff = Constant::getNullValue(gutils->getShadowType(valType));
+      } else if (!gutils->runtimeActivity && constantval) {
         if (anyPointer && vd[{-1, -1}] != BaseType::Integer) {
           if (!isa<UndefValue>(orig_val) &&
               !isa<ConstantPointerNull>(orig_val)) {
@@ -1462,8 +1466,7 @@ public:
               if (diff)
                 needs_writebarrier = true;
             } else
-              EmitWarningAlways("MixedActivityError", I, ss.str(),
-                                MixedActivityHint);
+              gutils->mixedActivity(I, orig_val, ss.str());
           }
         }
       }
@@ -1697,7 +1700,11 @@ public:
           Value *valueop = nullptr;
 
           bool needs_writebarrier = false;
-          if (constantval) {
+          if (constantval && I.getMetadata(ConstantPlaceStoreMD)) {
+            // Every load from this slot is marked inactive, so nothing reads
+            // the slot's shadow, and the constant data is not offered as one.
+            valueop = Constant::getNullValue(gutils->getShadowType(valType));
+          } else if (constantval) {
             if (!gutils->runtimeActivity) {
               if (dt.isPossiblePointer() && vd[{-1, -1}] != BaseType::Integer) {
                 if (!isa<UndefValue>(orig_val) &&
@@ -1715,8 +1722,7 @@ public:
                     if (valueop)
                       needs_writebarrier = true;
                   } else
-                    EmitWarningAlways("MixedActivityError", I, ss.str(),
-                                      MixedActivityHint);
+                    gutils->mixedActivity(I, orig_val, ss.str());
                 }
               }
             }

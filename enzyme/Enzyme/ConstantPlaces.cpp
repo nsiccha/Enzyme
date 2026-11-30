@@ -1,0 +1,1198 @@
+//===- ConstantPlaces.cpp - Memory that only holds constant-argument data -===//
+//
+//                             Enzyme Project
+//
+// Part of the Enzyme Project, under the Apache License v2.0 with LLVM
+// Exceptions. See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+// If using this code in an academic setting, please cite the following:
+// @incollection{enzymeNeurips,
+// title = {Instead of Rewriting Foreign Code for Machine Learning,
+//          Automatically Synthesize Fast Gradients},
+// author = {Moses, William S. and Churavy, Valentin},
+// booktitle = {Advances in Neural Information Processing Systems 33},
+// year = {2020},
+// note = {To appear in},
+// }
+//
+//===----------------------------------------------------------------------===//
+//
+// Static activity is decided per argument at a call. A function that keeps an
+// enzyme_const pointer in a slot and passes the slot on by reference, beside
+// slots that hold active pointers, hands its callee one pointer through which
+// both are reached: the closure of a C++ lambda that captures by reference, or
+// a context struct. The callee must treat everything loaded through it as
+// active, and the only derivative storage Enzyme has for the constant pointer
+// is the constant data itself, so the reverse pass would add derivatives into
+// that data.
+//
+// This file proves, before differentiation, which slots only ever receive
+// pointers derived from constant arguments. It runs a field-sensitive
+// points-to and escape analysis over the memory that the functions reachable
+// from the differentiated function allocate themselves. A slot qualifies when
+// every store into it is visible and stores constant data, and every read of
+// it is visible. Loads from such slots are marked inactive, which is exactly
+// what static activity analysis could not see across the call, and pointer
+// stores into them are marked so that no derivative pointer is asked for.
+//
+// The marks describe one differentiation request, so they are placed on
+// copies of the functions concerned, never on the functions themselves.
+//
+//===----------------------------------------------------------------------===//
+
+#include "ConstantPlaces.h"
+
+#include "LibraryFuncs.h"
+
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/DataLayout.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Module.h"
+#include "llvm/Transforms/Utils/Cloning.h"
+
+#include <algorithm>
+#include <limits>
+#include <map>
+#include <memory>
+#include <set>
+#include <unordered_map>
+#include <vector>
+
+using namespace llvm;
+
+namespace {
+
+/// The most slots one pointer is followed to. A pointer that may refer to
+/// more is treated as unknown, and what it referred to as escaped.
+constexpr unsigned MaxPlaces = 8;
+
+/// The most passes over the reachable functions, and over the slots when
+/// proving them, before giving up.
+constexpr unsigned MaxRounds = 64;
+
+/// The most pointer slots, other accesses and copies recorded for one
+/// allocation before it is treated as escaped. With MaxPlaces and MaxRounds
+/// this keeps the analysis linear in the size of the reachable functions.
+constexpr size_t MaxAccesses = 128;
+
+/// Length of a memory transfer whose length is not a constant.
+constexpr uint64_t UnknownLength = std::numeric_limits<uint64_t>::max();
+
+/// A byte offset into an allocation the analysis follows.
+struct Place {
+  unsigned Object;
+  int64_t Offset;
+
+  bool operator==(const Place &O) const {
+    return Object == O.Object && Offset == O.Offset;
+  }
+  bool operator<(const Place &O) const {
+    return Object != O.Object ? Object < O.Object : Offset < O.Offset;
+  }
+};
+
+/// What a pointer may refer to.
+struct PointsTo {
+  /// Data of an enzyme_const argument, or a pointer read out of such data.
+  bool Const = false;
+  /// Anything the analysis does not follow.
+  bool Unknown = false;
+  /// More than MaxPlaces slots were merged; Places is no longer extended.
+  bool Overflowed = false;
+  /// Slots of followed allocations, sorted.
+  SmallVector<Place, 2> Places;
+
+  bool onlyPlaces() const { return !Const && !Unknown && !Places.empty(); }
+};
+
+/// A range of bytes of an allocation.
+struct Range {
+  int64_t Offset;
+  uint64_t Size;
+
+  bool operator<(const Range &O) const {
+    return Offset != O.Offset ? Offset < O.Offset : Size < O.Size;
+  }
+  bool overlaps(int64_t Start, uint64_t Length) const {
+    // A length that is not known reaches the end of the allocation.
+    bool BeforeEnd = Size == UnknownLength || Start < Offset + (int64_t)Size;
+    bool AfterStart =
+        Length == UnknownLength || Offset < Start + (int64_t)Length;
+    return BeforeEnd && AfterStart;
+  }
+};
+
+/// Bytes of one followed allocation copied into another.
+struct Copy {
+  unsigned Target;
+  int64_t TargetOffset;
+  int64_t SourceOffset;
+  uint64_t Length;
+
+  bool operator<(const Copy &O) const {
+    if (Target != O.Target)
+      return Target < O.Target;
+    if (TargetOffset != O.TargetOffset)
+      return TargetOffset < O.TargetOffset;
+    if (SourceOffset != O.SourceOffset)
+      return SourceOffset < O.SourceOffset;
+    return Length < O.Length;
+  }
+};
+
+/// An allocation made by a reachable function: an alloca or a call to an
+/// allocation function.
+struct Object {
+  Instruction *Allocation;
+  /// Its address reached memory or code the analysis does not follow, so
+  /// its contents may be read and written unseen.
+  bool Escaped = false;
+  /// Something other than plain integers and followed pointers was written:
+  /// floating point data, an integer that may carry the bits of a pointer,
+  /// or data whose kind is not known.
+  bool HoldsOther = false;
+  /// What pointer stores put at each offset.
+  std::map<int64_t, PointsTo> Pointers;
+  /// Offsets pointers are loaded from.
+  std::set<int64_t> PointerReads;
+  /// Writes of anything but a followed pointer: stores of other types, and
+  /// bytes set or copied in from memory that is not followed. A pointer read
+  /// back from such bytes may be any pointer.
+  std::set<Range> OtherWrites;
+  /// Bytes copied in from data of a constant argument. A pointer read back
+  /// from them refers to constant data.
+  std::set<Range> ConstCopies;
+  /// Loads of anything but a pointer.
+  std::set<Range> OtherReads;
+  /// Copies of this allocation's bytes into other followed allocations.
+  std::set<Copy> CopiesOut;
+  /// Followed allocations whose bytes were copied into this one, and the
+  /// bytes they were copied over.
+  std::set<unsigned> CopiedFrom;
+  std::set<Range> CopiedOver;
+  /// Set by prove(): this allocation only ever holds integers and pointers
+  /// to constant data.
+  bool Constant = false;
+};
+
+static bool fixedStoreSize(const DataLayout &DL, Type *T, uint64_t &Size) {
+  if (!T->isSized())
+    return false;
+  auto TS = DL.getTypeStoreSize(T);
+  if (TS.isScalable())
+    return false;
+#if LLVM_VERSION_MAJOR >= 16
+  Size = TS.getFixedValue();
+#else
+  Size = TS.getFixedSize();
+#endif
+  return true;
+}
+
+class ConstantPlaceAnalysis {
+  Function &Root;
+  const DataLayout &DL;
+  function_ref<const TargetLibraryInfo &(Function &)> GetTLI;
+
+  /// The functions reachable from Root through direct calls, in the order
+  /// they were found.
+  SmallVector<Function *, 16> Functions;
+  SmallPtrSet<Function *, 16> Reachable;
+
+  std::vector<Object> Objects;
+  DenseMap<const Instruction *, unsigned> ObjectOf;
+
+  /// Node based, so that references stay valid while values are added.
+  std::unordered_map<const Value *, PointsTo> Values;
+  std::unordered_map<const Function *, PointsTo> Returns;
+
+  /// Integer arguments, and functions returning integers, that may carry the
+  /// bits of a pointer (mayCarryPointer).
+  SmallPtrSet<const Argument *, 8> CarryingFormals;
+  SmallPtrSet<const Function *, 8> CarryingReturns;
+
+  bool Changed = false;
+  /// The functions hold something the analysis does not model at all.
+  bool Unsupported = false;
+  /// Data other than integers is written through a pointer that may refer to
+  /// constant data. Such a write is not differentiated under enzyme_const, so
+  /// nothing is marked rather than hide it.
+  bool ConstantWritten = false;
+
+  std::map<Place, bool> Proven;
+
+public:
+  ConstantPlaceAnalysis(
+      Function &Root,
+      function_ref<const TargetLibraryInfo &(Function &)> GetTLI)
+      : Root(Root), DL(Root.getParent()->getDataLayout()), GetTLI(GetTLI) {}
+
+  /// Whether the functions were followed; \p Prove also finds the slots.
+  bool run(ArrayRef<DIFFE_TYPE> ArgActivity, bool Prove) {
+    reach(Root);
+    for (Argument &Arg : Root.args()) {
+      if (!Arg.getType()->isPointerTy())
+        continue;
+      PointsTo &P = Values[&Arg];
+      if (Arg.getArgNo() < ArgActivity.size() &&
+          ArgActivity[Arg.getArgNo()] == DIFFE_TYPE::CONSTANT)
+        P.Const = true;
+      else
+        P.Unknown = true;
+    }
+
+    for (unsigned Round = 0;; ++Round) {
+      if (Round == MaxRounds)
+        return false;
+      Changed = false;
+      // Functions grows while it is walked.
+      for (size_t i = 0; i < Functions.size(); ++i)
+        for (Instruction &I : instructions(*Functions[i]))
+          visit(I);
+      escapeCrowded();
+      copyContents();
+      escapeContents();
+      if (Unsupported)
+        return false;
+      if (!Changed)
+        break;
+    }
+    if (Prove && !ConstantWritten)
+      prove();
+    return true;
+  }
+
+  ArrayRef<Function *> functions() const { return Functions; }
+
+  /// Whether \p Arg may refer to data of a constant argument of Root.
+  bool constantData(const Argument &Arg) {
+    return Arg.getType()->isPointerTy() && get(&Arg).Const;
+  }
+
+  /// Whether every slot \p Ptr may refer to is proven to hold constant data.
+  bool provenPlaces(const Value *Ptr) {
+    const PointsTo &P = get(Ptr);
+    if (!P.onlyPlaces() || P.Overflowed)
+      return false;
+    for (Place Pl : P.Places) {
+      auto Found = Proven.find(Pl);
+      if (Found == Proven.end() || !Found->second)
+        return false;
+    }
+    return true;
+  }
+
+private:
+  void reach(Function &F) {
+    if (!Reachable.insert(&F).second)
+      return;
+    Functions.push_back(&F);
+    Changed = true;
+    // A function whose address is taken can be called with arguments that are
+    // not seen here. Root's address is taken by the differentiation request
+    // itself, and its arguments are given by that request.
+    if (&F != &Root && F.hasAddressTaken())
+      for (Argument &Arg : F.args()) {
+        if (Arg.getType()->isPointerTy())
+          Values[&Arg].Unknown = true;
+        else
+          CarryingFormals.insert(&Arg);
+      }
+  }
+
+  /// Whether a call to \p F is followed into its body.
+  bool followed(const CallBase &CB, Function *F) {
+    if (!F || F->isDeclaration() || F->isVarArg() ||
+        F->arg_size() != CB.arg_size())
+      return false;
+    if (F->getFunctionType() != CB.getFunctionType())
+      return false;
+    // A function with a custom derivative is not differentiated through its
+    // body, and one marked inactive is not differentiated at all.
+    if (hasCustomRuleMetadata(F) || F->hasFnAttribute("enzyme_inactive"))
+      return false;
+    // Nor is a library function Enzyme knows by name, which a copy under
+    // another name would no longer be.
+    StringRef Name = F->getName();
+    LibFunc Known;
+    if (GetTLI(*F).getLibFunc(*F, Known) || extractBLAS(Name) ||
+        startsWith(Name, "MPI_") || startsWith(Name, "PMPI_") ||
+        startsWith(Name, "__kmpc"))
+      return false;
+    for (Argument &Arg : F->args())
+      if (Arg.hasInAllocaAttr() || Arg.hasPreallocatedAttr())
+        return false;
+    return true;
+  }
+
+  const PointsTo &get(const Value *V) {
+    static const PointsTo Nothing;
+    static const PointsTo Anything = [] {
+      PointsTo P;
+      P.Unknown = true;
+      return P;
+    }();
+    if (isa<ConstantPointerNull>(V) || isa<UndefValue>(V))
+      return Nothing;
+    if (isa<Constant>(V))
+      return Anything;
+    auto Found = Values.find(V);
+    return Found == Values.end() ? Nothing : Found->second;
+  }
+
+  bool escape(unsigned O) {
+    if (Objects[O].Escaped)
+      return false;
+    Objects[O].Escaped = true;
+    Changed = true;
+    return true;
+  }
+
+  void escape(const PointsTo &P) {
+    for (Place Pl : P.Places)
+      escape(Pl.Object);
+  }
+
+  /// Add \p From to \p Into; whether \p Into grew.
+  bool join(PointsTo &Into, const PointsTo &From) {
+    bool Grew = false;
+    if (From.Const && !Into.Const)
+      Into.Const = Grew = true;
+    if (From.Unknown && !Into.Unknown)
+      Into.Unknown = Grew = true;
+    if (From.Overflowed && !Into.Overflowed)
+      Into.Overflowed = Into.Unknown = Grew = true;
+    for (Place Pl : From.Places) {
+      if (Into.Overflowed) {
+        // What the pointer may refer to is no longer listed, so writes
+        // through it would go unseen.
+        escape(Pl.Object);
+        continue;
+      }
+      auto Where = std::lower_bound(Into.Places.begin(), Into.Places.end(), Pl);
+      if (Where != Into.Places.end() && *Where == Pl)
+        continue;
+      Into.Places.insert(Where, Pl);
+      Grew = true;
+    }
+    if (!Into.Overflowed && Into.Places.size() > MaxPlaces) {
+      Into.Overflowed = Into.Unknown = Grew = true;
+      escape(Into);
+    }
+    return Grew;
+  }
+
+  /// Add \p From to a part of the analysis state.
+  void update(PointsTo &Into, const PointsTo &From) {
+    if (join(Into, From))
+      Changed = true;
+  }
+
+  unsigned object(Instruction &I) {
+    auto Found = ObjectOf.find(&I);
+    if (Found != ObjectOf.end())
+      return Found->second;
+    unsigned Index = Objects.size();
+    Objects.emplace_back();
+    Objects.back().Allocation = &I;
+    ObjectOf[&I] = Index;
+    PointsTo Self;
+    Self.Places.push_back({Index, 0});
+    update(Values[&I], Self);
+    return Index;
+  }
+
+  void holdsOther(Object &O) {
+    if (!O.HoldsOther) {
+      O.HoldsOther = true;
+      Changed = true;
+    }
+  }
+
+  /// Whether the value \p V, which is not of pointer type, may carry the bits
+  /// of a pointer that is neither null nor a pointer into constant data.
+  /// LLVM copies a struct of one pointer as one integer, so an integer can.
+  /// Memory behind an inactive pointer must hold no such value: Enzyme takes
+  /// everything read through an inactive pointer to be inactive.
+  bool mayCarryPointer(const Value *V) {
+    SmallPtrSet<const Value *, 8> Seen;
+    return mayCarryPointer(V, Seen);
+  }
+
+  bool mayCarryPointer(const Value *V, SmallPtrSetImpl<const Value *> &Seen) {
+    Type *T = V->getType();
+    if (T->isFloatingPointTy())
+      return false;
+    if (!T->isIntegerTy())
+      return true;
+    if (T->getIntegerBitWidth() < DL.getPointerSizeInBits())
+      return false;
+    if (isa<ConstantData>(V))
+      return false;
+    if (auto *Arg = dyn_cast<Argument>(V))
+      return CarryingFormals.count(Arg);
+    // A value that depends on itself (a loop counter) adds nothing, and one
+    // with a long history is not followed to its end.
+    const unsigned MaxValues = 32;
+    if (!Seen.insert(V).second)
+      return false;
+    if (Seen.size() > MaxValues)
+      return true;
+    if (auto *LI = dyn_cast<LoadInst>(V)) {
+      const PointsTo &Ptr = get(LI->getPointerOperand());
+      if (Ptr.Unknown)
+        return true;
+      uint64_t Size;
+      if (!fixedStoreSize(DL, T, Size))
+        return true;
+      unsigned PointerSize = DL.getPointerSize();
+      for (Place Pl : Ptr.Places) {
+        const Object &O = Objects[Pl.Object];
+        if (O.Escaped || O.HoldsOther)
+          return true;
+        for (auto &Field : O.Pointers)
+          if (Range{Field.first, PointerSize}.overlaps(Pl.Offset, Size))
+            return true;
+      }
+      // Constant data, or plain integers of a followed allocation.
+      return false;
+    }
+    if (auto *PI = dyn_cast<PtrToIntInst>(V)) {
+      const PointsTo &Ptr = get(PI->getPointerOperand());
+      return Ptr.Unknown || !Ptr.Places.empty();
+    }
+    if (auto *CB = dyn_cast<CallBase>(V)) {
+      if (!isa<IntrinsicInst>(CB)) {
+        Function *Callee =
+            dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+        return CB->hasOperandBundles() || !followed(*CB, Callee) ||
+               CarryingReturns.count(Callee);
+      }
+      for (const Use &Arg : CB->args())
+        if (mayCarryPointer(Arg, Seen))
+          return true;
+      return false;
+    }
+    if (isa<BinaryOperator>(V) || isa<CastInst>(V) || isa<PHINode>(V) ||
+        isa<FreezeInst>(V)) {
+      for (const Use &Op : cast<Instruction>(V)->operands())
+        if (mayCarryPointer(Op, Seen))
+          return true;
+      return false;
+    }
+    if (auto *Sel = dyn_cast<SelectInst>(V))
+      return mayCarryPointer(Sel->getTrueValue(), Seen) ||
+             mayCarryPointer(Sel->getFalseValue(), Seen);
+    return true;
+  }
+
+  /// Record bytes of \p O written as anything but a followed pointer.
+  void otherWrite(Object &O, Range R) {
+    if (O.OtherWrites.insert(R).second)
+      Changed = true;
+  }
+
+  /// Record bytes of \p O copied in from data of a constant argument.
+  void constCopy(Object &O, Range R) {
+    if (O.ConstCopies.insert(R).second)
+      Changed = true;
+  }
+
+  /// What a pointer loaded from \p Pl may refer to.
+  void contents(Place Pl, PointsTo &Result) {
+    Object &O = Objects[Pl.Object];
+    unsigned PointerSize = DL.getPointerSize();
+    if (O.Escaped) {
+      Result.Unknown = true;
+    } else {
+      // Only bytes stored as this pointer are known to hold it.
+      for (const Range &R : O.OtherWrites)
+        if (R.overlaps(Pl.Offset, PointerSize)) {
+          Result.Unknown = true;
+          break;
+        }
+      for (auto &Field : O.Pointers)
+        if (Field.first != Pl.Offset &&
+            Range{Field.first, PointerSize}.overlaps(Pl.Offset, PointerSize)) {
+          Result.Unknown = true;
+          break;
+        }
+      for (const Range &R : O.ConstCopies)
+        if (R.overlaps(Pl.Offset, PointerSize)) {
+          Result.Const = true;
+          break;
+        }
+    }
+    auto Found = O.Pointers.find(Pl.Offset);
+    if (Found != O.Pointers.end()) {
+      PointsTo Held = Found->second;
+      join(Result, Held);
+    }
+  }
+
+  /// The pointers in \p Length bytes at \p Pl leave what the analysis
+  /// follows, so whatever they refer to may be reached unseen.
+  void leak(Place Pl, uint64_t Length) {
+    Object &O = Objects[Pl.Object];
+    // escapeContents does this for all of an escaped allocation.
+    if (O.Escaped)
+      return;
+    unsigned PointerSize = DL.getPointerSize();
+    SmallVector<unsigned, 2> Leaked;
+    for (auto &Field : O.Pointers)
+      if (Range{Field.first, PointerSize}.overlaps(Pl.Offset, Length))
+        for (Place Held : Field.second.Places)
+          Leaked.push_back(Held.Object);
+    for (unsigned L : Leaked)
+      escape(L);
+  }
+
+  /// A use of pointers the analysis does not model.
+  void unknownUse(Instruction &I) {
+    for (Value *Op : I.operands())
+      if (Op->getType()->isPointerTy())
+        escape(get(Op));
+    if (I.getType()->isPointerTy())
+      setUnknown(I);
+  }
+
+  void setUnknown(Instruction &I) {
+    PointsTo &P = Values[&I];
+    if (!P.Unknown) {
+      P.Unknown = true;
+      Changed = true;
+    }
+  }
+
+  void visit(Instruction &I) {
+    if (isa<AllocaInst>(I)) {
+      object(I);
+      return;
+    }
+    if (auto *LI = dyn_cast<LoadInst>(&I))
+      return visitLoad(*LI);
+    if (auto *SI = dyn_cast<StoreInst>(&I))
+      return visitStore(*SI);
+    if (auto *GEP = dyn_cast<GetElementPtrInst>(&I))
+      return visitGEP(*GEP);
+    if (auto *CB = dyn_cast<CallBase>(&I))
+      return visitCall(*CB);
+    if (isa<BitCastInst>(I) || isa<AddrSpaceCastInst>(I) ||
+        isa<FreezeInst>(I)) {
+      if (I.getType()->isPointerTy() &&
+          I.getOperand(0)->getType()->isPointerTy()) {
+        PointsTo From = get(I.getOperand(0));
+        update(Values[&I], From);
+        return;
+      }
+      return unknownUse(I);
+    }
+    if (auto *Phi = dyn_cast<PHINode>(&I)) {
+      if (!Phi->getType()->isPointerTy())
+        return unknownUse(I);
+      for (Value *Incoming : Phi->incoming_values()) {
+        PointsTo From = get(Incoming);
+        update(Values[&I], From);
+      }
+      return;
+    }
+    if (auto *Sel = dyn_cast<SelectInst>(&I)) {
+      if (!Sel->getType()->isPointerTy())
+        return unknownUse(I);
+      PointsTo True = get(Sel->getTrueValue());
+      PointsTo False = get(Sel->getFalseValue());
+      update(Values[&I], True);
+      update(Values[&I], False);
+      return;
+    }
+    if (auto *Ret = dyn_cast<ReturnInst>(&I)) {
+      Value *V = Ret->getReturnValue();
+      if (V && !V->getType()->isPointerTy() && mayCarryPointer(V) &&
+          CarryingReturns.insert(I.getFunction()).second)
+        Changed = true;
+      if (V && V->getType()->isPointerTy()) {
+        PointsTo From = get(V);
+        Function *F = I.getFunction();
+        update(Returns[F], From);
+        // The caller of the differentiated function, or a caller that is not
+        // seen, receives the pointer.
+        if (F == &Root || F->hasAddressTaken())
+          escape(From);
+      }
+      return;
+    }
+    // Comparing addresses neither reads nor publishes what they refer to.
+    if (isa<ICmpInst>(I))
+      return;
+    unknownUse(I);
+  }
+
+  void visitLoad(LoadInst &LI) {
+    uint64_t Size;
+    if (LI.isVolatile() || LI.isAtomic() ||
+        !fixedStoreSize(DL, LI.getType(), Size))
+      return unknownUse(LI);
+    PointsTo Ptr = get(LI.getPointerOperand());
+    Type *T = LI.getType();
+    if (T->isPointerTy()) {
+      PointsTo Result;
+      // A pointer kept in constant data refers to constant data.
+      Result.Const = Ptr.Const;
+      Result.Unknown = Ptr.Unknown;
+      for (Place Pl : Ptr.Places) {
+        Objects[Pl.Object].PointerReads.insert(Pl.Offset);
+        contents(Pl, Result);
+      }
+      update(Values[&LI], Result);
+      return;
+    }
+    for (Place Pl : Ptr.Places) {
+      Objects[Pl.Object].OtherReads.insert({Pl.Offset, Size});
+      // Any value but a floating point number may carry a pointer onwards.
+      if (!T->isFloatingPointTy())
+        leak(Pl, Size);
+    }
+  }
+
+  void visitStore(StoreInst &SI) {
+    Value *V = SI.getValueOperand();
+    Type *T = V->getType();
+    uint64_t Size;
+    if (SI.isVolatile() || SI.isAtomic() || !fixedStoreSize(DL, T, Size))
+      return unknownUse(SI);
+    PointsTo Ptr = get(SI.getPointerOperand());
+    if (T->isPointerTy()) {
+      PointsTo Held = get(V);
+      // A pointer kept where it is not followed may be used unseen.
+      if (Ptr.Unknown || Ptr.Const)
+        escape(Held);
+      if (Ptr.Const)
+        ConstantWritten = true;
+      for (Place Pl : Ptr.Places)
+        update(Objects[Pl.Object].Pointers[Pl.Offset], Held);
+      return;
+    }
+    bool Integer = T->isIntegerTy();
+    if (Ptr.Const && !Integer)
+      ConstantWritten = true;
+    bool Plain = Integer && !mayCarryPointer(V);
+    for (Place Pl : Ptr.Places) {
+      Object &O = Objects[Pl.Object];
+      otherWrite(O, {Pl.Offset, Size});
+      if (!Plain)
+        holdsOther(O);
+    }
+  }
+
+  void visitGEP(GetElementPtrInst &GEP) {
+    if (!GEP.getType()->isPointerTy() ||
+        !GEP.getPointerOperandType()->isPointerTy())
+      return unknownUse(GEP);
+    PointsTo Base = get(GEP.getPointerOperand());
+    PointsTo Result;
+    Result.Const = Base.Const;
+    Result.Unknown = Base.Unknown;
+    APInt Offset(DL.getIndexTypeSizeInBits(GEP.getType()), 0);
+    if (GEP.accumulateConstantOffset(DL, Offset)) {
+      for (Place Pl : Base.Places)
+        Result.Places.push_back({Pl.Object, Pl.Offset + Offset.getSExtValue()});
+      std::sort(Result.Places.begin(), Result.Places.end());
+    } else if (!Base.Places.empty()) {
+      // An offset that is not known reaches any slot of the allocation.
+      escape(Base);
+      Result.Unknown = true;
+    }
+    update(Values[&GEP], Result);
+  }
+
+  void visitTransfer(MemTransferInst &MT) {
+    if (MT.isVolatile())
+      return unknownUse(MT);
+    PointsTo Target = get(MT.getRawDest());
+    PointsTo Source = get(MT.getRawSource());
+    uint64_t Length = UnknownLength;
+    if (auto *C = dyn_cast<ConstantInt>(MT.getLength()))
+      Length = C->getZExtValue();
+    if (Target.Const)
+      ConstantWritten = true;
+    bool SeenTarget =
+        !Target.Unknown && !Target.Const && Length != UnknownLength;
+    bool SeenSource =
+        !Source.Unknown && !Source.Const && Length != UnknownLength;
+    bool ConstSource = Source.Const && !Source.Unknown &&
+                       Source.Places.empty() && Length != UnknownLength;
+    for (Place From : Source.Places) {
+      Object &O = Objects[From.Object];
+      if (!SeenTarget) {
+        O.OtherReads.insert({From.Offset, Length});
+        leak(From, Length);
+      }
+      if (Length != UnknownLength)
+        for (Place To : Target.Places)
+          O.CopiesOut.insert({To.Object, To.Offset, From.Offset, Length});
+    }
+    for (Place To : Target.Places) {
+      Object &O = Objects[To.Object];
+      if (ConstSource) {
+        // A copy of constant data is constant data.
+        constCopy(O, {To.Offset, Length});
+      } else if (!SeenSource) {
+        otherWrite(O, {To.Offset, Length});
+        holdsOther(O);
+      }
+      for (Place From : Source.Places)
+        O.CopiedFrom.insert(From.Object);
+      if (SeenSource && !Source.Places.empty())
+        O.CopiedOver.insert({To.Offset, Length});
+    }
+  }
+
+  void visitSet(MemSetInst &MS) {
+    if (MS.isVolatile())
+      return unknownUse(MS);
+    PointsTo Target = get(MS.getRawDest());
+    if (Target.Const)
+      ConstantWritten = true;
+    // Zero bytes are null pointers and zero integers.
+    if (auto *C = dyn_cast<ConstantInt>(MS.getValue()))
+      if (C->isZero())
+        return;
+    uint64_t Length = UnknownLength;
+    if (auto *C = dyn_cast<ConstantInt>(MS.getLength()))
+      Length = C->getZExtValue();
+    for (Place To : Target.Places) {
+      Object &O = Objects[To.Object];
+      otherWrite(O, {To.Offset, Length});
+      holdsOther(O);
+    }
+  }
+
+  void visitCall(CallBase &CB) {
+    if (auto *MT = dyn_cast<MemTransferInst>(&CB))
+      return visitTransfer(*MT);
+    if (auto *MS = dyn_cast<MemSetInst>(&CB))
+      return visitSet(*MS);
+    if (auto *II = dyn_cast<IntrinsicInst>(&CB)) {
+      switch (II->getIntrinsicID()) {
+      case Intrinsic::lifetime_start:
+      case Intrinsic::lifetime_end:
+      case Intrinsic::dbg_declare:
+      case Intrinsic::dbg_value:
+      case Intrinsic::dbg_label:
+      case Intrinsic::assume:
+      case Intrinsic::donothing:
+      case Intrinsic::prefetch:
+      case Intrinsic::experimental_noalias_scope_decl:
+        return;
+      case Intrinsic::launder_invariant_group:
+      case Intrinsic::strip_invariant_group: {
+        PointsTo From = get(II->getArgOperand(0));
+        update(Values[&CB], From);
+        return;
+      }
+      default:
+        return unknownUse(CB);
+      }
+    }
+
+    Function *Callee =
+        dyn_cast<Function>(CB.getCalledOperand()->stripPointerCasts());
+    if (Callee) {
+      StringRef Name = Callee->getName();
+      // A derivative requested inside the differentiated code is rewritten by
+      // the pass that called us, in an order this analysis does not know.
+      if (Name.contains("__enzyme_")) {
+        Unsupported = true;
+        return;
+      }
+      TargetLibraryInfo &TLI =
+          const_cast<TargetLibraryInfo &>(GetTLI(*CB.getFunction()));
+      if (CB.getType()->isPointerTy() && isAllocationCall(&CB, TLI)) {
+        object(CB);
+        return;
+      }
+      // Releasing an allocation neither reads nor publishes its contents.
+      if (isDeallocationFunction(Name, TLI))
+        return;
+    }
+
+    if (CB.hasOperandBundles() || !followed(CB, Callee)) {
+      // Another call may still be followed into this function, and this one
+      // hands it arguments that are not recorded.
+      if (Callee && !Callee->isDeclaration())
+        for (Argument &Arg : Callee->args()) {
+          if (!Arg.getType()->isPointerTy()) {
+            if (CarryingFormals.insert(&Arg).second)
+              Changed = true;
+          } else if (!Values[&Arg].Unknown) {
+            Values[&Arg].Unknown = true;
+            Changed = true;
+          }
+        }
+      return unknownUse(CB);
+    }
+
+    reach(*Callee);
+    for (Argument &Arg : Callee->args()) {
+      Value *Actual = CB.getArgOperand(Arg.getArgNo());
+      if (!Arg.getType()->isPointerTy()) {
+        // Aggregates and vectors are not followed.
+        if (mayCarryPointer(Actual) && CarryingFormals.insert(&Arg).second)
+          Changed = true;
+        continue;
+      }
+      PointsTo From = get(Actual);
+      update(Values[&Arg], From);
+    }
+    if (CB.getType()->isPointerTy()) {
+      PointsTo From = Returns[Callee];
+      update(Values[&CB], From);
+    }
+  }
+
+  /// An allocation with more recorded accesses than MaxAccesses is no longer
+  /// followed slot by slot.
+  void escapeCrowded() {
+    for (unsigned Index = 0; Index < Objects.size(); ++Index) {
+      Object &O = Objects[Index];
+      size_t Records = O.Pointers.size() + O.PointerReads.size() +
+                       O.OtherWrites.size() + O.ConstCopies.size() +
+                       O.OtherReads.size() + O.CopiesOut.size() +
+                       O.CopiedFrom.size() + O.CopiedOver.size();
+      if (!O.Escaped && Records > MaxAccesses)
+        escape(Index);
+    }
+  }
+
+  /// A copy carries the pointers of its source to the same offsets of its
+  /// target, and with them the bytes whose contents are not followed.
+  void copyContents() {
+    unsigned PointerSize = DL.getPointerSize();
+    struct Carried {
+      unsigned Target;
+      Range Bytes;
+      bool Const;
+    };
+    for (unsigned Source = 0; Source < Objects.size(); ++Source) {
+      // The sets of another allocation, or of this one, are changed only
+      // after this one's have been walked.
+      std::vector<std::pair<Place, PointsTo>> Moves;
+      std::vector<Carried> Ranges;
+      Object &O = Objects[Source];
+      if (O.Escaped) {
+        // What an escaped allocation holds is not known, so neither is what
+        // its copies hold.
+        SmallVector<unsigned, 4> Targets;
+        for (const Copy &C : O.CopiesOut)
+          Targets.push_back(C.Target);
+        for (unsigned Target : Targets)
+          escape(Target);
+        continue;
+      }
+      for (const Copy &C : O.CopiesOut) {
+        for (auto &Field : O.Pointers) {
+          if (Field.first < C.SourceOffset ||
+              Field.first + PointerSize > C.SourceOffset + (int64_t)C.Length)
+            continue;
+          PointsTo Held = Field.second;
+          Moves.push_back(
+              {{C.Target, C.TargetOffset + (Field.first - C.SourceOffset)},
+               Held});
+        }
+        int64_t End = C.SourceOffset + (int64_t)C.Length;
+        auto Carry = [&](const std::set<Range> &From, bool Const) {
+          for (const Range &R : From) {
+            if (!R.overlaps(C.SourceOffset, C.Length))
+              continue;
+            int64_t Low = std::max(R.Offset, C.SourceOffset);
+            int64_t High = R.Size == UnknownLength
+                               ? End
+                               : std::min(R.Offset + (int64_t)R.Size, End);
+            Ranges.push_back({C.Target,
+                              {C.TargetOffset + (Low - C.SourceOffset),
+                               (uint64_t)(High - Low)},
+                              Const});
+          }
+        };
+        Carry(O.OtherWrites, false);
+        Carry(O.ConstCopies, true);
+      }
+      for (auto &Move : Moves)
+        update(Objects[Move.first.Object].Pointers[Move.first.Offset],
+               Move.second);
+      for (const Carried &R : Ranges) {
+        if (R.Const)
+          constCopy(Objects[R.Target], R.Bytes);
+        else
+          otherWrite(Objects[R.Target], R.Bytes);
+      }
+    }
+  }
+
+  /// Whatever an escaped allocation holds may be reached through it.
+  void escapeContents() {
+    for (unsigned O = 0; O < Objects.size(); ++O) {
+      if (!Objects[O].Escaped)
+        continue;
+      SmallVector<unsigned, 4> Held;
+      for (auto &Field : Objects[O].Pointers)
+        for (Place Pl : Field.second.Places)
+          Held.push_back(Pl.Object);
+      for (unsigned H : Held)
+        escape(H);
+    }
+  }
+
+  /// Whether the pointer at \p Offset of \p O is only ever read and written
+  /// as that pointer.
+  bool wholeField(const Object &O, int64_t Offset) {
+    unsigned PointerSize = DL.getPointerSize();
+    for (const Range &R : O.OtherWrites)
+      if (R.overlaps(Offset, PointerSize))
+        return false;
+    for (const Range &R : O.ConstCopies)
+      if (R.overlaps(Offset, PointerSize))
+        return false;
+    for (const Range &R : O.OtherReads)
+      if (R.overlaps(Offset, PointerSize))
+        return false;
+    for (auto &Field : O.Pointers)
+      if (Field.first != Offset &&
+          Range{Field.first, PointerSize}.overlaps(Offset, PointerSize))
+        return false;
+    for (int64_t Read : O.PointerReads)
+      if (Read != Offset &&
+          Range{Read, PointerSize}.overlaps(Offset, PointerSize))
+        return false;
+    // A copy must take or replace the pointer as a whole.
+    auto Splits = [&](int64_t Start, uint64_t Length) {
+      bool Covers =
+          Start <= Offset && Offset + PointerSize <= Start + (int64_t)Length;
+      return !Covers && Range{Start, Length}.overlaps(Offset, PointerSize);
+    };
+    for (const Copy &C : O.CopiesOut)
+      if (Splits(C.SourceOffset, C.Length))
+        return false;
+    for (const Range &R : O.CopiedOver)
+      if (Splits(R.Offset, R.Size))
+        return false;
+    return true;
+  }
+
+  /// The largest set of slots and allocations that hold constant data given
+  /// that the others in the set do.
+  void prove() {
+    unsigned PointerSize = DL.getPointerSize();
+    for (unsigned Index = 0; Index < Objects.size(); ++Index) {
+      Object &O = Objects[Index];
+      O.Constant = !O.Escaped && !O.HoldsOther;
+      for (auto &Field : O.Pointers)
+        Proven[{Index, Field.first}] = !O.Escaped && !Field.second.Unknown &&
+                                       !Field.second.Overflowed &&
+                                       wholeField(O, Field.first);
+    }
+    // A load is marked only if every slot it may read is proven, and a slot
+    // whose store asks for no derivative pointer must not be read by a load
+    // that is left unmarked. So the slots one load may read stand or fall
+    // together.
+    std::vector<const PointsTo *> Reads;
+    for (Function *F : Functions)
+      for (Instruction &I : instructions(*F))
+        if (auto *LI = dyn_cast<LoadInst>(&I))
+          if (LI->getType()->isPointerTy()) {
+            const PointsTo &Ptr = get(LI->getPointerOperand());
+            if (!Ptr.Places.empty())
+              Reads.push_back(&Ptr);
+          }
+    for (unsigned Round = 0;; ++Round) {
+      if (Round == MaxRounds) {
+        // The slots depend on one another in a longer chain than is followed.
+        for (auto &Slot : Proven)
+          Slot.second = false;
+        for (Object &O : Objects)
+          O.Constant = false;
+        return;
+      }
+      bool Shrunk = false;
+      for (const PointsTo *Read : Reads) {
+        bool All = !Read->Const && !Read->Unknown && !Read->Overflowed;
+        for (Place Pl : Read->Places) {
+          auto Found = Proven.find(Pl);
+          All &= Found != Proven.end() && Found->second;
+        }
+        if (All)
+          continue;
+        for (Place Pl : Read->Places) {
+          auto Found = Proven.find(Pl);
+          if (Found != Proven.end() && Found->second) {
+            Found->second = false;
+            Shrunk = true;
+          }
+        }
+      }
+      for (unsigned Index = 0; Index < Objects.size(); ++Index) {
+        Object &O = Objects[Index];
+        for (auto &Field : O.Pointers) {
+          bool &Holds = Proven[{Index, Field.first}];
+          if (!Holds)
+            continue;
+          bool Still = true;
+          // A pointer to an allocation is constant data only if the
+          // allocation never holds anything active.
+          for (Place Held : Field.second.Places)
+            Still &= Objects[Held.Object].Constant;
+          // A copy of the slot is read through the copy.
+          for (const Copy &C : O.CopiesOut) {
+            if (Field.first < C.SourceOffset ||
+                Field.first + PointerSize > C.SourceOffset + (int64_t)C.Length)
+              continue;
+            auto Copied = Proven.find(
+                {C.Target, C.TargetOffset + (Field.first - C.SourceOffset)});
+            Still &= Copied != Proven.end() && Copied->second;
+          }
+          if (!Still) {
+            Holds = false;
+            Shrunk = true;
+          }
+        }
+        if (!O.Constant)
+          continue;
+        bool Still = true;
+        for (auto &Field : O.Pointers)
+          Still &= Proven[{Index, Field.first}];
+        for (unsigned Source : O.CopiedFrom)
+          Still &= Objects[Source].Constant;
+        if (!Still) {
+          O.Constant = false;
+          Shrunk = true;
+        }
+      }
+      if (!Shrunk)
+        break;
+    }
+  }
+};
+
+} // namespace
+
+Function *specializeConstantPlaces(
+    Function &Root, ArrayRef<DIFFE_TYPE> ArgActivity,
+    function_ref<const TargetLibraryInfo &(Function &)> GetTLI, bool Prove,
+    SmallVectorImpl<Function *> &Clones,
+    SmallPtrSetImpl<Argument *> &ConstantData) {
+  if (Root.isDeclaration())
+    return nullptr;
+  bool AnyConstant = false;
+  for (Argument &Arg : Root.args())
+    AnyConstant |= Arg.getType()->isPointerTy() &&
+                   Arg.getArgNo() < ArgActivity.size() &&
+                   ArgActivity[Arg.getArgNo()] == DIFFE_TYPE::CONSTANT;
+  if (!AnyConstant)
+    return nullptr;
+
+  ConstantPlaceAnalysis Analysis(Root, GetTLI);
+  if (!Analysis.run(ArgActivity, Prove))
+    return nullptr;
+
+  for (Function *F : Analysis.functions())
+    for (Argument &Arg : F->args())
+      if (Analysis.constantData(Arg))
+        ConstantData.insert(&Arg);
+
+  SmallVector<Instruction *, 16> Loads, Stores;
+  SmallPtrSet<Function *, 8> Needed;
+  for (Function *F : Analysis.functions())
+    for (Instruction &I : instructions(*F)) {
+      if (auto *LI = dyn_cast<LoadInst>(&I)) {
+        if (LI->getType()->isPointerTy() &&
+            Analysis.provenPlaces(LI->getPointerOperand())) {
+          Loads.push_back(LI);
+          Needed.insert(F);
+        }
+      } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+        if (SI->getValueOperand()->getType()->isPointerTy() &&
+            Analysis.provenPlaces(SI->getPointerOperand())) {
+          Stores.push_back(SI);
+          Needed.insert(F);
+        }
+      }
+    }
+  if (Loads.empty() && Stores.empty())
+    return nullptr;
+
+  // A function that receives constant data is copied as well, so that a
+  // pointer to it for which there is still no derivative storage is reported
+  // as one.
+  for (Argument *Arg : ConstantData)
+    Needed.insert(Arg->getParent());
+
+  // A caller of a copied function is copied as well, so that the marks are
+  // only reached from this request.
+  auto Callee = [](Instruction &I) -> Function * {
+    auto *CB = dyn_cast<CallBase>(&I);
+    return CB ? dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts())
+              : nullptr;
+  };
+  DenseMap<Function *, SmallVector<Function *, 2>> CallersOf;
+  for (Function *F : Analysis.functions())
+    for (Instruction &I : instructions(*F))
+      if (Function *Called = Callee(I))
+        CallersOf[Called].push_back(F);
+  SmallVector<Function *, 8> Todo(Needed.begin(), Needed.end());
+  while (!Todo.empty()) {
+    auto Callers = CallersOf.find(Todo.pop_back_val());
+    if (Callers == CallersOf.end())
+      continue;
+    for (Function *Caller : Callers->second)
+      if (Needed.insert(Caller).second)
+        Todo.push_back(Caller);
+  }
+  if (!Needed.count(&Root))
+    return nullptr;
+
+  DenseMap<Function *, Function *> CopyOf;
+  DenseMap<Function *, std::unique_ptr<ValueToValueMapTy>> Maps;
+  for (Function *F : Analysis.functions()) {
+    if (!Needed.count(F))
+      continue;
+    auto Map = std::make_unique<ValueToValueMapTy>();
+    Function *Copied = CloneFunction(F, *Map);
+    Copied->setName(F->getName() + ".constplaces");
+    Copied->setLinkage(GlobalValue::InternalLinkage);
+    Copied->setVisibility(GlobalValue::DefaultVisibility);
+    Copied->setDSOLocal(true);
+    Copied->setComdat(nullptr);
+    CopyOf[F] = Copied;
+    Maps[F] = std::move(Map);
+    Clones.push_back(Copied);
+  }
+  for (auto &Pair : CopyOf)
+    for (Instruction &I : instructions(*Pair.second))
+      if (Function *Called = Callee(I)) {
+        auto Found = CopyOf.find(Called);
+        if (Found != CopyOf.end() &&
+            cast<CallBase>(I).getCalledOperand() == Called)
+          cast<CallBase>(I).setCalledFunction(Found->second);
+      }
+
+  LLVMContext &Ctx = Root.getContext();
+  for (Argument *Arg : ConstantData)
+    if (Function *Copied = CopyOf.lookup(Arg->getParent()))
+      Copied->getArg(Arg->getArgNo())
+          ->addAttr(Attribute::get(Ctx, ConstantArgumentDataAttr));
+  MDNode *Mark = MDNode::get(Ctx, {});
+  for (Instruction *LI : Loads)
+    if (auto *Copied =
+            dyn_cast_or_null<Instruction>(Maps[LI->getFunction()]->lookup(LI)))
+      Copied->setMetadata("enzyme_inactive", Mark);
+  for (Instruction *SI : Stores)
+    if (auto *Copied =
+            dyn_cast_or_null<Instruction>(Maps[SI->getFunction()]->lookup(SI)))
+      Copied->setMetadata(ConstantPlaceStoreMD, Mark);
+  return CopyOf[&Root];
+}

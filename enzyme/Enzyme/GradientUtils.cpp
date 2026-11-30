@@ -673,6 +673,90 @@ Value *GradientUtils::getOrInsertConditionalIndex(Value *val, LoopContext &lc,
   return red;
 }
 
+/// Whether a value of type \p Ty can carry a pointer.
+static bool carriesPointer(Type *Ty) {
+  if (Ty->isPtrOrPtrVectorTy())
+    return true;
+  if (auto ST = dyn_cast<StructType>(Ty))
+    return llvm::any_of(ST->elements(), carriesPointer);
+  if (auto AT = dyn_cast<ArrayType>(Ty))
+    return carriesPointer(AT->getElementType());
+  return false;
+}
+
+/// Whether the memory the pointer \p V refers to, whose types are \p TT, is
+/// known to hold nothing but integers. Such memory has no derivative, so a
+/// constant pointer to it can serve as its own derivative pointer.
+static bool pointsToIntegersOnly(const Value *V, const TypeTree &TT,
+                                 const DataLayout &DL) {
+  if (TT[{-1, -1}] == BaseType::Integer)
+    return true;
+  bool CanBeNull = false, CanBeFreed = false;
+  uint64_t Bytes = V->getPointerDereferenceableBytes(DL, CanBeNull, CanBeFreed);
+  if (Bytes == 0)
+    return false;
+  for (uint64_t Byte = 0; Byte < Bytes; ++Byte)
+    if (TT[{-1, (int)Byte}] != BaseType::Integer)
+      return false;
+  return true;
+}
+
+void GradientUtils::constantArgumentsOf(Value *V,
+                                        SmallVectorImpl<unsigned> &Formals) {
+  if (!carriesPointer(V->getType()))
+    return;
+  if (V->getType()->isPointerTy() &&
+      pointsToIntegersOnly(V, TR.query(V),
+                           oldFunc->getParent()->getDataLayout()))
+    return;
+  // Follow the value back to where it came from: through address
+  // computations and casts, and through the memory it was loaded from, since
+  // what a constant argument points to is constant as far as it reaches.
+  const size_t MaxValues = 64;
+  SmallPtrSet<Value *, 8> Seen;
+  SmallVector<Value *, 8> Todo = {V};
+  while (!Todo.empty() && Seen.size() < MaxValues) {
+    Value *Cur = Todo.pop_back_val();
+    if (!Seen.insert(Cur).second)
+      continue;
+    if (auto Arg = dyn_cast<Argument>(Cur)) {
+      if (Arg->getParent() == oldFunc &&
+          Arg->getArgNo() < ArgDiffeTypes.size() &&
+          ArgDiffeTypes[Arg->getArgNo()] == DIFFE_TYPE::CONSTANT &&
+          !llvm::is_contained(Formals, Arg->getArgNo()))
+        Formals.push_back(Arg->getArgNo());
+    } else if (auto Phi = dyn_cast<PHINode>(Cur)) {
+      Todo.append(Phi->op_begin(), Phi->op_end());
+    } else if (auto Sel = dyn_cast<SelectInst>(Cur)) {
+      Todo.push_back(Sel->getTrueValue());
+      Todo.push_back(Sel->getFalseValue());
+    } else if (auto Ins = dyn_cast<InsertValueInst>(Cur)) {
+      Todo.push_back(Ins->getAggregateOperand());
+      Todo.push_back(Ins->getInsertedValueOperand());
+    } else if (isa<GetElementPtrInst>(Cur) || isa<CastInst>(Cur) ||
+               isa<LoadInst>(Cur) || isa<ExtractValueInst>(Cur) ||
+               isa<FreezeInst>(Cur)) {
+      Todo.push_back(cast<Instruction>(Cur)->getOperand(0));
+    }
+  }
+}
+
+void GradientUtils::mixedActivity(Instruction &I, Value *V,
+                                  const std::string &Message) {
+  SmallVector<unsigned, 2> Formals;
+  constantArgumentsOf(V, Formals);
+  if (Logic.MixedActivitySink) {
+    Logic.MixedActivitySink->push_back(
+        MixedActivityRecord{llvm::WeakVH(&I), oldFunc, Message, Formals});
+    return;
+  }
+  bool ConstantArgument = false;
+  for (unsigned Formal : Formals)
+    ConstantArgument |=
+        oldFunc->getAttributes().hasParamAttr(Formal, ConstantArgumentDataAttr);
+  ReportMixedActivity(I, Message, ConstantArgument);
+}
+
 bool GradientUtils::onlyActiveUseInLoopIsPHI(const Instruction *val,
                                              const PHINode *phi) const {
   auto L = OrigLI->getLoopFor(phi->getParent());
@@ -7066,8 +7150,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                     wrap(op), BR));
                 finishCallbackBuilder(BR, bb);
               } else
-                EmitWarningAlways("MixedActivityError", *arg, ss.str(),
-                                  MixedActivityHint);
+                mixedActivity(*arg, op, ss.str());
             }
           }
         }
@@ -7183,8 +7266,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                                             wrap(tval), BR));
           finishCallbackBuilder(BR, bb);
         } else
-          EmitWarningAlways("MixedActivityError", *arg, ss.str(),
-                            MixedActivityHint);
+          mixedActivity(*arg, tval, ss.str());
       }
       if (!itval) {
         itval = invertPointerM(tval, bb, TT);
@@ -7206,8 +7288,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                                             wrap(fval), BR));
           finishCallbackBuilder(BR, bb);
         } else
-          EmitWarningAlways("MixedActivityError", *arg, ss.str(),
-                            MixedActivityHint);
+          mixedActivity(*arg, fval, ss.str());
       }
       if (!ifval) {
         ifval = invertPointerM(fval, bb, TT);
@@ -7582,8 +7663,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                                               this, wrap(preval), BR));
               finishCallbackBuilder(BR, pre);
             } else
-              EmitWarningAlways("MixedActivityError", *phi, ss.str(),
-                                MixedActivityHint);
+              mixedActivity(*phi, preval, ss.str());
           }
           if (!val) {
             val = invertPointerM(preval, pre, TT);
@@ -7658,8 +7738,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                                               this, wrap(preval), BR));
               finishCallbackBuilder(BR, pre);
             } else
-              EmitWarningAlways("MixedActivityError", *phi, ss.str(),
-                                MixedActivityHint);
+              mixedActivity(*phi, preval, ss.str());
           }
           if (!val) {
             val = invertPointerM(preval, pre, TT);

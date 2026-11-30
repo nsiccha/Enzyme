@@ -74,6 +74,7 @@
 #include "llvm/Transforms/Utils/Cloning.h"
 
 #include "ActivityAnalysis.h"
+#include "ConstantPlaces.h"
 #include "DiffeGradientUtils.h"
 #include "EnzymeCallMarkers.h"
 #include "EnzymeLogic.h"
@@ -109,6 +110,11 @@ llvm::cl::opt<bool> EnzymeLTOPreLink(
 llvm::cl::opt<bool>
     EnzymePostOpt("enzyme-postopt", cl::init(false), cl::Hidden,
                   cl::desc("Run enzymepostprocessing optimizations"));
+
+llvm::cl::opt<bool> EnzymeConstantPlaces(
+    "enzyme-constant-places", cl::init(true), cl::Hidden,
+    cl::desc("Prove which slots of memory only hold data of constant "
+             "arguments before differentiating with static activity"));
 
 llvm::cl::opt<bool> EnzymeAttributor("enzyme-attributor", cl::init(false),
                                      cl::Hidden,
@@ -404,6 +410,24 @@ static constexpr auto allowedAAKinds(long)
 class EnzymeBase {
 public:
   EnzymeLogic Logic;
+  // The copy specializeConstantPlaces made for a function, the activities of
+  // its arguments and a mode: nullptr if a first attempt at the derivative met
+  // no mismatched activity, or the proof found nothing.
+  std::map<std::tuple<Function *, std::vector<DIFFE_TYPE>, DerivativeMode>,
+           Function *>
+      ConstantPlaceRoots;
+  SmallVector<Function *, 8> ConstantPlaceClones;
+  // What a first attempt created for a request that was then differentiated
+  // from a copy.
+  SmallVector<WeakVH, 8> SupersededFunctions;
+  // What such a first attempt met, and the derivatives it met it in. One of
+  // these is still reported if a derivative outlives the first attempt.
+  struct SupersededMismatch {
+    SmallVector<WeakVH, 2> Derivatives;
+    std::string Message;
+    bool ConstantArgument;
+  };
+  std::vector<SupersededMismatch> SupersededMismatches;
   // Functions whose Enzyme calls have been lowered, so postopt may inline
   // them into their callers.
   SmallPtrSet<Function *, 16> lowered;
@@ -1439,6 +1463,227 @@ public:
     return true;
   }
 
+  /// Differentiate \p fn in a mode whose result needs no tape from another
+  /// request: ForwardMode, ForwardModeError or ReverseModeCombined.
+  Function *CreateUnsplitDerivative(RequestContext context, Function *fn,
+                                    DerivativeMode mode,
+                                    const std::vector<DIFFE_TYPE> &constants,
+                                    TypeAnalysis &TA,
+                                    const FnTypeInfo &type_args,
+                                    const Options &options) {
+    if (mode != DerivativeMode::ReverseModeCombined)
+      return Logic.CreateForwardDiff(
+          context, fn, options.retType, constants, TA,
+          /*should return*/ options.primalReturn, mode, options.freeMemory,
+          options.runtimeActivity, options.strongZero, options.width,
+          /*addedType*/ nullptr, type_args, options.subsequent_calls_may_write,
+          options.overwritten_args,
+          /*augmented*/ nullptr);
+    bool AtomicAdd = isGPUArch(Triple(fn->getParent()->getTargetTriple()));
+    return Logic.CreatePrimalAndGradient(
+        context,
+        (ReverseCacheKey){.todiff = fn,
+                          .retType = options.retType,
+                          .constant_args = constants,
+                          .subsequent_calls_may_write =
+                              options.subsequent_calls_may_write,
+                          .overwritten_args = options.overwritten_args,
+                          .returnUsed = options.primalReturn,
+                          .shadowReturnUsed = false,
+                          .mode = mode,
+                          .width = options.width,
+                          .freeMemory = options.freeMemory,
+                          .AtomicAdd = AtomicAdd,
+                          .additionalType = nullptr,
+                          .forceAnonymousTape = false,
+                          .typeInfo = type_args,
+                          .runtimeActivity = options.runtimeActivity,
+                          .strongZero = options.strongZero},
+        TA, /*augmented*/ nullptr);
+  }
+
+  /// The function to differentiate for a request for \p fn: \p fn itself, or
+  /// a copy of it in which the slots that only hold data of constant
+  /// arguments are proven and marked (ConstantPlaces.h).
+  ///
+  /// Activity is decided per argument, so a callee cannot tell a constant
+  /// pointer from an active one once both sit in memory it receives by
+  /// reference, and Enzyme then has no derivative storage for the constant
+  /// one. Whether a request meets that shows when it is differentiated, so
+  /// this differentiates \p fn as it is, collecting what would be reported
+  /// as mismatched activity. A request that meets none is not changed: the
+  /// derivative is cached, and the caller finds it. One that does and gets a
+  /// copy starts over from the copy: what the first attempt cached is
+  /// forgotten, so that this request and later ones report what they meet;
+  /// eraseConstantPlaceLeftovers reports what was met in a derivative that
+  /// is found again by other means and so outlives the first attempt.
+  /// Without a copy the first attempt stands, and what it met is reported
+  /// here: as an error where the pointer comes from an argument that may
+  /// refer to enzyme_const data of the request, which the copies mark and
+  /// GradientUtils::mixedActivity then sees for itself.
+  Function *constantPlaceRoot(CallInst *CI, Function *fn, DerivativeMode mode,
+                              const std::vector<DIFFE_TYPE> &constants,
+                              const Options &options) {
+    auto Request = std::make_tuple(fn, constants, mode);
+    auto Known = ConstantPlaceRoots.find(Request);
+    if (Known != ConstantPlaceRoots.end())
+      return Known->second ? Known->second : fn;
+
+    // New functions are appended to the module, so those of the first attempt
+    // are the ones that follow this declaration.
+    Module &M = *fn->getParent();
+    Function *Mark = Function::Create(
+        FunctionType::get(Type::getVoidTy(M.getContext()), false),
+        GlobalValue::ExternalLinkage, "__enzyme_constplaces_first_attempt", &M);
+
+    std::vector<MixedActivityRecord> Mismatches;
+    assert(!Logic.MixedActivitySink);
+    Logic.MixedActivitySink = &Mismatches;
+    {
+      IRBuilder<> Builder(CI);
+      TypeAnalysis TA(Logic);
+      FnTypeInfo type_args = populate_type_args(TA, fn, mode);
+      CreateUnsplitDerivative(RequestContext(CI, &Builder), fn, mode, constants,
+                              TA, type_args, options);
+    }
+    Logic.MixedActivitySink = nullptr;
+
+    SmallPtrSet<Function *, 32> Created;
+    for (auto It = std::next(Mark->getIterator()), End = M.end(); It != End;
+         ++It)
+      Created.insert(&*It);
+    Mark->eraseFromParent();
+
+    Function *Proven = nullptr;
+    SmallPtrSet<Argument *, 8> ConstantData;
+    if (!Mismatches.empty())
+      Proven = specializeConstantPlaces(
+          *fn, constants,
+          [&](Function &F) -> const TargetLibraryInfo & {
+            return Logic.PPC.FAM.getResult<TargetLibraryAnalysis>(F);
+          },
+          EnzymeConstantPlaces, ConstantPlaceClones, ConstantData);
+    ConstantPlaceRoots.emplace(Request, Proven);
+
+    // What the first attempt met is an error where the pointer comes from an
+    // argument that may hold enzyme_const data.
+    for (MixedActivityRecord &Mismatch : Mismatches) {
+      Function *Original = Mismatch.Differentiated;
+      for (const auto &Pair : Logic.PPC.cache)
+        if (Pair.second == Mismatch.Differentiated) {
+          Original = Pair.first.first;
+          break;
+        }
+      bool ConstantArgument = false;
+      for (unsigned Formal : Mismatch.ConstantFormals)
+        ConstantArgument |= Formal < Original->arg_size() &&
+                            ConstantData.count(Original->getArg(Formal));
+      if (!Proven) {
+        // The first attempt is the derivative.
+        Value *Where = Mismatch.Where;
+        ReportMixedActivity(
+            Where ? *cast<Instruction>(Where)
+                  : *Mismatch.Differentiated->getEntryBlock().begin(),
+            Mismatch.Message, ConstantArgument);
+        continue;
+      }
+      // The request starts over, and reports what it meets then. A derivative
+      // of the first attempt may still be found again by other means than the
+      // caches (the derivatives of a function whose address is taken are
+      // kept in a global), so what was met in it is kept for the end.
+      SupersededMismatch Kept{{}, Mismatch.Message, ConstantArgument};
+      for (const auto &Pair : Logic.AugmentedCachedFunctions)
+        if (Pair.first.fn == Original && Created.count(Pair.second.fn))
+          Kept.Derivatives.emplace_back(Pair.second.fn);
+      for (const auto &Pair : Logic.ReverseCachedFunctions)
+        if (Pair.first.todiff == Original && Created.count(Pair.second))
+          Kept.Derivatives.emplace_back(Pair.second);
+      for (const auto &Pair : Logic.ForwardCachedFunctions)
+        if (Pair.first.todiff == Original && Created.count(Pair.second))
+          Kept.Derivatives.emplace_back(Pair.second);
+      if (!Kept.Derivatives.empty())
+        SupersededMismatches.push_back(std::move(Kept));
+    }
+    if (!Proven)
+      return fn;
+
+    for (auto It = Logic.AugmentedCachedFunctions.begin();
+         It != Logic.AugmentedCachedFunctions.end();)
+      It = Created.count(It->second.fn)
+               ? Logic.AugmentedCachedFunctions.erase(It)
+               : std::next(It);
+    for (auto It = Logic.ReverseCachedFunctions.begin();
+         It != Logic.ReverseCachedFunctions.end();)
+      It = Created.count(It->second) ? Logic.ReverseCachedFunctions.erase(It)
+                                     : std::next(It);
+    for (auto It = Logic.ForwardCachedFunctions.begin();
+         It != Logic.ForwardCachedFunctions.end();)
+      It = Created.count(It->second) ? Logic.ForwardCachedFunctions.erase(It)
+                                     : std::next(It);
+    for (auto It = Logic.NoFreeCachedFunctions.begin();
+         It != Logic.NoFreeCachedFunctions.end();)
+      It = Created.count(It->second) ? Logic.NoFreeCachedFunctions.erase(It)
+                                     : std::next(It);
+    for (Function *F : Created)
+      SupersededFunctions.emplace_back(F);
+    return Proven;
+  }
+
+  /// Erase what served a request only as input or as a first attempt: the
+  /// copies made for specializeConstantPlaces, and what a first attempt
+  /// created before its request started over from a copy. One of these that
+  /// other code refers to is kept, and so is what it refers to in turn.
+  /// Called once the derivative caches are empty.
+  void eraseConstantPlaceLeftovers() {
+    SmallPtrSet<Function *, 32> Leftover(ConstantPlaceClones.begin(),
+                                         ConstantPlaceClones.end());
+    for (WeakVH &Superseded : SupersededFunctions) {
+      Value *V = Superseded;
+      if (V && cast<Function>(V)->hasLocalLinkage())
+        Leftover.insert(cast<Function>(V));
+    }
+    SmallPtrSet<Function *, 32> Kept;
+    SmallVector<Function *, 16> Todo;
+    for (Function *F : Leftover) {
+      F->removeDeadConstantUsers();
+      for (User *U : F->users()) {
+        auto *I = dyn_cast<Instruction>(U);
+        if (I && Leftover.count(I->getFunction()))
+          continue;
+        Kept.insert(F);
+        Todo.push_back(F);
+        break;
+      }
+    }
+    while (!Todo.empty()) {
+      Function *F = Todo.pop_back_val();
+      for (Instruction &I : instructions(*F))
+        for (Use &Op : I.operands())
+          if (auto *Used = dyn_cast<Function>(Op->stripPointerCasts()))
+            if (Leftover.count(Used) && Kept.insert(Used).second)
+              Todo.push_back(Used);
+    }
+    for (SupersededMismatch &Mismatch : SupersededMismatches)
+      for (WeakVH &Derivative : Mismatch.Derivatives) {
+        Value *V = Derivative;
+        if (!V || !Kept.count(cast<Function>(V)) || cast<Function>(V)->empty())
+          continue;
+        ReportMixedActivity(*inst_begin(cast<Function>(V)), Mismatch.Message,
+                            Mismatch.ConstantArgument);
+        break;
+      }
+    SupersededMismatches.clear();
+    for (Function *F : Leftover)
+      if (!Kept.count(F))
+        F->dropAllReferences();
+    for (Function *F : Leftover)
+      if (!Kept.count(F))
+        F->eraseFromParent();
+    SupersededFunctions.clear();
+    ConstantPlaceClones.clear();
+    ConstantPlaceRoots.clear();
+  }
+
   bool HandleAutoDiff(Instruction *CI, CallingConv::ID CallingConv, Value *ret,
                       Type *retElemType, SmallVectorImpl<Value *> &args,
                       const std::map<int, Type *> &byVal,
@@ -1482,13 +1727,8 @@ public:
                     "Requested primal result of void-returning function type ",
                     *fn->getFunctionType(), " ", fnname, " ", *CI);
       } else
-        newFunc = Logic.CreateForwardDiff(
-            context, fn, retType, constants, TA,
-            /*should return*/ primalReturn, mode, freeMemory,
-            options.runtimeActivity, options.strongZero, width,
-            /*addedType*/ nullptr, type_args, subsequent_calls_may_write,
-            overwritten_args,
-            /*augmented*/ nullptr);
+        newFunc = CreateUnsplitDerivative(context, fn, mode, constants, TA,
+                                          type_args, options);
       break;
     case DerivativeMode::ForwardModeSplit: {
       bool forceAnonymousTape = !sizeOnly && allocatedTapeSize == -1;
@@ -1540,26 +1780,8 @@ public:
     }
     case DerivativeMode::ReverseModeCombined:
       assert(freeMemory);
-      newFunc = Logic.CreatePrimalAndGradient(
-          context,
-          (ReverseCacheKey){.todiff = fn,
-                            .retType = retType,
-                            .constant_args = constants,
-                            .subsequent_calls_may_write =
-                                subsequent_calls_may_write,
-                            .overwritten_args = overwritten_args,
-                            .returnUsed = primalReturn,
-                            .shadowReturnUsed = false,
-                            .mode = mode,
-                            .width = width,
-                            .freeMemory = freeMemory,
-                            .AtomicAdd = AtomicAdd,
-                            .additionalType = nullptr,
-                            .forceAnonymousTape = false,
-                            .typeInfo = type_args,
-                            .runtimeActivity = options.runtimeActivity,
-                            .strongZero = options.strongZero},
-          TA, /*augmented*/ nullptr);
+      newFunc = CreateUnsplitDerivative(context, fn, mode, constants, TA,
+                                        type_args, options);
       break;
     case DerivativeMode::ReverseModePrimal:
     case DerivativeMode::ReverseModeGradient: {
@@ -1819,6 +2041,19 @@ public:
     if (!options) {
       return false;
     }
+
+    // A request that needs no tape from another one may be differentiated
+    // from a copy in which constant data kept in memory is marked. The two
+    // halves of a split request each see only part of the derivative, and
+    // would have to agree on the copy, so they are left as they are.
+    bool Unsplit =
+        mode == DerivativeMode::ReverseModeCombined ||
+        ((mode == DerivativeMode::ForwardMode ||
+          mode == DerivativeMode::ForwardModeError) &&
+         !(options->primalReturn && fn->getReturnType()->isVoidTy()));
+    if ((EnzymeConstantPlaces || EnzymeMixedActivityError) && Unsplit &&
+        !sizeOnly && !options->runtimeActivity)
+      fn = constantPlaceRoot(CI, fn, mode, constants, *options);
 
     Value *ret = CI;
     Type *retElemType = nullptr;
@@ -3011,6 +3246,8 @@ public:
     for (const auto &pair : Logic.PPC.cache)
       pair.second->eraseFromParent();
     Logic.clear();
+
+    eraseConstantPlaceLeftovers();
 
     if (changed && Logic.PostOpt) {
       TimeTraceScope timeScope("Enzyme PostOpt", M.getName());

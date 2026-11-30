@@ -3983,8 +3983,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
                       gutils, wrap(orig_oldval), BR));
                   finishCallbackBuilder(BR, BuilderZ);
                 } else
-                  EmitWarningAlways("MixedActivityError", *ri, ss.str(),
-                                    MixedActivityHint);
+                  gutils->mixedActivity(*ri, orig_oldval, ss.str());
               }
             }
           }
@@ -4617,8 +4616,7 @@ void createTerminator(DiffeGradientUtils *gutils, BasicBlock *oBB,
                   gutils, wrap(ret), BR));
               finishCallbackBuilder(BR, nBuilder);
             } else
-              EmitWarningAlways("MixedActivityError", *inst, ss.str(),
-                                MixedActivityHint);
+              gutils->mixedActivity(*inst, ret, ss.str());
           }
         }
       }
