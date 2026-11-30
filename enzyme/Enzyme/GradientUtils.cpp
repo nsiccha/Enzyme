@@ -8890,10 +8890,7 @@ Value *GradientUtils::lookupM(Value *val, IRBuilder<> &BuilderM,
           }
 
           auto scev1 = OrigSE->getSCEV(origInst->getPointerOperand());
-          // Store in memcpy opt: copy everything the load reads over the whole
-          // loop before the loop starts. A write of an earlier iteration may
-          // reach what a later iteration reads (out[i] = out[i - 1] * x), so
-          // the writes are checked against every iteration's read.
+          // Store in memcpy opt
           Value *lim = nullptr;
           BasicBlock *ctx = nullptr;
           Value *start = nullptr;
@@ -9033,9 +9030,9 @@ Value *GradientUtils::lookupM(Value *val, IRBuilder<> &BuilderM,
               allInstructionsBetween(
                   *OrigLI, &*origTerm, origInst, [&](Instruction *I) -> bool {
                     if (I->mayWriteToMemory() &&
-                        writesToMemoryReadByAnyIteration(
-                            &TR, *OrigAA, TLI, /*maybeReader*/ origInst,
-                            /*maybeWriter*/ I)) {
+                        writesToMemoryReadBy(&TR, *OrigAA, TLI,
+                                             /*maybeReader*/ origInst,
+                                             /*maybeWriter*/ I)) {
                       failed = true;
                       return /*earlyBreak*/ true;
                     }
@@ -9062,9 +9059,9 @@ Value *GradientUtils::lookupM(Value *val, IRBuilder<> &BuilderM,
               allInstructionsBetween(
                   *OrigLI, &*origTerm, origInst, [&](Instruction *I) -> bool {
                     if (I->mayWriteToMemory() &&
-                        writesToMemoryReadByAnyIteration(
-                            &TR, *OrigAA, TLI, /*maybeReader*/ origInst,
-                            /*maybeWriter*/ I)) {
+                        writesToMemoryReadBy(&TR, *OrigAA, TLI,
+                                             /*maybeReader*/ origInst,
+                                             /*maybeWriter*/ I)) {
                       failed = true;
                       return /*earlyBreak*/ true;
                     }
