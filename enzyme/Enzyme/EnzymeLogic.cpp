@@ -3317,6 +3317,65 @@ void restoreCache(
   }
 }
 
+extern "C" {
+EnzymeExternalAugmentedFn EnzymeExternalAugmented = nullptr;
+EnzymeExternalGradientFn EnzymeExternalGradient = nullptr;
+}
+
+/// Whether derivatives of `F` may be asked from the providers of separately
+/// compiled derivatives (see CApi.h).
+static bool hasExternalDerivative(const Function *F) {
+  return F->hasFnAttribute("enzyme_external_derivative");
+}
+
+// For tests of how a caller calls separately compiled derivatives: without a
+// registered provider, take the derivatives of a function with the attribute
+// enzyme_external_derivative from the functions of its module that these
+// attributes of it name.
+//   enzyme_external_augmented: the augmented forward pass, which returns what
+//     enzyme_external_returns lists, in that order, of "tape", "return" and
+//     "shadow_return" (a single one is the returned value itself).
+//   enzyme_external_reverse: the reverse pass of that forward pass.
+//   enzyme_external_combined: the combined forward and reverse pass.
+static cl::opt<bool> EnzymeExternalDerivativeAttributes(
+    "enzyme-external-derivative-attributes", cl::init(false), cl::Hidden,
+    cl::desc("Take separately compiled derivatives from the functions that "
+             "the enzyme_external_* attributes of a function name"));
+
+static Function *externalDerivativeNamed(const Function *F, StringRef attr) {
+  if (!EnzymeExternalDerivativeAttributes || !F->hasFnAttribute(attr))
+    return nullptr;
+  return F->getParent()->getFunction(
+      F->getFnAttribute(attr).getValueAsString());
+}
+
+static bool externalAugmentedFromAttributes(const Function *F,
+                                            CExternalAugmentedReturn &out) {
+  Function *augmented = externalDerivativeNamed(F, "enzyme_external_augmented");
+  if (!augmented)
+    return false;
+  out.fn = wrap(augmented);
+  SmallVector<StringRef, 3> parts;
+  if (F->hasFnAttribute("enzyme_external_returns"))
+    F->getFnAttribute("enzyme_external_returns")
+        .getValueAsString()
+        .split(parts, ',', -1, /*KeepEmpty*/ false);
+  for (size_t i = 0; i < parts.size(); i++) {
+    int64_t idx = parts.size() == 1 ? -1 : (int64_t)i;
+    if (parts[i] == "tape") {
+      out.hasTape = 1;
+      out.tapeIdx = idx;
+    } else if (parts[i] == "return") {
+      out.hasReturn = 1;
+      out.returnIdx = idx;
+    } else if (parts[i] == "shadow_return") {
+      out.hasDifferet = 1;
+      out.differetIdx = idx;
+    }
+  }
+  return true;
+}
+
 //! return structtype if recursive function
 const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
     RequestContext context, Function *todiff, DIFFE_TYPE retType,
@@ -3398,6 +3457,50 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
   if (found != AugmentedCachedFunctions.end()) {
     return found->second;
   }
+
+  if ((EnzymeExternalAugmented || EnzymeExternalDerivativeAttributes) &&
+      !omp && !forceAnonymousTape && hasExternalDerivative(todiff)) {
+    SmallVector<CDIFFE_TYPE, 4> cargs;
+    for (auto v : constant_args)
+      cargs.push_back((CDIFFE_TYPE)v);
+    SmallVector<uint8_t, 4> coverwritten(_overwritten_args.begin(),
+                                         _overwritten_args.end());
+    SmallVector<uint8_t, 4> cnowrite(nowrite_shadows.begin(),
+                                     nowrite_shadows.end());
+    CExternalAugmentedReturn out = {};
+    bool provided =
+        EnzymeExternalAugmented
+            ? EnzymeExternalAugmented(
+                  wrap(todiff), (CDIFFE_TYPE)retType, cargs.data(),
+                  cargs.size(), returnUsed, shadowReturnUsed,
+                  subsequent_calls_may_write, coverwritten.data(),
+                  cnowrite.data(), cnowrite.size(), runtimeActivity,
+                  strongZero, width, AtomicAdd, callerProvidesStorage, &out)
+            : externalAugmentedFromAttributes(todiff, out);
+    if (provided && out.fn) {
+      std::map<AugmentedStruct, int> returnMapping;
+      if (out.hasTape)
+        returnMapping[AugmentedStruct::Tape] = out.tapeIdx;
+      if (out.hasReturn)
+        returnMapping[AugmentedStruct::Return] = out.returnIdx;
+      if (out.hasDifferet)
+        returnMapping[AugmentedStruct::DifferentialReturn] = out.differetIdx;
+      // The tape of a separately compiled function is the value it returns:
+      // there is no anonymous tape to load and free here.
+      auto &external =
+          insert_or_assign<AugmentedCacheKey, AugmentedReturn>(
+              AugmentedCachedFunctions, tup,
+              AugmentedReturn(cast<Function>(unwrap(out.fn)), nullptr, {},
+                              returnMapping, {}, {}, constant_args,
+                              shadowReturnUsed))
+              ->second;
+      external.usesCallerTapeArena = out.usesCallerTapeArena;
+      external.external = true;
+      external.isComplete = true;
+      return external;
+    }
+  }
+
   TargetLibraryInfo &TLI = PPC.FAM.getResult<TargetLibraryAnalysis>(*todiff);
 
   // TODO make default typing (not just constant)
@@ -5181,6 +5284,52 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
 
   if (key.returnUsed)
     assert(key.mode == DerivativeMode::ReverseModeCombined);
+
+  {
+    // The reverse pass of a separately compiled augmented forward pass can
+    // only come from where that one came from.
+    bool externalAugmented = augmenteddata && augmenteddata->external;
+    bool mayAsk = !prevFunction && !omp && !key.forceAnonymousTape &&
+                  hasExternalDerivative(key.todiff) &&
+                  (key.mode == DerivativeMode::ReverseModeCombined ||
+                   externalAugmented);
+    Function *provided = nullptr;
+    if (EnzymeExternalGradient && (mayAsk || externalAugmented)) {
+      SmallVector<CDIFFE_TYPE, 4> cargs;
+      for (auto v : key.constant_args)
+        cargs.push_back((CDIFFE_TYPE)v);
+      SmallVector<uint8_t, 4> coverwritten(key.overwritten_args.begin(),
+                                           key.overwritten_args.end());
+      provided = cast_or_null<Function>(unwrap(EnzymeExternalGradient(
+          wrap(key.todiff), (CDIFFE_TYPE)key.retType, cargs.data(),
+          cargs.size(), key.returnUsed, key.shadowReturnUsed,
+          (CDerivativeMode)key.mode, key.subsequent_calls_may_write,
+          coverwritten.data(), key.runtimeActivity, key.strongZero, key.width,
+          key.freeMemory, key.AtomicAdd, wrap(key.additionalType),
+          externalAugmented ? wrap(augmenteddata->fn) : nullptr)));
+    } else if (mayAsk || externalAugmented) {
+      provided = externalDerivativeNamed(
+          key.todiff, externalAugmented ? "enzyme_external_reverse"
+                                        : "enzyme_external_combined");
+    }
+    if (provided)
+      return insert_or_assign2<ReverseCacheKey, Function *>(
+                 ReverseCachedFunctions, key, provided)
+          ->second;
+    if (externalAugmented) {
+      std::string s;
+      llvm::raw_string_ostream ss(s);
+      ss << "No reverse pass was provided for the separately compiled "
+            "augmented forward pass "
+         << augmenteddata->fn->getName() << " of " << key.todiff->getName();
+      if (context.req)
+        ss << " at context: " << *context.req;
+      std::string msg = ss.str();
+      EmitFailure("NoExternalReverse", key.todiff->getSubprogram(), key.todiff,
+                  msg);
+      return nullptr;
+    }
+  }
 
   TargetLibraryInfo &TLI =
       PPC.FAM.getResult<TargetLibraryAnalysis>(*key.todiff);

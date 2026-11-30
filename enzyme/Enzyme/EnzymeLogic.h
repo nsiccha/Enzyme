@@ -138,6 +138,11 @@ public:
   // The augmented function can also pass the arena on without owning a slot.
   bool usesCallerTapeArena = false;
 
+  // The function was compiled outside of this module and is only declared in
+  // it (see EnzymeExternalAugmented in CApi.h). Its reverse pass has to come
+  // from the same provider: nothing here describes its tape.
+  bool external = false;
+
   const std::vector<DIFFE_TYPE> constant_args;
 
   bool shadowReturnUsed;

@@ -272,6 +272,79 @@ EnzymeAugmentedReturnPtr EnzymeCreateAugmentedPrimal(
     uint8_t runtimeActivity, uint8_t strongZero, unsigned width,
     uint8_t AtomicAdd);
 
+/// EnzymeCreateAugmentedPrimal with the last key of an augmented forward pass:
+/// whether the caller offers its tape arena (see `callerProvidesStorage` in
+/// EnzymeLogic::CreateAugmentedPrimal). The result says whether the function
+/// takes the arena through EnzymeAugmentationUsesCallerTapeArena.
+EnzymeAugmentedReturnPtr EnzymeCreateAugmentedPrimalForCaller(
+    EnzymeLogicRef Logic, LLVMValueRef request_req, LLVMBuilderRef request_ip,
+    LLVMValueRef todiff, CDIFFE_TYPE retType, CDIFFE_TYPE *constant_args,
+    size_t constant_args_size, EnzymeTypeAnalysisRef TA, uint8_t returnUsed,
+    uint8_t shadowReturnUsed, CFnTypeInfo typeInfo,
+    uint8_t subsequent_calls_may_write, uint8_t *_overwritten_args,
+    size_t overwritten_args_size, uint8_t *_nowrite_shadows,
+    size_t nowrite_shadows_size, uint8_t forceAnonymousTape,
+    uint8_t runtimeActivity, uint8_t strongZero, unsigned width,
+    uint8_t AtomicAdd, uint8_t callerProvidesStorage);
+
+uint8_t EnzymeAugmentationUsesCallerTapeArena(EnzymeAugmentedReturnPtr ret);
+
+/// Derivatives of a callee that were compiled outside of the module being
+/// differentiated.
+///
+/// A function with the attribute "enzyme_external_derivative" may have its
+/// augmented forward pass, its reverse pass and its combined derivative
+/// compiled once, elsewhere, and called from every module that differentiates
+/// a call to it. On a miss in its own tables, EnzymeLogic asks the two
+/// providers below before it generates such a derivative in the module. A
+/// provider answers with a declaration in the module of `todiff`, whose
+/// function type is the one EnzymeLogic would have generated for the same
+/// request, or declines, and the derivative is generated as usual.
+struct CExternalAugmentedReturn {
+  /// The augmented forward pass, declared in the module of the request.
+  LLVMValueRef fn;
+  /// Where its return value holds the tape, the primal return and the shadow
+  /// return: an index into the returned struct, or -1 when the value itself
+  /// is that item. Ignored where the matching `has` flag is 0.
+  int64_t tapeIdx;
+  int64_t returnIdx;
+  int64_t differetIdx;
+  uint8_t hasTape;
+  uint8_t hasReturn;
+  uint8_t hasDifferet;
+  /// Whether the function takes the caller's tape arena as its last argument.
+  uint8_t usesCallerTapeArena;
+};
+
+/// Return 1 and fill `out` to provide the augmented forward pass of `todiff`
+/// for this request, 0 to decline. `constant_args` and `overwritten_args` hold
+/// one entry per argument of `todiff`.
+typedef uint8_t (*EnzymeExternalAugmentedFn)(
+    LLVMValueRef todiff, CDIFFE_TYPE retType, const CDIFFE_TYPE *constant_args,
+    size_t constant_args_size, uint8_t returnUsed, uint8_t shadowReturnUsed,
+    uint8_t subsequent_calls_may_write, const uint8_t *overwritten_args,
+    const uint8_t *nowrite_shadows, size_t nowrite_shadows_size,
+    uint8_t runtimeActivity, uint8_t strongZero, unsigned width,
+    uint8_t AtomicAdd, uint8_t callerProvidesStorage,
+    struct CExternalAugmentedReturn *out);
+
+/// Return the reverse pass (`mode` DEM_ReverseModeGradient, with `augmented`
+/// the function a CExternalAugmentedReturn provided and `additionalType` the
+/// type of its tape, or null without a tape) or the combined derivative
+/// (`mode` DEM_ReverseModeCombined, `augmented` null) of `todiff` for this
+/// request, declared in the module of `todiff`. Return null to decline; the
+/// reverse pass of a provided augmented forward pass cannot be declined.
+typedef LLVMValueRef (*EnzymeExternalGradientFn)(
+    LLVMValueRef todiff, CDIFFE_TYPE retType, const CDIFFE_TYPE *constant_args,
+    size_t constant_args_size, uint8_t returnUsed, uint8_t shadowReturnUsed,
+    CDerivativeMode mode, uint8_t subsequent_calls_may_write,
+    const uint8_t *overwritten_args, uint8_t runtimeActivity,
+    uint8_t strongZero, unsigned width, uint8_t freeMemory, uint8_t AtomicAdd,
+    LLVMTypeRef additionalType, LLVMValueRef augmented);
+
+extern EnzymeExternalAugmentedFn EnzymeExternalAugmented;
+extern EnzymeExternalGradientFn EnzymeExternalGradient;
+
 LLVMValueRef EnzymeCreateBatch(EnzymeLogicRef Logic, LLVMValueRef request_req,
                                LLVMBuilderRef request_ip, LLVMValueRef tobatch,
                                unsigned width, CBATCH_TYPE *arg_types,

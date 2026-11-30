@@ -856,6 +856,46 @@ EnzymeAugmentedReturnPtr EnzymeCreateAugmentedPrimal(
       strongZero, width, AtomicAdd));
 }
 
+EnzymeAugmentedReturnPtr EnzymeCreateAugmentedPrimalForCaller(
+    EnzymeLogicRef Logic, LLVMValueRef request_req, LLVMBuilderRef request_ip,
+    LLVMValueRef todiff, CDIFFE_TYPE retType, CDIFFE_TYPE *constant_args,
+    size_t constant_args_size, EnzymeTypeAnalysisRef TA, uint8_t returnUsed,
+    uint8_t shadowReturnUsed, CFnTypeInfo typeInfo,
+    uint8_t subsequent_calls_may_write, uint8_t *_overwritten_args,
+    size_t overwritten_args_size, uint8_t *_nowrite_shadows,
+    size_t nowrite_shadows_size, uint8_t forceAnonymousTape,
+    uint8_t runtimeActivity, uint8_t strongZero, unsigned width,
+    uint8_t AtomicAdd, uint8_t callerProvidesStorage) {
+
+  SmallVector<DIFFE_TYPE, 4> nconstant_args((DIFFE_TYPE *)constant_args,
+                                            (DIFFE_TYPE *)constant_args +
+                                                constant_args_size);
+  auto F = cast<Function>(unwrap(todiff));
+  std::vector<bool> overwritten_args;
+  assert(overwritten_args_size == F->arg_size());
+  for (uint64_t i = 0; i < overwritten_args_size; i++) {
+    overwritten_args.push_back(_overwritten_args[i]);
+  }
+  std::vector<bool> nowrite_shadows;
+  assert(nowrite_shadows_size == F->arg_size());
+  for (uint64_t i = 0; i < nowrite_shadows_size; i++) {
+    nowrite_shadows.push_back(_nowrite_shadows[i]);
+  }
+  return ewrap(eunwrap(Logic).CreateAugmentedPrimal(
+      RequestContext(cast_or_null<Instruction>(unwrap(request_req)),
+                     unwrap(request_ip)),
+      F, (DIFFE_TYPE)retType, nconstant_args, eunwrap(TA), returnUsed,
+      shadowReturnUsed, eunwrap(typeInfo, F), subsequent_calls_may_write,
+      overwritten_args, nowrite_shadows, forceAnonymousTape, runtimeActivity,
+      strongZero, width, AtomicAdd, /*omp*/ false,
+      callerProvidesStorage && canUseCallerTapeArena(*F->getParent())));
+}
+
+uint8_t EnzymeAugmentationUsesCallerTapeArena(EnzymeAugmentedReturnPtr ret) {
+  auto AR = (AugmentedReturn *)ret;
+  return AR->usesCallerTapeArena;
+}
+
 LLVMValueRef EnzymeCreateBatch(EnzymeLogicRef Logic, LLVMValueRef request_req,
                                LLVMBuilderRef request_ip, LLVMValueRef tobatch,
                                unsigned width, CBATCH_TYPE *arg_types,
