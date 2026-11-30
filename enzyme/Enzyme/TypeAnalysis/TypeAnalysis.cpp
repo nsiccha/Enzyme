@@ -31,6 +31,7 @@
 #include "llvm/Demangle/Demangle.h"
 #include "llvm/Demangle/ItaniumDemangle.h"
 
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstrTypes.h"
@@ -5328,7 +5329,8 @@ void TypeAnalyzer::visitCallBase(CallBase &call) {
             Value *src = argnum == 0 ? nullptr : call.getArgOperand(argnum + 3);
             TypeTree dt = src ? getAnalysis(src) : Pointee;
             if (arg.getType()->isIntOrIntVectorTy() &&
-                dt.Inner0() == BaseType::Anything && mustRemainInteger(&arg))
+                dt.Inner0() == BaseType::Anything &&
+                mustRemainInteger(&arg, nullptr, /*offsetsIntoObjects*/ true))
               dt = TypeTree(BaseType::Integer).Only(-1, &call);
             typeInfo.Arguments.insert(
                 std::pair<Argument *, TypeTree>(&arg, dt));
@@ -7057,10 +7059,94 @@ TypeTree TypeAnalyzer::getReturnAnalysis() {
   return vd;
 }
 
+/// Whether every object the pointer may be based on is one a GEP index can
+/// only be an offset into: not null, undef or poison, and not an integer cast
+/// to a pointer, where the index would supply the address itself.
+static bool isOffsetIntoObject(Value *Ptr) {
+  SmallVector<const Value *, 4> Objects;
+  getUnderlyingObjects(Ptr, Objects);
+  if (Objects.empty())
+    return false;
+  for (const Value *Obj : Objects) {
+    if (isa<ConstantPointerNull>(Obj) || isa<UndefValue>(Obj) ||
+        isa<IntToPtrInst>(Obj))
+      return false;
+    if (auto CE = dyn_cast<ConstantExpr>(Obj))
+      if (CE->getOpcode() == Instruction::IntToPtr)
+        return false;
+  }
+  return true;
+}
+
+/// An aggregate that a call returns, or that an argument receives, can hold
+/// an integer field that the analysis of the other side leaves as Anything:
+/// the length of an empty container whose caller passes a literal 0 is one.
+/// Anything absorbs every later fact, so the integer uses of the field would
+/// not refine it. As for an integer return or argument, give such a field the
+/// Integer type when the aggregate is only taken apart and every value taken
+/// from the field must remain an integer, by the same check a value that
+/// crosses a call gets.
+void TypeAnalyzer::refineAggregateIntegerFields(Value *Agg, TypeTree &dt) {
+  Type *T = Agg->getType();
+  if (!T->isStructTy() && !T->isArrayTy())
+    return;
+  // A fact about the whole aggregate covers every field; leave it.
+  if (dt[{-1}] != BaseType::Unknown)
+    return;
+  const DataLayout &DL = fntypeinfo.Function->getParent()->getDataLayout();
+  // (offset, size) of each integer field taken out, and whether every value
+  // taken from it must remain an integer.
+  std::map<std::pair<int, int>, bool> Fields;
+  for (auto U : Agg->users()) {
+    auto EV = dyn_cast<ExtractValueInst>(U);
+    if (!EV || EV->getAggregateOperand() != Agg)
+      return;
+    Type *FT = EV->getType();
+    if (FT->isStructTy() || FT->isArrayTy() || FT->isVectorTy())
+      return;
+    if (!FT->isIntegerTy())
+      continue;
+    int Off = (int)getAggregateElementOffset(DL, T, EV->getIndices());
+    int Size = (int)((DL.getTypeSizeInBits(FT) + 7) / 8);
+    bool Returned = false;
+    bool Integer =
+        mustRemainInteger(EV, &Returned, /*offsetsIntoObjects*/ true) &&
+        !Returned;
+    auto Key = std::make_pair(Off, Size);
+    auto Found = Fields.find(Key);
+    if (Found == Fields.end())
+      Fields[Key] = Integer;
+    else
+      Found->second &= Integer;
+  }
+  for (auto &Field : Fields) {
+    if (!Field.second)
+      continue;
+    int Off = Field.first.first, Size = Field.first.second;
+    bool Anything = true;
+    for (int i = Off; i < Off + Size; ++i)
+      if (dt[{i}] != BaseType::Anything) {
+        Anything = false;
+        break;
+      }
+    if (!Anything)
+      continue;
+    for (int i = Off; i < Off + Size; ++i) {
+      dt.remove({i});
+      dt.insert({i}, BaseType::Integer);
+    }
+  }
+}
+
 /// Helper function that calculates whether a given value must only be
-/// an integer and cannot be cast/stored to be used as a ptr/integer
-bool TypeAnalyzer::mustRemainInteger(Value *val, bool *returned) {
-  std::map<Value *, std::pair<bool, bool>> &seen = mriseen;
+/// an integer and cannot be cast/stored to be used as a ptr/integer.
+/// With offsetsIntoObjects, which the checks of a value that crosses a call
+/// pass, the index of a GEP without inbounds also counts as an integer use
+/// when the GEP's base is an object (isOffsetIntoObject).
+bool TypeAnalyzer::mustRemainInteger(Value *val, bool *returned,
+                                     bool offsetsIntoObjects) {
+  std::map<Value *, std::pair<bool, bool>> &seen =
+      offsetsIntoObjects ? mriseenOffsets : mriseen;
   const DataLayout &DL = fntypeinfo.Function->getParent()->getDataLayout();
   if (seen.find(val) != seen.end()) {
     if (returned)
@@ -7079,7 +7165,7 @@ bool TypeAnalyzer::mustRemainInteger(Value *val, bool *returned) {
       if (!u->getType()->isIntOrIntVectorTy()) {
         seen[val].first = false;
         continue;
-      } else if (!mustRemainInteger(u, returned)) {
+      } else if (!mustRemainInteger(u, returned, offsetsIntoObjects)) {
         seen[val].first = false;
         seen[val].second |= seen[u].second;
         continue;
@@ -7092,7 +7178,7 @@ bool TypeAnalyzer::mustRemainInteger(Value *val, bool *returned) {
 #endif
         isa<LShrOperator>(u) || isa<AShrOperator>(u) || isa<AddOperator>(u) ||
         isa<MulOperator>(u) || isa<ShlOperator>(u)) {
-      if (!mustRemainInteger(u, returned)) {
+      if (!mustRemainInteger(u, returned, offsetsIntoObjects)) {
         seen[val].first = false;
         seen[val].second |= seen[u].second;
       }
@@ -7106,8 +7192,15 @@ bool TypeAnalyzer::mustRemainInteger(Value *val, bool *returned) {
           inst->getMetadata("enzyme_taped_index"))
         continue;
     }
+    // An index of a GEP is an offset from its base, whose provenance the
+    // result keeps. Without inbounds the base must be an object, not null or
+    // an integer cast to a pointer, for the index to be no address itself;
+    // LLVM drops inbounds when it hoists the data - 1 of a 1-based read.
     if (auto gep = dyn_cast<GetElementPtrInst>(u)) {
-      if (gep->isInBounds() && gep->getPointerOperand() != val) {
+      if (gep->getPointerOperand() != val &&
+          (gep->isInBounds() ||
+           (offsetsIntoObjects &&
+            isOffsetIntoObject(gep->getPointerOperand())))) {
         continue;
       }
     }
@@ -7123,14 +7216,15 @@ bool TypeAnalyzer::mustRemainInteger(Value *val, bool *returned) {
           bool subreturned = false;
           for (auto &arg : F->args()) {
             if (CI->getArgOperand(argnum) == val &&
-                !mustRemainInteger(&arg, &subreturned)) {
+                !mustRemainInteger(&arg, &subreturned, offsetsIntoObjects)) {
               seen[val].first = false;
               seen[val].second |= seen[&arg].second;
               continue;
             }
             ++argnum;
           }
-          if (subreturned && !mustRemainInteger(CI, returned)) {
+          if (subreturned &&
+              !mustRemainInteger(CI, returned, offsetsIntoObjects)) {
             seen[val].first = false;
             seen[val].second |= seen[CI].second;
             continue;
@@ -7166,10 +7260,11 @@ FnTypeInfo TypeAnalyzer::getCallInfo(CallBase &call, Function &fn) {
     auto dt = getAnalysis(call.getArgOperand(argnum));
     if (arg.getType()->isIntOrIntVectorTy() &&
         dt.Inner0() == BaseType::Anything) {
-      if (mustRemainInteger(&arg)) {
+      if (mustRemainInteger(&arg, nullptr, /*offsetsIntoObjects*/ true)) {
         dt = TypeTree(BaseType::Integer).Only(-1, &call);
       }
     }
+    refineAggregateIntegerFields(&arg, dt);
     typeInfo.Arguments.insert(std::pair<Argument *, TypeTree>(&arg, dt));
     std::set<int64_t> bounded;
     for (auto v : fntypeinfo.knownIntegralValues(call.getArgOperand(argnum), DT,
@@ -7278,10 +7373,12 @@ void TypeAnalyzer::visitIPOCall(CallBase &call, Function &fn) {
     if (call.getType()->isIntOrIntVectorTy() &&
         vd.Inner0() == BaseType::Anything) {
       bool returned = false;
-      if (mustRemainInteger(&call, &returned) && !returned) {
+      if (mustRemainInteger(&call, &returned, /*offsetsIntoObjects*/ true) &&
+          !returned) {
         vd = TypeTree(BaseType::Integer).Only(-1, &call);
       }
     }
+    refineAggregateIntegerFields(&call, vd);
     updateAnalysis(&call, vd, &call);
   }
 }

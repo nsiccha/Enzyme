@@ -264,7 +264,10 @@ private:
   std::map<llvm::Value *, std::set<int64_t>> intseen;
 
   std::map<llvm::Value *, std::pair<bool, bool>> mriseen;
-  bool mustRemainInteger(llvm::Value *val, bool *returned = nullptr);
+  std::map<llvm::Value *, std::pair<bool, bool>> mriseenOffsets;
+  bool mustRemainInteger(llvm::Value *val, bool *returned = nullptr,
+                         bool offsetsIntoObjects = false);
+  void refineAggregateIntegerFields(llvm::Value *Agg, TypeTree &dt);
 
 public:
   /// Calling context
