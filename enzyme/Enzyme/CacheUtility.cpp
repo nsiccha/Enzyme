@@ -1198,12 +1198,52 @@ llvm::AllocaInst *CacheUtility::getDynamicLoopLimit(llvm::Loop *L,
   return LimitVar;
 }
 
+/// The number of times the backedge is taken at most before this exit is
+/// taken, or nullptr if the exit gives no usable bound. A bound that holds only
+/// under SCEV predicates is not used, nor is a constant bound of 2^30 or more:
+/// such a constant comes from the range of the counter's type (-1, 2^63 - 1,
+/// 2^61 - 1, ...), not from the program, and sizing a cache from it allocates
+/// an impossible amount of memory.
+static const SCEV *exitIterationBound(ScalarEvolution &SE,
+                                      const ScalarEvolution::ExitLimit &EL) {
+  if (!EL.Predicates.empty())
+    return nullptr;
+  const SCEV *Bound = EL.ExactNotTaken;
+#if LLVM_VERSION_MAJOR >= 16
+  if (isa<SCEVCouldNotCompute>(Bound))
+    Bound = EL.SymbolicMaxNotTaken;
+  if (isa<SCEVCouldNotCompute>(Bound))
+    Bound = EL.ConstantMaxNotTaken;
+#else
+  if (isa<SCEVCouldNotCompute>(Bound))
+    Bound = EL.MaxNotTaken;
+#endif
+  if (isa<SCEVCouldNotCompute>(Bound))
+    return nullptr;
+  if (auto C = dyn_cast<SCEVConstant>(Bound))
+    if (C->getAPInt().getActiveBits() > 30)
+      return nullptr;
+  return Bound;
+}
+
 /// Compute the exact backedge-taken count of L (CouldNotCompute if it is not
 /// statically known) and the maximum number of iterations, ignoring exits that
 /// are guaranteed to reach unreachable.
+///
+/// The maximum is what ScalarEvolution's symbolic maximum backedge-taken count
+/// is: the sequential unsigned minimum of the bounds of the exits that have
+/// one, in the order an iteration reaches them. Each such exit dominates the
+/// latch (computeExitLimit gives no count otherwise), so every iteration that
+/// continues passes it, and the loop leaves by the time its count is reached.
+/// The minimum is therefore an upper bound however many exits have no count,
+/// such as error checks of a value the loop does not compute. The maximum of
+/// the bounds would also be one, but it is as large as the loosest exit: an
+/// index check whose count is the length of an array, or a count of -1 from
+/// an exit that is never taken.
 std::pair<const SCEV *, const SCEV *> CacheUtility::computeLoopLimit(Loop *L) {
   const SCEV *MaxIterations = nullptr;
   const SCEV *MayExitMaxBECount = nullptr;
+  SmallVector<std::pair<BasicBlock *, const SCEV *>, 4> ExitBounds;
 
   SmallVector<BasicBlock *, 8> ExitingBlocks;
   L->getExitingBlocks(ExitingBlocks);
@@ -1256,24 +1296,9 @@ std::pair<const SCEV *, const SCEV *> CacheUtility::computeLoopLimit(Loop *L) {
     if (seenHeaders) {
       // An exit whose exact count is unknown, such as a convergence check
       // combined with an iteration bound, may still bound the loop through
-      // the constant maximum of the exit limit.
-      const SCEV *ExitBound = EL.ExactNotTaken;
-      if (ExitBound == SE.getCouldNotCompute())
-#if LLVM_VERSION_MAJOR >= 16
-        ExitBound = EL.ConstantMaxNotTaken;
-#else
-        ExitBound = EL.MaxNotTaken;
-#endif
-      if (MaxIterations == nullptr ||
-          MaxIterations == SE.getCouldNotCompute()) {
-        MaxIterations = ExitBound;
-      }
-      if (MaxIterations != SE.getCouldNotCompute()) {
-        if (ExitBound != SE.getCouldNotCompute()) {
-          MaxIterations =
-              SE.getUMaxFromMismatchedTypes(MaxIterations, ExitBound);
-        }
-      }
+      // the symbolic or constant maximum of the exit limit.
+      if (const SCEV *ExitBound = exitIterationBound(SE, EL))
+        ExitBounds.emplace_back(ExitingBlock, ExitBound);
 
       if (MayExitMaxBECount == nullptr ||
           EL.ExactNotTaken == SE.getCouldNotCompute())
@@ -1287,9 +1312,21 @@ std::pair<const SCEV *, const SCEV *> CacheUtility::computeLoopLimit(Loop *L) {
   if (MayExitMaxBECount == nullptr) {
     MayExitMaxBECount = SE.getCouldNotCompute();
   }
-  if (MaxIterations == nullptr) {
+  // The exits with a bound dominate the latch, so dominance orders them as an
+  // iteration reaches them. A later exit's count may be poison when an earlier
+  // exit is taken first; the sequential minimum does not read it then.
+  llvm::stable_sort(ExitBounds, [&](const std::pair<BasicBlock *, const SCEV *> &A,
+                                    const std::pair<BasicBlock *, const SCEV *> &B) {
+    return A.first != B.first && DT.dominates(A.first, B.first);
+  });
+  SmallVector<const SCEV *, 4> Bounds;
+  for (auto &EB : ExitBounds)
+    Bounds.push_back(EB.second);
+  if (Bounds.empty())
     MaxIterations = SE.getCouldNotCompute();
-  }
+  else
+    MaxIterations =
+        SE.getUMinFromMismatchedTypes(Bounds, /*Sequential*/ true);
   return std::make_pair(MayExitMaxBECount, MaxIterations);
 }
 
