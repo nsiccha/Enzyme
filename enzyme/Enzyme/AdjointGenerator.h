@@ -6149,10 +6149,21 @@ public:
 
       nowrite_shadows.push_back(false);
 
+      // The reverse of the callee does not need the primal of a pointer the
+      // callee only writes through and does not capture. With runtime activity
+      // it does: it compares a pointer argument with its shadow before it uses
+      // what a store or a memory intrinsic left at the shadow, so an undefined
+      // primal would decide that comparison. This is the condition under which
+      // DifferentialUseAnalysis does not keep the primal of such an argument.
+      bool primalWriteOnlyNoCapture =
+          writeOnlyNoCapture &&
+          (!gutils->runtimeActivity ||
+           gutils->isConstantValue(call.getArgOperand(i)));
+
       // Keep the existing passed value if coming from outside.
       if (readNoneNoCapture ||
           (argTy == DIFFE_TYPE::DUP_NONEED &&
-           (writeOnlyNoCapture ||
+           (primalWriteOnlyNoCapture ||
             !isa<Argument>(getBaseObject(call.getArgOperand(i)))))) {
         prearg = getUndefinedValueForType(M, argi->getType());
         preType = ValueType::None;
@@ -6167,10 +6178,10 @@ public:
           gradByVal[args.size()] = call.getParamByValType(i);
         }
 
-        if ((writeOnlyNoCapture && !replaceFunction) ||
+        if ((primalWriteOnlyNoCapture && !replaceFunction) ||
             (readNoneNoCapture ||
              (argTy == DIFFE_TYPE::DUP_NONEED &&
-              (writeOnlyNoCapture ||
+              (primalWriteOnlyNoCapture ||
                !isa<Argument>(getBaseObject(call.getOperand(i))))))) {
           argi = getUndefinedValueForType(M, argi->getType());
           revType = ValueType::None;
