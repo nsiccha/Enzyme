@@ -9645,6 +9645,34 @@ void GradientUtils::branchToCorrespondingTarget(
     return;
   }
 
+  // The containers below are ordered by the addresses of their blocks, which
+  // depend on where the allocator put them. Wherever their order decides what
+  // is emitted (which branch replays the forward decision, the numbering of
+  // the targets, the order of the code), visit them in the order of newFunc's
+  // block list instead, so the code is the same on every run.
+  DenseMap<const BasicBlock *, unsigned> blockPosition;
+  {
+    unsigned n = 0;
+    for (const BasicBlock &B : *newFunc)
+      blockPosition[&B] = n++;
+  }
+  auto byPosition = [&](const BasicBlock *a, const BasicBlock *b) {
+    auto fa = blockPosition.find(a), fb = blockPosition.find(b);
+    unsigned ia = fa == blockPosition.end() ? ~0U : fa->second;
+    unsigned ib = fb == blockPosition.end() ? ~0U : fb->second;
+    return ia < ib;
+  };
+  auto orderedReplacePHIs = [&]() {
+    SmallVector<std::pair<BasicBlock *, PHINode *>, 4> ordered;
+    if (replacePHIs)
+      for (const auto &pair : *replacePHIs)
+        ordered.push_back(pair);
+    llvm::sort(ordered, [&](const auto &a, const auto &b) {
+      return byPosition(a.first, b.first);
+    });
+    return ordered;
+  };
+
   // Map of function edges to list of targets this can branch to we have
   std::map<std::pair</*pred*/ BasicBlock *, /*successor*/ BasicBlock *>,
            std::set<BasicBlock *>>
@@ -9721,9 +9749,12 @@ void GradientUtils::branchToCorrespondingTarget(
   }
   // llvm::errs() << "</DONE>\n";
 
+  SmallVector<BasicBlock *, 8> orderedBlocks(blocks.begin(), blocks.end());
+  llvm::sort(orderedBlocks, byPosition);
+
   if (targetToPreds.size() == 3) {
     // Try `block` as a potential first split point.
-    for (auto block : blocks) {
+    for (auto block : orderedBlocks) {
       {
         // The original split block must not have a parent with an edge
         // to a block other than to itself, which can reach any targets.
@@ -9768,7 +9799,7 @@ void GradientUtils::branchToCorrespondingTarget(
           // Find a second block `subblock` which splits the two merged
           // targets from each other.
           BasicBlock *subblock = nullptr;
-          for (auto block2 : blocks) {
+          for (auto block2 : orderedBlocks) {
             {
               // Every path to either of the two merged targets must pass
               // through the second split block, i.e. it must dominate both.
@@ -9965,7 +9996,7 @@ void GradientUtils::branchToCorrespondingTarget(
     forwardBlock = originalForReverseBlock(*forwardBlock);
   }
 
-  for (auto block : blocks) {
+  for (auto block : orderedBlocks) {
     {
       // The original split block must not have a parent with an edge
       // to a block other than to itself, which can reach any targets.
@@ -10029,7 +10060,7 @@ fast:;
           *done[std::make_pair(block, branch->getSuccessor(0))].begin(),
           *done[std::make_pair(block, branch->getSuccessor(1))].begin());
     } else {
-      for (auto pair : *replacePHIs) {
+      for (auto pair : orderedReplacePHIs()) {
         Value *phi = lookupM(getBranchCondition(branch), BuilderM);
         Value *val = nullptr;
         if (pair.first ==
@@ -10072,7 +10103,7 @@ fast:;
                  .begin());
       }
     } else {
-      for (auto pair : *replacePHIs) {
+      for (auto pair : orderedReplacePHIs()) {
         Value *cas = nullptr;
         for (auto c : si->cases()) {
           if (pair.first ==
@@ -10137,13 +10168,21 @@ nofast:;
              std::map<ConstantInt * /*target*/,
                       std::vector<BasicBlock *> /*predecessors*/>>
         storing;
-    for (const auto &pair : targetToPreds) {
-      for (auto pred : pair.second) {
+    SmallVector<BasicBlock *, 4> orderedTargets;
+    for (const auto &pair : targetToPreds)
+      orderedTargets.push_back(pair.first);
+    llvm::sort(orderedTargets, byPosition);
+    for (auto target : orderedTargets) {
+      for (auto pred : targetToPreds.find(target)->second) {
         storing[pred.first][ConstantInt::get(T, idx)].push_back(pred.second);
       }
-      targets.push_back(pair.first);
+      targets.push_back(target);
       ++idx;
     }
+    SmallVector<BasicBlock *, 4> storingBlocks;
+    for (const auto &pair : storing)
+      storingBlocks.push_back(pair.first);
+    llvm::sort(storingBlocks, byPosition);
     assert(targets.size() > 0);
 
     // Each predecessor stores the index of its target before its terminator,
@@ -10171,7 +10210,8 @@ nofast:;
       }
     }
 
-    for (const auto &pair : storing) {
+    for (auto storingBlock : storingBlocks) {
+      const auto &pair = *storing.find(storingBlock);
       IRBuilder<> pbuilder(pair.first);
 
       if (hasTerminator(pair.first))
