@@ -27,6 +27,19 @@ extern bool
 DetectPointerArgOfFn(llvm::Function &F,
                      llvm::SmallPtrSetImpl<llvm::Function *> &calls_todo);
 
+// The type that the enzyme_sret attribute of argument i of F names.
+static llvm::Type *enzymeSRetType(llvm::Function *F, size_t i) {
+  auto str =
+      F->getAttributes()
+          .getAttribute(AttributeList::FirstArgIndex + i, "enzyme_sret")
+          .getValueAsString();
+  if (auto T = convertSRetTypeFromString(str, *F->getParent()))
+    return T;
+  llvm::report_fatal_error("\"enzyme_sret\"=\"" + str + "\" of argument " +
+                           llvm::Twine(i) + " of " + F->getName() +
+                           " names no type of its module");
+}
+
 // Determine whether the tracked pointers stored into the sret-like argument
 // `arg` need to be given fresh roots. They do not if every one of them is also
 // stored into an existing enzymejl_returnRoots argument; the indices of the
@@ -42,12 +55,7 @@ bool needsReRooting(llvm::Argument *arg, bool &anyJLStore,
   auto Attrs = arg->getParent()->getAttributes();
 
   if (!SRetType)
-    SRetType = convertSRetTypeFromString(
-        Attrs
-            .getAttribute(AttributeList::FirstArgIndex + arg->getArgNo(),
-                          "enzyme_sret")
-            .getValueAsString(),
-        &arg->getContext());
+    SRetType = enzymeSRetType(arg->getParent(), arg->getArgNo());
 
   CountTrackedPointers tracked(SRetType);
   if (tracked.count == 0) {
@@ -641,10 +649,7 @@ void EnzymeFixupJuliaCallingConvention(Function *F, bool sret_jlvalue) {
         // sret type (which would add tracked pointers that nothing roots).
         // If there is no single such returnRoots of the right size, give the
         // sret roots of its own instead.
-        llvm::Type *SRetType = convertSRetTypeFromString(
-            Attrs.getAttribute(AttributeList::FirstArgIndex + i, "enzyme_sret")
-                .getValueAsString(),
-            &F->getContext());
+        llvm::Type *SRetType = enzymeSRetType(F, i);
         CountTrackedPointers tracked(SRetType);
         bool assigned = false;
         // An sret made only of tracked pointers may end up acting as its own
@@ -668,10 +673,7 @@ void EnzymeFixupJuliaCallingConvention(Function *F, bool sret_jlvalue) {
           reroot_enzyme_srets.insert(i);
       } else {
         // Case 3: No jlvalue_t's were stored into the sret.
-        llvm::Type *SRetType = convertSRetTypeFromString(
-            Attrs.getAttribute(AttributeList::FirstArgIndex + i, "enzyme_sret")
-                .getValueAsString(),
-            &F->getContext());
+        llvm::Type *SRetType = enzymeSRetType(F, i);
         if (auto count = CountTrackedPointers(SRetType).count) {
           srets_without_stores[i] = count;
           noroot_enzyme_srets.insert(i);
@@ -809,10 +811,7 @@ void EnzymeFixupJuliaCallingConvention(Function *F, bool sret_jlvalue) {
   size_t numRooting = RT->isVoidTy() ? 0 : CountTrackedPointers(RT).count;
 
   for (auto idx : enzyme_srets) {
-    llvm::Type *SRetType = convertSRetTypeFromString(
-        Attrs.getAttribute(AttributeList::FirstArgIndex + idx, "enzyme_sret")
-            .getValueAsString(),
-        &F->getContext());
+    llvm::Type *SRetType = enzymeSRetType(F, idx);
 #if LLVM_VERSION_MAJOR < 17
     if (F->getContext().supportsTypedPointers()) {
       auto T = FT->getParamType(idx)->getPointerElementType();

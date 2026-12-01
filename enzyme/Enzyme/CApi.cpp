@@ -1219,6 +1219,12 @@ void EnzymeDumpValueRef(LLVMValueRef M) { llvm::errs() << *unwrap(M) << "\n"; }
 
 void EnzymeDumpTypeRef(LLVMTypeRef M) { llvm::errs() << *unwrap(M) << "\n"; }
 
+/// The type that an "enzyme_sret" or "enzyme_sret_v" attribute value of M
+/// names, or NULL if it names none (convertSRetTypeFromString).
+LLVMTypeRef EnzymeSRetTypeFromString(LLVMModuleRef M, const char *str) {
+  return wrap(convertSRetTypeFromString(str, *unwrap(M)));
+}
+
 static bool runAttributorOnFunctions(InformationCache &InfoCache,
                                      SetVector<Function *> &Functions,
                                      AnalysisGetter &AG,

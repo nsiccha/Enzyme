@@ -54,6 +54,10 @@
 #endif
 
 #include "llvm-c/Core.h"
+#include "llvm/AsmParser/Parser.h"
+#include "llvm/AsmParser/SlotMapping.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/SourceMgr.h"
 #include "llvm/IR/DiagnosticPrinter.h"
 
 #include "BlasAttributor.inc"
@@ -6836,4 +6840,100 @@ llvm::SmallVector<llvm::Value *, 1> getJuliaObjects(llvm::Value *v,
     llvm_unreachable("unknown source of julia type");
   }
   return done;
+}
+
+std::string convertSRetTypeToString(Type *T) {
+  SmallPtrSet<Type *, 8> seen;
+  SmallVector<Type *, 8> todo = {T};
+  while (!todo.empty()) {
+    Type *cur = todo.pop_back_val();
+    if (!seen.insert(cur).second)
+      continue;
+    if (auto ST = dyn_cast<StructType>(cur))
+      if (!ST->isLiteral()) {
+        // A named struct prints as its name, without its body.
+        if (!ST->hasName())
+          return std::to_string((size_t)T);
+        continue;
+      }
+    for (Type *sub : cur->subtypes())
+      todo.push_back(sub);
+  }
+  std::string str;
+  raw_string_ostream ss(str);
+  T->print(ss, /*IsForDebug*/ false, /*NoDetails*/ true);
+  return ss.str();
+}
+
+// The sret types of the lit inputs, which write them by these names.
+static Type *sretTestType(StringRef str, LLVMContext &C) {
+  auto T_prjlvalue = getPointerType(StructType::get(C, {}), AddressSpace::Tracked);
+  auto i64 = Type::getInt64Ty(C);
+  auto f64 = Type::getDoubleTy(C);
+  if (str == "test_type")
+    return StructType::get(C, {StructType::get(C, {T_prjlvalue})});
+  if (str == "test_type2")
+    return ArrayType::get(i64, 6);
+  if (str == "test_type3")
+    return StructType::get(C, {f64});
+  if (str == "test_type4")
+    return StructType::get(C, {ArrayType::get(f64, 2), f64, i64});
+  if (str == "test_type5")
+    return StructType::get(C, {ArrayType::get(f64, 1), f64, i64});
+  if (str == "test_type6")
+    return StructType::get(C, {T_prjlvalue, i64});
+  if (str == "test_type7")
+    return StructType::get(
+        C, {getPointerType(Type::getInt8Ty(C), AddressSpace::Tracked), i64});
+  return nullptr;
+}
+
+Type *convertSRetTypeFromString(StringRef str, const Module &M) {
+  LLVMContext &C = M.getContext();
+  if (startsWith(str, "test_type"))
+    return sretTestType(str, C);
+  if (!str.empty() && str.find_first_not_of("0123456789") == StringRef::npos) {
+    size_t idx;
+    if (str.getAsInteger(10, idx))
+      return nullptr;
+    return (Type *)idx;
+  }
+  // The parser would read a struct name it was not told about as a new opaque
+  // struct, so give it every named struct the text refers to.
+  SlotMapping slots;
+  for (size_t i = 0; i < str.size(); i++) {
+    if (str[i] != '%')
+      continue;
+    std::string name;
+    if (i + 1 < str.size() && str[i + 1] == '"') {
+      // %"..." with \\ and \XX escapes, as LLVM prints a name that needs quoting.
+      size_t j = i + 2;
+      for (; j < str.size() && str[j] != '"'; j++) {
+        if (str[j] == '\\' && j + 1 < str.size() && str[j + 1] == '\\') {
+          name.push_back('\\');
+          j++;
+        } else if (str[j] == '\\' && j + 2 < str.size() &&
+                   isHexDigit(str[j + 1]) && isHexDigit(str[j + 2])) {
+          name.push_back((char)(hexDigitValue(str[j + 1]) * 16 +
+                                hexDigitValue(str[j + 2])));
+          j += 2;
+        } else
+          name.push_back(str[j]);
+      }
+      i = j;
+    } else {
+      size_t j = i + 1;
+      for (; j < str.size() &&
+             (isAlnum(str[j]) || StringRef("-$._").contains(str[j]));
+           j++)
+        name.push_back(str[j]);
+      i = j - 1;
+    }
+    auto ST = StructType::getTypeByName(C, name);
+    if (!ST)
+      return nullptr;
+    slots.NamedTypes[name] = ST;
+  }
+  SMDiagnostic err;
+  return parseType(str, err, M, &slots);
 }

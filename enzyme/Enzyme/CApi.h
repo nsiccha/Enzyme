@@ -539,6 +539,7 @@ void AddPreserveNVVMPass(LLVMPassManagerRef PM, uint8_t Begin);
 void EnzymeDumpModuleRef(LLVMModuleRef M);
 void EnzymeDumpValueRef(LLVMValueRef M);
 void EnzymeDumpTypeRef(LLVMTypeRef M);
+LLVMTypeRef EnzymeSRetTypeFromString(LLVMModuleRef M, const char *str);
 
 #ifdef __cplusplus
 }

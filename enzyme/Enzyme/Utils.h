@@ -3243,70 +3243,21 @@ static inline llvm::Type *fromStackSlotType(llvm::MDNode *MD) {
   return nullptr;
 }
 
-static inline std::string convertSRetTypeToString(llvm::Type *T) {
-  return std::to_string((size_t)T);
-}
+/// The value of an enzyme_sret or enzyme_sret_v attribute for the sret type T:
+/// T in the module's own type syntax (`{ double, i64 }`, `%"struct.Foo"`), so
+/// the attribute names the same type in every run and in any process that
+/// reads the module back. A type that contains an identified struct without a
+/// name has no such text; it keeps the in-process encoding of earlier builds,
+/// the type's address.
+std::string convertSRetTypeToString(llvm::Type *T);
 
-static inline llvm::Type *
-convertSRetTypeFromString(llvm::StringRef str, llvm::LLVMContext *C = nullptr) {
-  if (str == "test_type") {
-    assert(C);
-    llvm::SmallVector<llvm::Type *, 1> elts;
-    elts.push_back(
-        getPointerType(llvm::StructType::get(*C, {}), AddressSpace::Tracked));
-    llvm::Type *inner = llvm::StructType::get(*C, elts);
-    llvm::SmallVector<llvm::Type *, 1> innerElts;
-    innerElts.push_back(inner);
-    return llvm::StructType::get(*C, innerElts);
-  }
-  if (str == "test_type2") {
-    assert(C);
-    return llvm::ArrayType::get(llvm::Type::getInt64Ty(*C), 6);
-  }
-  if (str == "test_type3") {
-    assert(C);
-    llvm::SmallVector<llvm::Type *, 1> elts;
-    elts.push_back(llvm::Type::getDoubleTy(*C));
-    return llvm::StructType::get(*C, elts);
-  }
-  if (str == "test_type4") {
-    assert(C);
-    llvm::SmallVector<llvm::Type *, 3> elts;
-    elts.push_back(llvm::ArrayType::get(llvm::Type::getDoubleTy(*C), 2));
-    elts.push_back(llvm::Type::getDoubleTy(*C));
-    elts.push_back(llvm::Type::getInt64Ty(*C));
-    return llvm::StructType::get(*C, elts);
-  }
-  if (str == "test_type5") {
-    assert(C);
-    llvm::SmallVector<llvm::Type *, 3> elts;
-    elts.push_back(llvm::ArrayType::get(llvm::Type::getDoubleTy(*C), 1));
-    elts.push_back(llvm::Type::getDoubleTy(*C));
-    elts.push_back(llvm::Type::getInt64Ty(*C));
-    return llvm::StructType::get(*C, elts);
-  }
-  if (str == "test_type6") {
-    assert(C);
-    llvm::SmallVector<llvm::Type *, 2> elts;
-    elts.push_back(
-        getPointerType(llvm::StructType::get(*C, {}), AddressSpace::Tracked));
-    elts.push_back(llvm::Type::getInt64Ty(*C));
-    return llvm::StructType::get(*C, elts);
-  }
-  if (str == "test_type7") {
-    assert(C);
-    llvm::SmallVector<llvm::Type *, 2> elts;
-    elts.push_back(
-        getPointerType(llvm::Type::getInt8Ty(*C), AddressSpace::Tracked));
-    elts.push_back(llvm::Type::getInt64Ty(*C));
-    return llvm::StructType::get(*C, elts);
-  }
-  size_t idx;
-  bool failed = str.consumeInteger(10, idx);
-  (void)failed;
-  assert(!failed);
-  return (llvm::Type *)idx;
-}
+/// The type an enzyme_sret or enzyme_sret_v attribute value of M names, or
+/// nullptr if it names none. Reads the text convertSRetTypeToString writes, an
+/// address written in this process (decimal digits), and the lit inputs'
+/// test_type, test_type2, ..., test_type7. A named struct must already exist
+/// in M's context.
+llvm::Type *convertSRetTypeFromString(llvm::StringRef str,
+                                      const llvm::Module &M);
 
 static inline size_t convertRRootCountFromString(llvm::StringRef str) {
   size_t idx;
