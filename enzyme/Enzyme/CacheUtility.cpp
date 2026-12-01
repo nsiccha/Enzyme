@@ -26,6 +26,8 @@
 
 #include "CacheUtility.h"
 
+#include <limits>
+
 #include "llvm/IR/PatternMatch.h"
 
 #include "FunctionUtils.h"
@@ -555,6 +557,14 @@ void CacheUtility::erase(Instruction *I) {
     packedForwardValues.erase(AI);
   }
   scopeMap.erase(I);
+  // The invariant groups of a cache are keyed by its address. Forget them with
+  // it: a later cache allocated at the same address would otherwise take this
+  // one's group, which depends on where the allocator puts it.
+  ValueInvariantGroups.erase(I);
+  for (auto it = CachePointerInvariantGroups.lower_bound(
+           std::make_pair((Value *)I, std::numeric_limits<int>::min()));
+       it != CachePointerInvariantGroups.end() && it->first.first == I;)
+    it = CachePointerInvariantGroups.erase(it);
   SE.eraseValueFromMap(I);
 
   if (!I->use_empty()) {
