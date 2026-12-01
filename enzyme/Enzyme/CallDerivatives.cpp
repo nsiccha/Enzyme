@@ -3832,11 +3832,8 @@ bool AdjointGenerator::handleKnownCallDerivatives(
                   llvm_unreachable("Unknown allocation to upgrade");
 
                 Type *elTy = Type::getInt8Ty(call.getContext());
-                if (MD->getNumOperands() == 2) {
-                  elTy = (Type *)cast<ConstantInt>(
-                             cast<ConstantAsMetadata>(MD->getOperand(1))
-                                 ->getValue())
-                             ->getLimitedValue();
+                if (auto slotTy = fromStackSlotType(MD)) {
+                  elTy = slotTy;
                   Value *tsize = ConstantInt::get(
                       Size->getType(), (gutils->newFunc->getParent()
                                             ->getDataLayout()
@@ -4075,10 +4072,8 @@ bool AdjointGenerator::handleKnownCallDerivatives(
         B.SetInsertPoint(gutils->inversionAllocs);
       }
       Type *elTy = Type::getInt8Ty(call.getContext());
-      if (MD->getNumOperands() == 2) {
-        elTy = (Type *)cast<ConstantInt>(
-                   cast<ConstantAsMetadata>(MD->getOperand(1))->getValue())
-                   ->getLimitedValue();
+      if (auto slotTy = fromStackSlotType(MD)) {
+        elTy = slotTy;
         Value *tsize = ConstantInt::get(Size->getType(),
                                         (gutils->newFunc->getParent()
                                              ->getDataLayout()

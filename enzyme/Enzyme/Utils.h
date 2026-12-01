@@ -3230,6 +3230,19 @@ llvm::FunctionCallee getOrInsertPerCallingConv(llvm::Module &M,
                                                llvm::StringRef callee,
                                                llvm::FunctionType *FT);
 
+/// The type of the stack slot that an allocation marked `enzyme_fromstack`
+/// replaced, recorded as a poison value of that type, or nullptr when the
+/// marker does not record one. An integer operand is the address encoding of
+/// older builds: it names no type outside the process that wrote it.
+static inline llvm::Type *fromStackSlotType(llvm::MDNode *MD) {
+  if (!MD || MD->getNumOperands() != 2)
+    return nullptr;
+  if (auto CAM = llvm::dyn_cast<llvm::ConstantAsMetadata>(MD->getOperand(1)))
+    if (llvm::isa<llvm::PoisonValue>(CAM->getValue()))
+      return CAM->getValue()->getType();
+  return nullptr;
+}
+
 static inline std::string convertSRetTypeToString(llvm::Type *T) {
   return std::to_string((size_t)T);
 }

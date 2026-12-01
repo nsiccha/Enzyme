@@ -835,9 +835,11 @@ UpgradeAllocasToMallocs(Function *NewF, DerivativeMode mode,
                     {
                         ConstantAsMetadata::get(ConstantInt::get(
                             IntegerType::get(AI->getContext(), 64), align)),
-                        ConstantAsMetadata::get(ConstantInt::get(
-                            IntegerType::get(AI->getContext(), 64),
-                            (size_t)AI->getAllocatedType())),
+                        // The slot's type, as a value of that type: an address
+                        // would differ from run to run and name nothing once
+                        // the module is written out.
+                        ConstantAsMetadata::get(
+                            PoisonValue::get(AI->getAllocatedType())),
                     }));
 
     for (auto MD : {"enzyme_active", "enzyme_inactive", "enzyme_type",
