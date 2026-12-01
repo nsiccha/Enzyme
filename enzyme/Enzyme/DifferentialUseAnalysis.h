@@ -36,6 +36,7 @@
 #include "llvm/IR/Instruction.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -618,11 +619,26 @@ static inline bool is_value_needed_in_reverse(
                                         oldUnreachable);
 }
 
+/// The positions of the values of the function minCut works on: arguments by
+/// number, then instructions in program order. While minCut runs, nodes are
+/// ordered by these positions rather than by their addresses, because the
+/// order of the graph decides which of several minimum cuts it takes, and so
+/// which values are cached.
+inline thread_local const llvm::DenseMap<const llvm::Value *, unsigned>
+    *MinCutPositions = nullptr;
+
 struct Node {
   llvm::Value *V;
   bool outgoing;
   Node(llvm::Value *V, bool outgoing) : V(V), outgoing(outgoing){};
   bool operator<(const Node N) const {
+    if (V != N.V && MinCutPositions) {
+      auto a = MinCutPositions->find(V), b = MinCutPositions->find(N.V);
+      if (a != MinCutPositions->end() && b != MinCutPositions->end())
+        return a->second < b->second;
+      if (a != MinCutPositions->end() || b != MinCutPositions->end())
+        return a != MinCutPositions->end();
+    }
     if (V < N.V)
       return true;
     return !(N.V < V) && outgoing < N.outgoing;

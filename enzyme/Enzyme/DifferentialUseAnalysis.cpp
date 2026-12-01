@@ -887,6 +887,23 @@ void DifferentialUseAnalysis::minCut(const DataLayout &DL, LoopInfo &OrigLI,
                                      SetVector<Value *> &MinReq,
                                      const GradientUtils *gutils,
                                      llvm::TargetLibraryInfo &TLI) {
+  // Order the graph's nodes by the program positions of their values (see
+  // MinCutPositions), so the cut taken is the same on every run.
+  DenseMap<const Value *, unsigned> positions;
+  {
+    unsigned n = 0;
+    for (auto &arg : gutils->oldFunc->args())
+      positions[&arg] = n++;
+    for (auto &BB : *gutils->oldFunc)
+      for (auto &I : BB)
+        positions[&I] = n++;
+  }
+  struct RestorePositions {
+    const DenseMap<const Value *, unsigned> *previous = MinCutPositions;
+    ~RestorePositions() { MinCutPositions = previous; }
+  } restore;
+  MinCutPositions = &positions;
+
   Graph G;
   for (auto V : Intermediates) {
     G[Node(V, false)].insert(Node(V, true));
