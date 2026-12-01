@@ -50,6 +50,25 @@
 
 #define DEBUG_TYPE "enzyme"
 
+// CreateAugmentedPrimal wraps a custom augmented forward pass (enzyme_augment)
+// called with a constant argument: the custom pass gets that argument as
+// DUP_ARG (its primal as the shadow) or, for a floating-point argument, as
+// OUT_DIFF, and the AugmentedReturn records those activities. The custom
+// reverse pass is wrapped the same way from the call's CONSTANT
+// (CreatePrimalAndGradient, enzyme_gradient), so a reverse call that reads back
+// such an augmentation keeps CONSTANT for that argument.
+static inline bool
+isCustomAugmentConstant(llvm::Function *called, size_t i,
+                        DIFFE_TYPE recorded, DIFFE_TYPE callsite) {
+  if (callsite != DIFFE_TYPE::CONSTANT || !called ||
+      !hasMetadata(called, "enzyme_augment") ||
+      i >= called->getFunctionType()->getNumParams())
+    return false;
+  auto T = called->getFunctionType()->getParamType(i);
+  return recorded == (T->isFPOrFPVectorTy() ? DIFFE_TYPE::OUT_DIFF
+                                            : DIFFE_TYPE::DUP_ARG);
+}
+
 // Helper instruction visitor that generates adjoints
 class AdjointGenerator : public llvm::InstVisitor<AdjointGenerator> {
 private:
@@ -5346,6 +5365,10 @@ public:
           for (size_t i = 0; i < argsInverted.size(); i++) {
             if (subdata->constant_args[i] == argsInverted[i])
               continue;
+            if (isCustomAugmentConstant(cast<Function>(called), i,
+                                        subdata->constant_args[i],
+                                        argsInverted[i]))
+              continue;
             assert(subdata->constant_args[i] == DIFFE_TYPE::DUP_ARG);
             assert(argsInverted[i] == DIFFE_TYPE::DUP_NONEED);
             argsInverted[i] = DIFFE_TYPE::DUP_ARG;
@@ -6882,6 +6905,10 @@ public:
       if (Mode == DerivativeMode::ReverseModeGradient && subdata) {
         for (size_t i = 0; i < argsInverted.size(); i++) {
           if (subdata->constant_args[i] == argsInverted[i])
+            continue;
+          if (isCustomAugmentConstant(cast<Function>(called), i,
+                                      subdata->constant_args[i],
+                                      argsInverted[i]))
             continue;
           assert(subdata->constant_args[i] == DIFFE_TYPE::DUP_ARG);
           assert(argsInverted[i] == DIFFE_TYPE::DUP_NONEED);
