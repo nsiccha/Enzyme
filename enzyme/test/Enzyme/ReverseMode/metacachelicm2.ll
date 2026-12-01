@@ -95,19 +95,32 @@ attributes #2 = { "correctly-rounded-divide-sqrt-fp-math"="false" "disable-tail-
 ; CHECK-NEXT:   %[[V9:.+]] = icmp ugt i64 %[[V3]], %ld_capacity.0
 ; CHECK-NEXT:   %[[V10]] = select i1 %[[V9]], i64 %[[V8]], i64 %ld_capacity.0
 ; CHECK-NEXT:   %[[V11:.+]] = bitcast double* %[[V2]] to i8*
-; CHECK-NEXT:   %[[V12:.+]] = mul nuw i64 %ld_capacity.0, 8
-; CHECK-NEXT:   %[[V13:.+]] = mul nuw i64 %[[V10]], 8
-; CHECK-NEXT:   %[[V14:.+]] = icmp ugt i64 %[[V13]], %[[V12]]
-; CHECK-NEXT:   br i1 %[[V14]], label %grow.i, label %__enzyme_grow_ragged_cache_double.exit
+; CHECK-NEXT:   %[[V14:.+]] = icmp ugt i64 %[[V10]], %ld_capacity.0
+; CHECK-NEXT:   br i1 %[[V14]], label %check.i, label %__enzyme_grow_ragged_cache_double.exit
+
+; The new capacity must fit PTRDIFF_MAX bytes before the byte counts are formed.
+; CHECK: check.i:
+; CHECK-NEXT:   %[[large:.+]] = icmp ugt i64 %[[V10]], 1152921504606846975
+; CHECK-NEXT:   br i1 %[[large]], label %failed.i, label %grow.i
 
 ; CHECK: grow.i:
-; CHECK-NEXT:   %[[V15:.+]] = call noalias nonnull i8* @malloc(i64 %[[V13]])
+; CHECK-NEXT:   %[[V12:.+]] = mul nuw nsw i64 %ld_capacity.0, 8
+; CHECK-NEXT:   %[[V13:.+]] = mul nuw nsw i64 %[[V10]], 8
+; CHECK-NEXT:   %[[V15:.+]] = call noalias i8* @malloc(i64 %[[V13]])
+; CHECK-NEXT:   %[[null:.+]] = icmp eq i8* %[[V15]], null
+; CHECK-NEXT:   br i1 %[[null]], label %failed.i, label %allocated.i
+
+; CHECK: allocated.i:
 ; CHECK-NEXT:   call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 1 %[[V15]], i8* align 1 %[[V11]], i64 %[[V12]], i1 false)
 ; CHECK-NEXT:   call void @free(i8* %[[V11]])
 ; CHECK-NEXT:   br label %__enzyme_grow_ragged_cache_double.exit
 
+; CHECK: failed.i:
+; CHECK-NEXT:   call void @llvm.trap()
+; CHECK-NEXT:   unreachable
+
 ; CHECK: __enzyme_grow_ragged_cache_double.exit:
-; CHECK-NEXT:   %[[V16:.+]] = phi i8* [ %[[V11]], %for.body5.preheader ], [ %[[V15]], %grow.i ]
+; CHECK-NEXT:   %[[V16:.+]] = phi i8* [ %[[V11]], %for.body5.preheader ], [ %[[V15]], %allocated.i ]
 ; CHECK-NEXT:   %[[V17:.+]] = bitcast i8* %[[V16]] to double*
 ; CHECK-NEXT:   store double* %[[V17]], double** %ld_malloccache, align 8
 ; CHECK-NEXT:   %[[V18:.+]] = inttoptr i64 %ld_used.0 to double*

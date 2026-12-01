@@ -117,7 +117,10 @@ define void @test_float(ptr %x, ptr %dx, ptr %lengths, i64 %n, i64 %components) 
 ; CHECK: add nuw i64 {{.+}}, %[[COUNT]]
 ; CHECK: shl i64 {{.+}}, 1
 ; CHECK-NOT: @malloc
-; CHECK: br i1 {{.+}}, label %grow.i,
+; CHECK: br i1 {{.+}}, label %check.i,
+; CHECK: check.i:
+; CHECK-NEXT: icmp ugt i64 {{.+}}, 1152921504606846975
+; CHECK-NEXT: br i1 {{.+}}, label %failed.i, label %grow.i
 ; CHECK: grow.i:
 ; CHECK: %[[GROWN:[a-zA-Z_0-9]+]] = {{.*}}@malloc
 ; CHECK: call void @llvm.memcpy{{.*}}, !enzyme_truetype ![[FLOAT:[0-9]+]]

@@ -57,11 +57,12 @@ define void @test(ptr %x, ptr %dx, ptr %y, ptr %dy, ptr %lengths, i64 %n) {
 ; CHECK-NEXT: br label %event
 ; CHECK: row.preheader:
 ; CHECK-NOT: @malloc
-; A record holds two doubles: 16 bytes.
-; CHECK: mul nuw i64 %{{.+}}, 16
-; CHECK-NEXT: %[[BYTES:.+]] = mul nuw i64 %{{.+}}, 16
+; A record holds two doubles: 16 bytes, so at most PTRDIFF_MAX / 16 records.
+; CHECK: icmp ugt i64 %{{.+}}, 576460752303423487
 ; CHECK: grow.i:
-; CHECK-NEXT: call noalias nonnull ptr @malloc(i64 %[[BYTES]])
+; CHECK-NEXT: mul nuw nsw i64 %{{.+}}, 16
+; CHECK-NEXT: %[[BYTES:.+]] = mul nuw nsw i64 %{{.+}}, 16
+; CHECK-NEXT: call noalias ptr @malloc(i64 %[[BYTES]])
 ; CHECK-NOT: @malloc
 ; CHECK: row:
 ; w is slot 0 and v slot 1 of each record.
@@ -86,8 +87,8 @@ define void @test(ptr %x, ptr %dx, ptr %y, ptr %dy, ptr %lengths, i64 %n) {
 ; APART: tail call noalias nonnull ptr @malloc(i64 %mallocsize)
 ; APART: tail call noalias nonnull ptr @malloc(i64 %mallocsize{{[0-9]+}})
 ; APART: grow.i:
-; APART-NEXT: call noalias nonnull ptr @malloc(
+; APART: call noalias ptr @malloc(
 ; APART: grow.i{{[0-9]+}}:
-; APART-NEXT: call noalias nonnull ptr @malloc(
+; APART: call noalias ptr @malloc(
 ; APART: invertevent.preheader:
 ; APART-COUNT-4: tail call void @free(

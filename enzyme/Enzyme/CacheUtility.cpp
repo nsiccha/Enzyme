@@ -356,11 +356,21 @@ static CacheLayout getCacheLayout(Function &F, Type *T,
 }
 
 // Unlike the unit-step exponential allocator, ragged chunks may cross several
-// capacity boundaries at once. The caller passes capacities in bytes.
+// capacity boundaries at once. The caller passes the old and the new capacity
+// in elements and the size of an element in bytes.
+//
+// No buffer can hold more than PTRDIFF_MAX bytes (malloc refuses such a
+// request), so growth to a larger capacity traps before it forms the byte
+// count, which could wrap, and so does a malloc that fails, as in the caller
+// tape arena. The check follows the comparison of the two capacities, which
+// bounds the old capacity as well: a C compiler that the derivative is lowered
+// to (llvm-cbe, then GCC) then sees that the copy fits the new buffer, where it
+// otherwise warned that the memcpy may write more than PTRDIFF_MAX bytes
+// (-Wstringop-overflow).
 static Function *getRaggedCacheGrower(Module &M, Type *PtrTy, Type *T,
                                       bool zero) {
   auto i64 = Type::getInt64Ty(M.getContext());
-  auto FT = FunctionType::get(PtrTy, {PtrTy, i64, i64}, false);
+  auto FT = FunctionType::get(PtrTy, {PtrTy, i64, i64, i64}, false);
   std::string name =
       zero ? "__enzyme_grow_ragged_cache_zero" : "__enzyme_grow_ragged_cache";
   MDNode *memoryType = nullptr;
@@ -387,21 +397,35 @@ static Function *getRaggedCacheGrower(Module &M, Type *PtrTy, Type *T,
   F->addFnAttr(Attribute::AlwaysInline);
   F->addFnAttr(Attribute::NoUnwind);
   auto entry = BasicBlock::Create(M.getContext(), "entry", F);
+  auto check = BasicBlock::Create(M.getContext(), "check", F);
   auto grow = BasicBlock::Create(M.getContext(), "grow", F);
+  auto allocated = BasicBlock::Create(M.getContext(), "allocated", F);
   auto done = BasicBlock::Create(M.getContext(), "done", F);
+  auto fail = BasicBlock::Create(M.getContext(), "failed", F);
   IRBuilder<> B(entry);
   auto ptr = F->getArg(0);
-  auto oldBytes = F->getArg(1);
-  auto newBytes = F->getArg(2);
-  B.CreateCondBr(B.CreateICmpUGT(newBytes, oldBytes), grow, done);
+  auto oldCount = F->getArg(1);
+  auto newCount = F->getArg(2);
+  auto stride = F->getArg(3);
+  B.CreateCondBr(B.CreateICmpUGT(newCount, oldCount), check, done);
+  B.SetInsertPoint(check);
+  auto limit = B.CreateUDiv(B.getInt64(INT64_MAX), stride);
+  B.CreateCondBr(B.CreateICmpUGT(newCount, limit), fail, grow);
   B.SetInsertPoint(grow);
+  // Both products are at most PTRDIFF_MAX: the new capacity is, and the old
+  // one is smaller.
+  auto oldBytes = B.CreateMul(oldCount, stride, "", /*HasNUW=*/true,
+                              /*HasNSW=*/true);
+  auto newBytes = B.CreateMul(newCount, stride, "", /*HasNUW=*/true,
+                              /*HasNSW=*/true);
   // Spell growth using operations whose reverse derivatives retain the old
   // allocation until its adjoint is finished. Raw realloc destroys storage
   // needed when differentiating a reverse pass a second time.
   auto mallocF = M.getOrInsertFunction("malloc", PtrTy, i64);
   auto buffer = B.CreateCall(mallocF, {newBytes});
   buffer->addRetAttr(Attribute::NoAlias);
-  buffer->addRetAttr(Attribute::NonNull);
+  B.CreateCondBr(B.CreateIsNull(buffer), fail, allocated);
+  B.SetInsertPoint(allocated);
   if (T->isAggregateType()) {
     // An array of mixed records cannot describe all repetitions with one
     // enzyme_truetype on a variable-length memcpy. Copy typed elements so
@@ -415,7 +439,7 @@ static Function *getRaggedCacheGrower(Module &M, Type *PtrTy, Type *T,
     B.CreateCondBr(B.CreateICmpEQ(elements, B.getInt64(0)), copied, copy);
     B.SetInsertPoint(copy);
     auto index = B.CreatePHI(i64, 2);
-    index->addIncoming(B.getInt64(0), grow);
+    index->addIncoming(B.getInt64(0), allocated);
     auto element =
         B.CreateAlignedLoad(T, B.CreateInBoundsGEP(T, source, index), Align(1));
     B.CreateAlignedStore(element, B.CreateInBoundsGEP(T, dest, index),
@@ -452,6 +476,9 @@ static Function *getRaggedCacheGrower(Module &M, Type *PtrTy, Type *T,
   result->addIncoming(ptr, entry);
   result->addIncoming(buffer, grown);
   B.CreateRet(result);
+  B.SetInsertPoint(fail);
+  B.CreateCall(getIntrinsicDeclaration(&M, Intrinsic::trap));
+  B.CreateUnreachable();
   return F;
 }
 
@@ -498,9 +525,7 @@ static Function *getRaggedCacheReserver(Module &M, Type *PtrTy, Type *T,
       B.CreateSelect(B.CreateICmpUGT(required, doubled), required, doubled);
   auto next = B.CreateSelect(B.CreateICmpUGT(larger, B.getInt64(16)), larger,
                              B.getInt64(16));
-  auto grown =
-      B.CreateCall(grower, {buffer, B.CreateNUWMul(old, stride),
-                            B.CreateNUWMul(next, stride)});
+  auto grown = B.CreateCall(grower, {buffer, old, next, stride});
   B.CreateStore(grown, header);
   B.CreateStore(grown, current);
   B.CreateStore(next, capacity);
@@ -1854,11 +1879,11 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
           auto next =
               B.CreateSelect(B.CreateICmpUGT(required, old), larger, old);
           auto ptr = B.CreatePointerCast(buffer, rawPtr);
-          auto grown = B.CreateCall(
-              getRaggedCacheGrower(*newFunc->getParent(), rawPtr, element,
-                                   EnzymeZeroCache),
-              {ptr, B.CreateNUWMul(old, stride), B.CreateNUWMul(next, stride)},
-              name + (shared ? "_groupgrowcache" : "_growcache"));
+          auto grown =
+              B.CreateCall(getRaggedCacheGrower(*newFunc->getParent(), rawPtr,
+                                                element, EnzymeZeroCache),
+                           {ptr, old, next, stride},
+                           name + (shared ? "_groupgrowcache" : "_growcache"));
           group->allocations.push_back(grown);
           B.CreateStore(B.CreatePointerCast(grown, slotType), header);
           B.CreateStore(next, capacity);

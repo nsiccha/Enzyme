@@ -82,19 +82,32 @@ attributes #1 = { noinline nounwind uwtable }
 ; CHECK-NEXT:   %[[V10:.+]] = icmp ugt i64 %[[V4]], %call_groupcapacity.0
 ; CHECK-NEXT:   %[[V11]] = select i1 %[[V10]], i64 %[[V9]], i64 %call_groupcapacity.0
 ; CHECK-NEXT:   %[[V12:.+]] = bitcast double* %[[V3]] to i8*
-; CHECK-NEXT:   %[[V13:.+]] = mul nuw i64 %call_groupcapacity.0, 8
-; CHECK-NEXT:   %[[V14:.+]] = mul nuw i64 %[[V11]], 8
-; CHECK-NEXT:   %[[V15:.+]] = icmp ugt i64 %[[V14]], %[[V13]]
-; CHECK-NEXT:   br i1 %[[V15]], label %grow.i, label %__enzyme_grow_ragged_cache_double.exit
+; CHECK-NEXT:   %[[V15:.+]] = icmp ugt i64 %[[V11]], %call_groupcapacity.0
+; CHECK-NEXT:   br i1 %[[V15]], label %check.i, label %__enzyme_grow_ragged_cache_double.exit
+
+; The new capacity must fit PTRDIFF_MAX bytes before the byte counts are formed.
+; CHECK: check.i:
+; CHECK-NEXT:   %[[large:.+]] = icmp ugt i64 %[[V11]], 1152921504606846975
+; CHECK-NEXT:   br i1 %[[large]], label %failed.i, label %grow.i
 
 ; CHECK: grow.i:
-; CHECK-NEXT:   %[[V16:.+]] = call noalias nonnull i8* @malloc(i64 %[[V14]])
+; CHECK-NEXT:   %[[V13:.+]] = mul nuw nsw i64 %call_groupcapacity.0, 8
+; CHECK-NEXT:   %[[V14:.+]] = mul nuw nsw i64 %[[V11]], 8
+; CHECK-NEXT:   %[[V16:.+]] = call noalias i8* @malloc(i64 %[[V14]])
+; CHECK-NEXT:   %[[null:.+]] = icmp eq i8* %[[V16]], null
+; CHECK-NEXT:   br i1 %[[null]], label %failed.i, label %allocated.i
+
+; CHECK: allocated.i:
 ; CHECK-NEXT:   call void @llvm.memcpy.p0i8.p0i8.i64(i8* nonnull align 1 %[[V16]], i8* align 1 %[[V12]], i64 %[[V13]], i1 false)
 ; CHECK-NEXT:   call void @free(i8* %[[V12]])
 ; CHECK-NEXT:   br label %__enzyme_grow_ragged_cache_double.exit
 
+; CHECK: failed.i:
+; CHECK-NEXT:   call void @llvm.trap()
+; CHECK-NEXT:   unreachable
+
 ; CHECK: __enzyme_grow_ragged_cache_double.exit:
-; CHECK-NEXT:   %[[V17:.+]] = phi i8* [ %[[V12]], %for.cond3.preheader ], [ %[[V16]], %grow.i ]
+; CHECK-NEXT:   %[[V17:.+]] = phi i8* [ %[[V12]], %for.cond3.preheader ], [ %[[V16]], %allocated.i ]
 ; CHECK-NEXT:   %[[V18:.+]] = bitcast i8* %[[V17]] to double*
 ; CHECK-NEXT:   store double* %[[V18]], double** %call_groupmalloccache, align 8
 ; CHECK-NEXT:   %[[V19:.+]] = inttoptr i64 %call_groupused.0 to double*
