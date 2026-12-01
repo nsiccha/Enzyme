@@ -1,4 +1,5 @@
-; RUN: if [ %llvmver -ge 15 ]; then %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s; fi
+; RUN: if [ %llvmver -ge 15 ]; then %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefixes=CHECK,PACKED; fi
+; RUN: if [ %llvmver -ge 15 ]; then %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-pack-dynamic-caches=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefixes=CHECK,UNPACKED; fi
 
 ; The same search, but its result is used after the loop without passing
 ; through a phi. A single replayed iteration would give that use the wrong
@@ -67,9 +68,12 @@ declare void @__enzyme_reverse(...)
 !4 = !{!5, !5, i64 0}
 !5 = !{!"long", !2, i64 0}
 
+; The searches of all rows append to one buffer per cached value; without
+; -enzyme-pack-dynamic-caches each search grows a buffer of its own.
 ; CHECK: define internal ptr @augmented_gather(
 ; CHECK:      search:
-; CHECK:        @realloc
+; PACKED:       __enzyme_reserve_ragged_cache.exit
+; UNPACKED:     @realloc
 ; CHECK:        store i64 %cnt.next
 ; CHECK:        br i1 %done, label %found, label %search
 

@@ -130,7 +130,8 @@ define void @test_float(ptr %x, ptr %dx, ptr %lengths, i64 %n, i64 %components) 
 ; CHECK-NOT: @malloc
 ; CHECK: row:
 ; CHECK-NOT: @malloc
-; CHECK: ptrtoint ptr {{.+}} to i64
+; The forward pass holds the row's start and the buffer in registers.
+; CHECK-NOT: ptrtoint
 ; CHECK: store double %v,
 ; CHECK-NOT: @malloc
 ; CHECK: invertevent.preheader:

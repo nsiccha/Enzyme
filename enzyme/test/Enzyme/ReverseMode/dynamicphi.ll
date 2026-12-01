@@ -1,7 +1,8 @@
-; RUN: if [ %llvmver -lt 15 ] && [ %llvmver -lt 16 ]; then %opt < %s %loadEnzyme -enzyme -enzyme-preopt=false -mem2reg -gvn -instsimplify -adce -loop-deletion -correlated-propagation -simplifycfg -licm -early-cse -simplifycfg -instsimplify -S | FileCheck %s -check-prefixes LL14,CHECK; fi
-; RUN: if [ %llvmver -ge 15 ] && [ %llvmver -lt 16 ]; then %opt < %s %loadEnzyme -enzyme -enzyme-preopt=false -mem2reg -gvn -instsimplify -adce -loop-deletion -correlated-propagation -simplifycfg -licm -early-cse -simplifycfg -instsimplify -S | FileCheck %s -check-prefixes LL15,CHECK; fi
-; RUN: if [ %llvmver -lt 15 ]; then %opt < %s %newLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,gvn,instsimplify,adce,loop(loop-deletion),correlated-propagation,%simplifycfg,%loopmssa(licm),early-cse,%simplifycfg,instsimplify)" -S | FileCheck %s -check-prefixes LL14,CHECK; fi
-; RUN: if [ %llvmver -ge 15 ]; then %opt < %s %newLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,gvn,instsimplify,adce,loop(loop-deletion),correlated-propagation,%simplifycfg,%loopmssa(licm),early-cse,%simplifycfg,instsimplify)" -S | FileCheck %s -check-prefixes LL15,CHECK; fi
+; RUN: if [ %llvmver -lt 15 ] && [ %llvmver -lt 16 ]; then %opt < %s %loadEnzyme -enzyme -enzyme-pack-dynamic-caches=false -enzyme-preopt=false -mem2reg -gvn -instsimplify -adce -loop-deletion -correlated-propagation -simplifycfg -licm -early-cse -simplifycfg -instsimplify -S | FileCheck %s -check-prefixes LL14,CHECK; fi
+; RUN: if [ %llvmver -ge 15 ] && [ %llvmver -lt 16 ]; then %opt < %s %loadEnzyme -enzyme -enzyme-pack-dynamic-caches=false -enzyme-preopt=false -mem2reg -gvn -instsimplify -adce -loop-deletion -correlated-propagation -simplifycfg -licm -early-cse -simplifycfg -instsimplify -S | FileCheck %s -check-prefixes LL15,CHECK; fi
+; RUN: if [ %llvmver -lt 15 ]; then %opt < %s %newLoadEnzyme -enzyme-pack-dynamic-caches=false -enzyme-preopt=false -passes="enzyme,function(mem2reg,gvn,instsimplify,adce,loop(loop-deletion),correlated-propagation,%simplifycfg,%loopmssa(licm),early-cse,%simplifycfg,instsimplify)" -S | FileCheck %s -check-prefixes LL14,CHECK; fi
+; RUN: if [ %llvmver -ge 15 ]; then %opt < %s %newLoadEnzyme -enzyme-pack-dynamic-caches=false -enzyme-preopt=false -passes="enzyme,function(mem2reg,gvn,instsimplify,adce,loop(loop-deletion),correlated-propagation,%simplifycfg,%loopmssa(licm),early-cse,%simplifycfg,instsimplify)" -S | FileCheck %s -check-prefixes LL15,CHECK; fi
+; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %newLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,gvn,instsimplify,adce,loop(loop-deletion),correlated-propagation,%simplifycfg,%loopmssa(licm),early-cse,%simplifycfg,instsimplify)" -S | FileCheck %s -check-prefixes PACKED; fi
 
 ; Function Attrs: noinline norecurse nounwind uwtable
 define dso_local double @get(double* nocapture %x, i64 %i) local_unnamed_addr #0 {
@@ -56,6 +57,73 @@ declare dso_local double @__enzyme_autodiff(i8*, double, i64) local_unnamed_addr
 
 attributes #0 = { noinline norecurse nounwind uwtable }
 attributes #1 = { noinline nounwind uwtable }
+
+; Neither loop has a trip count at its entry. By default the phi of every inner
+; iteration goes to one buffer for the nest (PACKED): the table holds two
+; buffers and one root entry, the outer loop appends where each inner loop
+; starts, and the inner loop reserves one more element per iteration with one
+; comparison, storing its value at that start plus the iteration. With
+; -enzyme-pack-dynamic-caches=false each entry of the inner loop grows a buffer
+; of its own with realloc, which the reverse of the outer loop frees (CHECK).
+
+; PACKED: define internal { double } @diffef(double %x, i64 %n, double %differeturn)
+; PACKED-NEXT: entry:
+; PACKED-NEXT:   %malloccall = tail call noalias nonnull dereferenceable(24) dereferenceable_or_null(24) i8* @malloc(i64 24)
+; PACKED-NEXT:   %phi_groupmalloccache = bitcast i8* %malloccall to double**
+; PACKED-NEXT:   store double* null, double** %phi_groupmalloccache, align 8
+; PACKED-NEXT:   %[[offsets:.+]] = getelementptr inbounds double*, double** %phi_groupmalloccache, i64 1
+; PACKED-NEXT:   store double* null, double** %[[offsets]], align 8
+; PACKED-NEXT:   %[[root:.+]] = getelementptr inbounds double*, double** %phi_groupmalloccache, i64 2
+; PACKED-NEXT:   store double* null, double** %[[root]], align 8
+; PACKED-NEXT:   %[[offsetsraw:.+]] = bitcast double** %[[offsets]] to i8**
+; PACKED-NEXT:   %[[valuesraw:.+]] = bitcast double** %phi_groupmalloccache to i8**
+; PACKED-NEXT:   br label %for.outerbody
+
+; PACKED: for.outerbody:
+; PACKED:   %iv.next = add nuw nsw i64 %iv, 1
+; PACKED-NEXT:   %[[outerfull:.+]] = icmp ugt i64 %iv.next, %phi_groupcapacity.0
+; PACKED-NEXT:   br i1 %[[outerfull]], label %grow.i, label %__enzyme_reserve_ragged_cache.exit
+
+; PACKED: grow.i:
+; PACKED:   %[[newoffsets:.+]] = call i8* @__enzyme_grow_ragged_cache(i8* %phi_groupbuffer.0,
+; PACKED-NEXT:   store i8* %[[newoffsets]], i8** %[[offsetsraw]], align 8
+; PACKED-NEXT:   br label %__enzyme_reserve_ragged_cache.exit
+
+; PACKED: for.body.ph:
+; PACKED:   %[[start:.+]] = inttoptr i64 %[[used:.+]] to double*
+; PACKED-NEXT:   store double* %[[start]], double** %{{.+}}, align 8
+; PACKED-NEXT:   br label %for.body
+
+; PACKED: for.body:
+; PACKED:   %iv.next2 = add nuw nsw i64 %iv1, 1
+; PACKED-NEXT:   %[[need:.+]] = add nuw i64 %[[used]], %iv.next2
+; PACKED-NEXT:   %[[full:.+]] = icmp ugt i64 %[[need]], %[[capacity:.+]]
+; PACKED-NEXT:   br i1 %[[full]], label %[[grow:.+]], label %__enzyme_reserve_ragged_cache_double.exit
+
+; PACKED: [[grow]]:
+; PACKED:   %[[newvalues:.+]] = call i8* @__enzyme_grow_ragged_cache_double(i8* %{{.+}},
+; PACKED-NEXT:   store i8* %[[newvalues]], i8** %[[valuesraw]], align 8
+; PACKED-NEXT:   br label %__enzyme_reserve_ragged_cache_double.exit
+
+; PACKED: __enzyme_reserve_ragged_cache_double.exit:
+; PACKED:   %[[values:.+]] = bitcast i8* %{{.+}} to double*
+; PACKED-NEXT:   %[[at:.+]] = add nuw i64 %[[used]], %iv1
+; PACKED-NEXT:   %[[slot:.+]] = getelementptr inbounds double, double* %[[values]], i64 %[[at]]
+; PACKED-NEXT:   store double %phi, double* %[[slot]], align 8
+; PACKED:   br i1 %exitcond, label %for.outerbody.loopexit, label %for.body
+
+; PACKED: invertentry:
+; PACKED:   tail call void @free(
+; PACKED:   tail call void @free(
+; PACKED:   tail call void @free(
+; PACKED:   tail call void @free(i8* nonnull %malloccall)
+; PACKED-NEXT:   ret { double }
+
+; PACKED: invertfor.body:
+; PACKED:   %[[index:.+]] = add nuw i64 %{{.+}}, %"iv1'ac.0"
+; PACKED-NEXT:   %[[cachedat:.+]] = getelementptr inbounds double, double* %{{.+}}, i64 %[[index]]
+; PACKED-NEXT:   %[[cached:.+]] = load double, double* %[[cachedat]], align 8
+; PACKED-NEXT:   %{{.+}} = fmul fast double %"add'de.1", %[[cached]]
 
 ; CHECK: define internal { double } @diffef(double %x, i64 %n, double %differeturn)
 ; CHECK-NEXT: entry:

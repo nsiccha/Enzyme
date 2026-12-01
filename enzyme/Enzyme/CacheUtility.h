@@ -60,6 +60,9 @@ extern llvm::cl::opt<bool> EnzymeZeroCache;
 
 /// Let packed ragged caches of one element type and loop nest share storage
 extern llvm::cl::opt<bool> EnzymeGroupPackedCaches;
+/// Let a loop whose trip count is only known at its exit append its caches to
+/// the packed buffers of its loop nest
+extern llvm::cl::opt<bool> EnzymePackDynamicCaches;
 extern llvm::cl::opt<bool> EnzymeArenaCombinedCaches;
 }
 
@@ -395,6 +398,10 @@ protected:
     llvm::StoreInst *widthStore = nullptr;
     llvm::SmallVector<llvm::CallInst *, 3> allocations;
     unsigned fields = 0;
+    /// Where the current entry of the innermost chunk starts in the value
+    /// buffer, and that buffer's address, as the forward pass computes them.
+    llvm::Value *start = nullptr;
+    llvm::Value *values = nullptr;
   };
   using PackedNest = std::vector<std::pair<llvm::Value *, llvm::BasicBlock *>>;
   std::map<std::tuple<llvm::Type *, PackedNest, bool>, PackedCacheGroup>
@@ -412,6 +419,13 @@ protected:
     unsigned index;
   };
   std::map<llvm::AllocaInst *, PackedCacheField> packedCacheFields;
+
+  /// The start and buffer of a packed cache this function fills (see
+  /// PackedCacheGroup): a store of the forward pass uses them in place of
+  /// reading the table.
+  std::map<llvm::AllocaInst *,
+           std::pair<llvm::WeakTrackingVH, llvm::WeakTrackingVH>>
+      packedForwardValues;
 
   /// Whether this function's packed ragged caches may be grouped: only when
   /// they never reach a tape, whose readers index each cache on its own.

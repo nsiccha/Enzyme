@@ -114,12 +114,8 @@ attributes #2 = { nounwind }
 ; CHECK-NEXT:   store double* %[[V18]], double** %i0_malloccache, align 8
 ; CHECK-NEXT:   %[[V19:.+]] = inttoptr i64 %i0_used.0 to double*
 ; CHECK-NEXT:   store double* %[[V19]], double** %[[V2]], align 8, !invariant.group ![[G1:[0-9]+]]
-; CHECK-NEXT:   %[[V20:.+]] = add i64 %iv, 1
-; CHECK-NEXT:   %[[V21:.+]] = getelementptr inbounds double*, double** %i0_malloccache, i64 %[[V20]]
-; CHECK-NEXT:   %[[V22:.+]] = load double*, double** %[[V21]], align 8
-; CHECK-NEXT:   %[[V23:.+]] = ptrtoint double* %[[V22]] to i64
-; CHECK-NEXT:   %[[V24:.+]] = load double*, double** %i0_malloccache, align 8
-; CHECK-NEXT:   %[[V25:.+]] = getelementptr inbounds double, double* %[[V24]], i64 %[[V23]]
+; CHECK-NEXT:   %[[V24:.+]] = bitcast i8* %[[V17]] to double*
+; CHECK-NEXT:   %[[V25:.+]] = getelementptr inbounds double, double* %[[V24]], i64 %i0_used.0
 ; CHECK-NEXT:   %[[V26:.+]] = bitcast double* %[[V25]] to i8*
 ; CHECK-NEXT:   %[[V27:.+]] = bitcast double* %data to i8*
 ; CHECK-NEXT:   %[[V28:.+]] = mul nuw nsw i64 8, %call

@@ -105,11 +105,8 @@ attributes #1 = { noinline nounwind uwtable }
 ; CHECK-NEXT:   %iv1 = phi i64 [ %iv.next2, %for.body7 ], [ 0, %__enzyme_grow_ragged_cache_double.exit ]
 ; CHECK-NEXT:   %iv.next2 = add nuw nsw i64 %iv1, 1
 ; CHECK-NEXT:   %call = call fast double @augmented_get(double* %x, double* %"x'", i64 undef, i64 %iv1)
-; CHECK-NEXT:   %[[V20:.+]] = load double*, double** %[[V2]], align 8
-; CHECK-NEXT:   %[[V21:.+]] = ptrtoint double* %[[V20]] to i64
-; CHECK-NEXT:   %[[V22:.+]] = load double*, double** %call_groupmalloccache, align 8
-; CHECK-NEXT:   %[[V23:.+]] = add nuw i64 %[[V21]], %iv1
-; CHECK-NEXT:   %[[V24:.+]] = getelementptr inbounds double, double* %[[V22]], i64 %[[V23]]
+; CHECK-NEXT:   %[[V23:.+]] = add nuw i64 %call_groupused.0, %iv1
+; CHECK-NEXT:   %[[V24:.+]] = getelementptr inbounds double, double* %[[V18]], i64 %[[V23]]
 ; CHECK-NEXT:   store double %call, double* %[[V24]], align 8, !invariant.group ![[G1:[0-9]+]]
 ; CHECK-NEXT:   %exitcond = icmp eq i64 %iv1, %iv
 ; CHECK-NEXT:   br i1 %exitcond, label %for.cond.cleanup6, label %for.body7

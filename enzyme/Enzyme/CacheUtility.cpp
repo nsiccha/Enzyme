@@ -75,6 +75,12 @@ llvm::cl::opt<bool> EnzymeGroupPackedCaches(
     cl::desc("Store the packed ragged caches of one element type and loop "
              "nest of a combined derivative as records of one buffer, with "
              "one offset table, instead of one table and buffer per cache"));
+
+llvm::cl::opt<bool> EnzymePackDynamicCaches(
+    "enzyme-pack-dynamic-caches", cl::init(true), cl::Hidden,
+    cl::desc("In a loop nest, append the caches of a loop whose trip count is "
+             "only known when it exits to one growing buffer for the nest, "
+             "instead of growing a new buffer on every entry of that loop"));
 }
 
 CacheUtility::~CacheUtility() {}
@@ -275,10 +281,19 @@ Function *getCallerTapeRelease(Module &M) {
   return release;
 }
 
+// A chunk whose outermost loop has no bound at its entry: the number of its
+// elements is only known once that loop has left. Every such loop starts a
+// chunk, so no other loop of a chunk is dynamic.
+static bool
+isDynamicChunk(const CacheUtility::SubLimitType::value_type &chunk) {
+  return !chunk.second.back().first.maxLimit;
+}
+
 // A rectangular chunk inside a varying outer loop can use an offset table and
 // one growing value buffer. Keep the table's pointer type so split reverse can
 // pass it through the existing tape protocol: entry zero owns the value buffer,
 // and subsequent entries encode element offsets rather than movable pointers.
+// A dynamic chunk appends to the same buffers while its loop runs.
 static bool canPackRaggedCache(Type *T,
                                const CacheUtility::SubLimitType &sublimits,
                                const Module &M) {
@@ -290,7 +305,8 @@ static bool canPackRaggedCache(Type *T,
       Arch == Triple::nvptx64)
     return false;
   for (const auto &chunk : sublimits) {
-    if (!chunk.second.back().first.maxLimit)
+    if (isDynamicChunk(chunk) &&
+        (!EnzymePackDynamicCaches || !chunk.second.back().first.incvar))
       return false;
     for (const auto &loop : chunk.second)
       if (loop.first.offset)
@@ -439,6 +455,64 @@ static Function *getRaggedCacheGrower(Module &M, Type *PtrTy, Type *T,
   return F;
 }
 
+// A dynamic chunk reserves room for one more iteration each time its loop
+// begins one. That is nearly always a comparison that fails, so the buffer's
+// address and capacity stay in the caller's stack slots, which become
+// registers, and only growth touches the table: it stores the new address in
+// the header the reverse pass reads. Growth doubles the capacity, starting at
+// sixteen elements, so a short loop grows once.
+static Function *getRaggedCacheReserver(Module &M, Type *PtrTy, Type *T,
+                                        bool zero) {
+  auto i64 = Type::getInt64Ty(M.getContext());
+  auto slotPtr = getPointerType(PtrTy);
+  auto FT = FunctionType::get(
+      PtrTy, {slotPtr, slotPtr, getPointerType(i64), i64, i64}, false);
+  auto grower = getRaggedCacheGrower(M, PtrTy, T, zero);
+  std::string name =
+      "__enzyme_reserve" +
+      grower->getName().substr(strlen("__enzyme_grow")).str();
+  auto F = cast<Function>(M.getOrInsertFunction(name, FT).getCallee());
+  if (!F->empty())
+    return F;
+  F->setLinkage(Function::InternalLinkage);
+  F->addFnAttr(Attribute::AlwaysInline);
+  F->addFnAttr(Attribute::NoUnwind);
+  auto entry = BasicBlock::Create(M.getContext(), "entry", F);
+  auto grow = BasicBlock::Create(M.getContext(), "grow", F);
+  auto done = BasicBlock::Create(M.getContext(), "done", F);
+  auto header = F->getArg(0);
+  auto current = F->getArg(1);
+  auto capacity = F->getArg(2);
+  auto required = F->getArg(3);
+  auto stride = F->getArg(4);
+  IRBuilder<> B(entry);
+  auto buffer = B.CreateLoad(PtrTy, current);
+  auto old = B.CreateLoad(i64, capacity);
+  B.CreateCondBr(B.CreateICmpUGT(required, old), grow, done);
+  B.SetInsertPoint(grow);
+  auto doubled = B.CreateShl(old, 1);
+  auto canDouble = B.CreateICmpULE(
+      old, B.CreateUDiv(B.getInt64(UINT64_MAX / 2), stride));
+  doubled = B.CreateSelect(canDouble, doubled, required);
+  auto larger =
+      B.CreateSelect(B.CreateICmpUGT(required, doubled), required, doubled);
+  auto next = B.CreateSelect(B.CreateICmpUGT(larger, B.getInt64(16)), larger,
+                             B.getInt64(16));
+  auto grown =
+      B.CreateCall(grower, {buffer, B.CreateNUWMul(old, stride),
+                            B.CreateNUWMul(next, stride)});
+  B.CreateStore(grown, header);
+  B.CreateStore(grown, current);
+  B.CreateStore(next, capacity);
+  B.CreateBr(done);
+  B.SetInsertPoint(done);
+  auto result = B.CreatePHI(PtrTy, 2);
+  result->addIncoming(buffer, entry);
+  result->addIncoming(grown, grow);
+  B.CreateRet(result);
+  return F;
+}
+
 /// Erase this instruction both from LLVM modules and any local data-structures
 void CacheUtility::erase(Instruction *I) {
   assert(I);
@@ -453,6 +527,7 @@ void CacheUtility::erase(Instruction *I) {
     scopeAllocs.erase(AI);
     scopeInstructions.erase(AI);
     packedCacheFields.erase(AI);
+    packedForwardValues.erase(AI);
   }
   scopeMap.erase(I);
   SE.eraseValueFromMap(I);
@@ -1556,10 +1631,35 @@ bool CacheUtility::getContext(BasicBlock *BB, LoopContext &loopContext,
   return true;
 }
 
-// The root table retains the ordinary tape pointer type. Its first N-1
-// entries point to the current buffers (values at 0, offsets at 1..N-2).
-// The remaining entries store the offsets of the outermost chunk. Every
-// offset is an element index, so a buffer can move without fixing pointers.
+// Whether an instruction inserted at the builder's position may use def. A
+// block the dominator tree does not know (one created after it was computed)
+// gets no answer from it, so it counts as not dominated.
+static bool dominatesInsertPoint(DominatorTree &DT, Instruction *def,
+                                 IRBuilder<> &B) {
+  auto block = B.GetInsertBlock();
+  if (!DT.isReachableFromEntry(block) ||
+      !DT.isReachableFromEntry(def->getParent()))
+    return false;
+  // Compare positions within a block directly: the instruction at the
+  // builder's position may be one of the placeholder phis Enzyme keeps in the
+  // middle of a block, which the dominator tree treats as a use at the block's
+  // start.
+  if (def->getParent() == block)
+    return B.GetInsertPoint() == block->end() ||
+           def->comesBefore(&*B.GetInsertPoint());
+  return DT.dominates(def->getParent(), block);
+}
+
+// The root table retains the ordinary tape pointer type. Its first entries
+// point to the current buffers (values at 0, offsets above), and the remaining
+// entries store the offsets of the outermost chunk. Every offset is an element
+// index, so a buffer can move without fixing pointers.
+//
+// With N chunks whose outermost one is bounded, the table has N-1 buffers and
+// one entry for each element of that chunk. A dynamic outermost chunk cannot
+// size the table, which must not move: the tape of a split derivative holds
+// its address. Its elements go to a buffer of their own instead, so the table
+// has N buffers and the single entry of a root that is entered once.
 static Value *packedSlot(IRBuilder<> &B, Value *table, Type *slotType,
                          unsigned buffers, ArrayRef<Value *> indices) {
   Value *slot = B.CreateInBoundsGEP(
@@ -1596,8 +1696,9 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
                                      ArrayRef<Type *> types, Type *rawPtr,
                                      StringRef name, bool shouldFree,
                                      bool allocateInternal, Value *extraSize) {
-  unsigned buffers = sublimits.size() - 1;
-  Type *slotType = types[buffers];
+  bool dynamicRoot = isDynamicChunk(sublimits.back());
+  unsigned buffers = sublimits.size() - 1 + dynamicRoot;
+  Type *slotType = types[sublimits.size() - 1];
   Type *rootType = types.back();
   const auto &DL = newFunc->getParent()->getDataLayout();
   IRBuilder<> entry(inversionAllocs);
@@ -1635,8 +1736,9 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
       }
       IRBuilder<> init(outer->getTerminator());
       auto before = previousInstruction(init);
-      auto size =
-          init.CreateAdd(sublimits.back().first, init.getInt64(buffers));
+      auto size = init.CreateAdd(
+          dynamicRoot ? init.getInt64(1) : sublimits.back().first,
+          init.getInt64(buffers));
       CallInst *allocation = nullptr;
       Instruction *zero = nullptr;
       auto table = CreateAllocation(
@@ -1668,13 +1770,16 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
         init.CreateStore(init.getInt64(0), used);
         init.CreateStore(init.getInt64(0), capacity);
         recordCacheInstructions(owner, init, before);
-        IRBuilder<> B(
-            sublimits[level].second.back().first.preheader->getTerminator());
+        const LoopContext &chunkLoop = sublimits[level].second.back().first;
+        bool dynamic = isDynamicChunk(sublimits[level]);
+        IRBuilder<> B(chunkLoop.preheader->getTerminator());
         SmallVector<Value *, 4> indices;
         ValueToValueMapTy available;
         for (unsigned j = buffers; j > level; --j)
-          indices.push_back(
-              computeIndexOfChunk(true, B, sublimits[j].second, available));
+          indices.push_back(j == sublimits.size()
+                                ? (Value *)B.getInt64(0)
+                                : computeIndexOfChunk(
+                                      true, B, sublimits[j].second, available));
         Value *extent = sublimits[level].first;
         if (level == 0 && extraSize) {
           for (const auto &chunk : sublimits)
@@ -1689,40 +1794,85 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
         before = previousInstruction(B);
         auto base = B.CreateLoad(rootType, root);
         auto slot = packedSlot(B, base, slotType, buffers, indices);
-        auto header = B.CreateInBoundsGEP(slotType, base, B.getInt64(level));
-        auto buffer = B.CreateLoad(slotType, header);
-        auto offset = B.CreateLoad(i64, used);
-        auto old = B.CreateLoad(i64, capacity);
-        Value *stride = slotBytes;
-        Type *element = i64;
-        if (level == 0) {
-          element = types.front();
-          stride = B.getInt64(DL.getTypeAllocSize(element));
+        Type *element = level == 0 ? types.front() : i64;
+        auto elementBytes = [&](IRBuilder<> &B) -> Value * {
+          if (level != 0)
+            return slotBytes;
+          Value *bytes = B.getInt64(DL.getTypeAllocSize(element));
           if (shared)
-            stride = B.CreateNUWMul(stride, B.CreateLoad(i64, group->width));
+            bytes = B.CreateNUWMul(bytes, B.CreateLoad(i64, group->width));
+          return bytes;
+        };
+        auto header = B.CreateInBoundsGEP(slotType, base, B.getInt64(level));
+        Value *offset = nullptr;
+        Instruction *values = nullptr;
+        if (dynamic) {
+          // A bounded chunk reserves its elements where it is entered. A
+          // dynamic one records there where it starts, and reserves the
+          // elements of one more iteration each time its loop begins one: the
+          // buffer then holds the iterations that ran, whichever exit the
+          // loop takes. A value cached in the loop's header is stored after
+          // the first store that follows it, which is the one of the offset.
+          offset = B.CreateLoad(i64, used);
+          auto saved = B.CreateStore(B.CreateIntToPtr(offset, slotType), slot);
+          saved->setMetadata(LLVMContext::MD_invariant_group,
+                             MDNode::getDistinct(alloc->getContext(), {}));
+          auto stride = elementBytes(B);
+          auto headerSlot = B.CreatePointerCast(header, getPointerType(rawPtr));
+          recordCacheInstructions(owner, B, before);
+          auto current = entry.CreateAlloca(
+              rawPtr, nullptr, name + (shared ? "_groupbuffer" : "_buffer"));
+          if (owner)
+            scopeInstructions[owner].push_back(current);
+          before = previousInstruction(init);
+          init.CreateStore(Constant::getNullValue(rawPtr), current);
+          recordCacheInstructions(owner, init, before);
+          B.SetInsertPoint(chunkLoop.incvar->getNextNode());
+          before = previousInstruction(B);
+          auto required = B.CreateNUWAdd(
+              offset, B.CreateNUWMul(chunkLoop.incvar, extent));
+          auto reserved = B.CreateCall(
+              getRaggedCacheReserver(*newFunc->getParent(), rawPtr, element,
+                                     EnzymeZeroCache),
+              {headerSlot, current, capacity, required, stride},
+              name + (shared ? "_groupreservecache" : "_reservecache"));
+          group->allocations.push_back(reserved);
+          B.CreateStore(required, used);
+          values = reserved;
+        } else {
+          auto buffer = B.CreateLoad(slotType, header);
+          offset = B.CreateLoad(i64, used);
+          auto old = B.CreateLoad(i64, capacity);
+          auto stride = elementBytes(B);
+          auto required = B.CreateNUWAdd(offset, extent);
+          auto doubled = B.CreateShl(old, 1);
+          auto canDouble = B.CreateICmpULE(
+              old, B.CreateUDiv(B.getInt64(UINT64_MAX / 2), stride));
+          doubled = B.CreateSelect(canDouble, doubled, required);
+          auto larger = B.CreateSelect(B.CreateICmpUGT(required, doubled),
+                                       required, doubled);
+          auto next =
+              B.CreateSelect(B.CreateICmpUGT(required, old), larger, old);
+          auto ptr = B.CreatePointerCast(buffer, rawPtr);
+          auto grown = B.CreateCall(
+              getRaggedCacheGrower(*newFunc->getParent(), rawPtr, element,
+                                   EnzymeZeroCache),
+              {ptr, B.CreateNUWMul(old, stride), B.CreateNUWMul(next, stride)},
+              name + (shared ? "_groupgrowcache" : "_growcache"));
+          group->allocations.push_back(grown);
+          B.CreateStore(B.CreatePointerCast(grown, slotType), header);
+          B.CreateStore(next, capacity);
+          B.CreateStore(required, used);
+          auto saved = B.CreateStore(B.CreateIntToPtr(offset, slotType), slot);
+          saved->setMetadata(LLVMContext::MD_invariant_group,
+                             MDNode::getDistinct(alloc->getContext(), {}));
+          values = grown;
         }
-        auto required = B.CreateNUWAdd(offset, extent);
-        auto doubled = B.CreateShl(old, 1);
-        auto canDouble = B.CreateICmpULE(
-            old, B.CreateUDiv(B.getInt64(UINT64_MAX / 2), stride));
-        doubled = B.CreateSelect(canDouble, doubled, required);
-        auto larger = B.CreateSelect(B.CreateICmpUGT(required, doubled),
-                                     required, doubled);
-        auto next = B.CreateSelect(B.CreateICmpUGT(required, old), larger, old);
-        auto ptr = B.CreatePointerCast(buffer, rawPtr);
-        auto grown = B.CreateCall(
-            getRaggedCacheGrower(*newFunc->getParent(), rawPtr, element,
-                                 EnzymeZeroCache),
-            {ptr, B.CreateNUWMul(old, stride), B.CreateNUWMul(next, stride)},
-            name + (shared ? "_groupgrowcache" : "_growcache"));
-        group->allocations.push_back(grown);
-        B.CreateStore(B.CreatePointerCast(grown, slotType), header);
-        B.CreateStore(next, capacity);
-        B.CreateStore(required, used);
-        auto saved = B.CreateStore(B.CreateIntToPtr(offset, slotType), slot);
-        saved->setMetadata(LLVMContext::MD_invariant_group,
-                           MDNode::getDistinct(alloc->getContext(), {}));
         recordCacheInstructions(owner, B, before);
+        if (level == 0) {
+          group->start = offset;
+          group->values = values;
+        }
       }
     }
 
@@ -1744,6 +1894,9 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
 
   scopeAllocs[alloc].append(group->allocations.begin(),
                             group->allocations.end());
+  if (group->start && group->values)
+    packedForwardValues[alloc] = std::make_pair(
+        WeakTrackingVH(group->start), WeakTrackingVH(group->values));
   if (shared) {
     packedCacheFields[alloc] = PackedCacheField{group->width, group->fields++};
     group->widthStore->setOperand(0, entry.getInt64(group->fields));
@@ -2532,10 +2685,13 @@ Value *CacheUtility::getCachePointer(llvm::Type *T, bool inForwardPass,
   if (storageType)
     *storageType = types.front();
   if (layout.packed) {
-    unsigned buffers = sublimits.size() - 1;
-    auto slotType = types[buffers];
+    bool dynamicRoot = isDynamicChunk(sublimits.back());
+    unsigned buffers = sublimits.size() - 1 + dynamicRoot;
+    auto slotType = types[sublimits.size() - 1];
     SmallVector<Value *, 4> indices;
-    for (unsigned i = buffers; i > 0; --i)
+    if (dynamicRoot)
+      indices.push_back(BuilderM.getInt64(0));
+    for (unsigned i = sublimits.size() - 1; i > 0; --i)
       indices.push_back(computeIndexOfChunk(inForwardPass, BuilderM,
                                             sublimits[i].second, available));
     auto inner = computeIndexOfChunk(inForwardPass, BuilderM,
@@ -2543,14 +2699,34 @@ Value *CacheUtility::getCachePointer(llvm::Type *T, bool inForwardPass,
     if (extraSize)
       inner = BuilderM.CreateNUWMul(inner, lookupM(extraSize, BuilderM));
     auto before = previousInstruction(BuilderM);
-    auto table = BuilderM.CreateLoad(types.back(), cache);
-    auto slot = packedSlot(BuilderM, table, slotType, buffers, indices);
-    auto offset =
-        BuilderM.CreatePtrToInt(BuilderM.CreateLoad(slotType, slot), i64);
-    auto buffer = BuilderM.CreatePointerCast(
-        BuilderM.CreateLoad(slotType, table), types[1]);
-    auto index = BuilderM.CreateNUWAdd(offset, inner);
     auto AI = dyn_cast<AllocaInst>(cache);
+    // The forward pass that fills the cache has the start of the current
+    // entry of the innermost chunk and the value buffer's address in
+    // registers. The reverse pass, and a pass that received the cache on a
+    // tape, read both from the table.
+    Value *offset = nullptr;
+    Value *buffer = nullptr;
+    if (inForwardPass && AI && available.empty()) {
+      auto forward = packedForwardValues.find(AI);
+      if (forward != packedForwardValues.end()) {
+        auto start = dyn_cast_or_null<Instruction>(forward->second.first);
+        auto values = dyn_cast_or_null<Instruction>(forward->second.second);
+        if (start && values && dominatesInsertPoint(DT, start, BuilderM) &&
+            dominatesInsertPoint(DT, values, BuilderM)) {
+          offset = start;
+          buffer = BuilderM.CreatePointerCast(values, types[1]);
+        }
+      }
+    }
+    if (!offset) {
+      auto table = BuilderM.CreateLoad(types.back(), cache);
+      auto slot = packedSlot(BuilderM, table, slotType, buffers, indices);
+      offset =
+          BuilderM.CreatePtrToInt(BuilderM.CreateLoad(slotType, slot), i64);
+      buffer = BuilderM.CreatePointerCast(
+          BuilderM.CreateLoad(slotType, table), types[1]);
+    }
+    auto index = BuilderM.CreateNUWAdd(offset, inner);
     auto field = packedCacheFields.find(AI);
     if (field != packedCacheFields.end()) {
       auto width = BuilderM.CreateLoad(i64, field->second.width);

@@ -1,5 +1,6 @@
-; RUN: if [ %llvmver -lt 16 ]; then %opt < %s %loadEnzyme -enzyme -enzyme-preopt=false -enzyme-detect-readthrow=0 -mem2reg -instsimplify -adce -correlated-propagation -simplifycfg -S | FileCheck %s; fi
-; RUN: %opt < %s %newLoadEnzyme -passes="enzyme,function(mem2reg,instsimplify,adce,correlated-propagation,%simplifycfg)" -enzyme-preopt=false -enzyme-detect-readthrow=0 -S | FileCheck %s
+; RUN: if [ %llvmver -lt 16 ]; then %opt < %s %loadEnzyme -enzyme -enzyme-pack-dynamic-caches=false -enzyme-preopt=false -enzyme-detect-readthrow=0 -mem2reg -instsimplify -adce -correlated-propagation -simplifycfg -S | FileCheck %s; fi
+; RUN: %opt < %s %newLoadEnzyme -passes="enzyme,function(mem2reg,instsimplify,adce,correlated-propagation,%simplifycfg)" -enzyme-pack-dynamic-caches=false -enzyme-preopt=false -enzyme-detect-readthrow=0 -S | FileCheck %s
+; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %newLoadEnzyme -passes="enzyme,function(mem2reg,instsimplify,adce,correlated-propagation,%simplifycfg)" -enzyme-preopt=false -enzyme-detect-readthrow=0 -S | FileCheck %s --check-prefix=PACKED; fi
 
 ; Function Attrs: noinline norecurse nounwind uwtable
 define  double @f(double* nocapture %x, i64 %n) #0 {
@@ -47,6 +48,42 @@ declare dso_local double @__enzyme_fwdsplit(...)
 attributes #0 = { noinline norecurse nounwind uwtable }
 attributes #1 = { noinline nounwind uwtable }
 
+
+; The inner loop has no trip count at its entry, so by default each cached
+; value of all its entries has one buffer (PACKED): a table holds the buffer
+; in entry 0 and, behind it, where each of the ten outer iterations starts.
+; With -enzyme-pack-dynamic-caches=false the tape holds one buffer per outer
+; iteration (CHECK).
+
+; PACKED: define internal double @fwddiffef(double* nocapture %x, double* nocapture %"x'", i64 %n, i8* %tapeArg)
+; PACKED-NEXT: entry:
+; PACKED-NEXT:   %0 = bitcast i8* %tapeArg to { i64**, double** }*
+; PACKED-NEXT:   %truetape = load { i64**, double** }, { i64**, double** }* %0
+; PACKED-DAG:    %[[idxs:.+]] = extractvalue { i64**, double** } %truetape, 0
+; PACKED-DAG:    %[[lds:.+]] = extractvalue { i64**, double** } %truetape, 1
+; PACKED-NEXT:   br label %loop
+
+; PACKED: body:                                             ; preds = %body, %loop
+; PACKED-NEXT:   %iv1 = phi i64 [ %iv.next2, %body ], [ 0, %loop ]
+; PACKED-NEXT:   %[[row:.+]] = add i64 %iv, 1
+; PACKED-NEXT:   %[[slot:.+]] = getelementptr inbounds i64*, i64** %[[idxs]], i64 %[[row]]
+; PACKED-NEXT:   %[[saved:.+]] = load i64*, i64** %[[slot]], align 8
+; PACKED-NEXT:   %[[start:.+]] = ptrtoint i64* %[[saved]] to i64
+; PACKED-NEXT:   %[[buffer:.+]] = load i64*, i64** %[[idxs]], align 8
+; PACKED-NEXT:   %[[index:.+]] = add nuw i64 %[[start]], %iv1
+; PACKED-NEXT:   %[[value:.+]] = getelementptr inbounds i64, i64* %[[buffer]], i64 %[[index]]
+; PACKED-NEXT:   %idx = load i64, i64* %[[value]], align 8, !invariant.group !
+; PACKED-NEXT:   %iv.next2 = add nuw nsw i64 %iv1, 1
+; PACKED-NEXT:   %[[row2:.+]] = add i64 %iv, 1
+; PACKED-NEXT:   %[[slot2:.+]] = getelementptr inbounds double*, double** %[[lds]], i64 %[[row2]]
+; PACKED-NEXT:   %[[saved2:.+]] = load double*, double** %[[slot2]], align 8
+; PACKED-NEXT:   %[[start2:.+]] = ptrtoint double* %[[saved2]] to i64
+; PACKED-NEXT:   %[[buffer2:.+]] = load double*, double** %[[lds]], align 8
+; PACKED-NEXT:   %[[index2:.+]] = add nuw i64 %[[start2]], %iv1
+; PACKED-NEXT:   %[[value2:.+]] = getelementptr inbounds double, double* %[[buffer2]], i64 %[[index2]]
+; PACKED-NEXT:   %ld = load double, double* %[[value2]], align 8, !invariant.group !
+; PACKED-NEXT:   %cmp = fcmp oeq double %ld, 0x400921FAFC8B007A
+; PACKED-NEXT:   br i1 %cmp, label %body, label %end
 
 ; CHECK: define internal double @fwddiffef(double* nocapture %x, double* nocapture %"x'", i64 %n, i8* %tapeArg)
 ; CHECK-NEXT: entry:

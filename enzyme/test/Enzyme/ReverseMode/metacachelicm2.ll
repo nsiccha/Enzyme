@@ -112,12 +112,8 @@ attributes #2 = { "correctly-rounded-divide-sqrt-fp-math"="false" "disable-tail-
 ; CHECK-NEXT:   store double* %[[V17]], double** %ld_malloccache, align 8
 ; CHECK-NEXT:   %[[V18:.+]] = inttoptr i64 %ld_used.0 to double*
 ; CHECK-NEXT:   store double* %[[V18]], double** %[[V1]], align 8{{.*}}, !invariant.group ![[G1:[0-9]+]]
-; CHECK-NEXT:   %[[V19:.+]] = add i64 %iv, 1
-; CHECK-NEXT:   %[[V20:.+]] = getelementptr inbounds double*, double** %ld_malloccache, i64 %[[V19]]
-; CHECK-NEXT:   %[[V21:.+]] = load double*, double** %[[V20]], align 8
-; CHECK-NEXT:   %[[V22:.+]] = ptrtoint double* %[[V21]] to i64
-; CHECK-NEXT:   %[[V23:.+]] = load double*, double** %ld_malloccache, align 8
-; CHECK-NEXT:   %[[V24:.+]] = getelementptr inbounds double, double* %[[V23]], i64 %[[V22]]
+; CHECK-NEXT:   %[[V23:.+]] = bitcast i8* %[[V16]] to double*
+; CHECK-NEXT:   %[[V24:.+]] = getelementptr inbounds double, double* %[[V23]], i64 %ld_used.0
 ; CHECK-NEXT:   %[[V25:.+]] = bitcast double* %[[V24]] to i8*
 ; CHECK-NEXT:   %[[V26:.+]] = bitcast double* %data to i8*
 ; CHECK-NEXT:   %[[V27:.+]] = mul nuw nsw i64 8, %len
