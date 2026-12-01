@@ -683,8 +683,14 @@ Function *getOrInsertExponentialAllocator(Module &M, Function *newFunc,
   std::string name = "__enzyme_exponentialallocation";
   if (ZeroInit)
     name += "zero";
-  if (custom)
-    name += ".custom@" + std::to_string((size_t)RT);
+  if (custom) {
+    // Named by the type, not its address, so the name is the same on every
+    // run.
+    std::string typeName;
+    llvm::raw_string_ostream ss(typeName);
+    RT->print(ss);
+    name += ".custom@" + ss.str();
+  }
 
   FunctionType *FT = FunctionType::get(allocType, types, false);
   AttributeList AL;
