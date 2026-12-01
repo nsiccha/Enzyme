@@ -3144,6 +3144,19 @@ void cleanupInversionAllocs(DiffeGradientUtils *gutils, BasicBlock *entry) {
   }
 }
 
+/// Numbers the instructions of `F` in program order. Code that walks a
+/// container keyed by pointers visits its entries in the order of these
+/// numbers instead, so what it emits does not depend on where the allocator
+/// put the keys.
+static DenseMap<const Instruction *, unsigned> programOrder(const Function &F) {
+  DenseMap<const Instruction *, unsigned> order;
+  unsigned n = 0;
+  for (const BasicBlock &BB : F)
+    for (const Instruction &I : BB)
+      order[&I] = n++;
+  return order;
+}
+
 void restoreCache(
     DiffeGradientUtils *gutils,
     const std::map<std::pair<Instruction *, CacheType>, int> &mapping,
@@ -3153,7 +3166,27 @@ void restoreCache(
   // behavior and unwrap behavior for all replacements.
   SmallVector<std::pair<Value *, Value *>, 4> newIToNextI;
 
-  for (const auto &m : mapping) {
+  // `mapping` is ordered by the addresses of its instructions, which depend on
+  // where the allocator put them. Restore the cached values in the program
+  // order of their instructions instead (the order the addresses usually
+  // have), so the reverse function's code is the same on every run.
+  auto oldOrder = programOrder(*gutils->oldFunc);
+  SmallVector<const std::pair<const std::pair<Instruction *, CacheType>, int> *,
+              4>
+      entries;
+  for (const auto &m : mapping)
+    entries.push_back(&m);
+  llvm::sort(entries, [&](const auto *a, const auto *b) {
+    auto key = [&](const auto *e) {
+      auto found = oldOrder.find(e->first.first);
+      return std::make_tuple(found == oldOrder.end() ? ~0U : found->second,
+                             (int)e->first.second, e->second);
+    };
+    return key(a) < key(b);
+  });
+
+  for (const auto *entry : entries) {
+    const auto &m = *entry;
     if (m.first.second == CacheType::Self &&
         gutils->knownRecomputeHeuristic.count(m.first.first)) {
       assert(gutils->knownRecomputeHeuristic.count(m.first.first));
@@ -3176,9 +3209,24 @@ void restoreCache(
     }
   }
 
+  // unwrappedLoads is a hash map of pointers: list each value's loads in the
+  // order they appear in the new function, so they are unwrapped again in an
+  // order that does not depend on their addresses.
   std::map<Value *, SmallVector<Instruction *, 4>> unwrapToOrig;
-  for (auto pair : gutils->unwrappedLoads)
-    unwrapToOrig[pair.second].push_back(const_cast<Instruction *>(pair.first));
+  {
+    auto newOrder = programOrder(*gutils->newFunc);
+    SmallVector<std::pair<Instruction *, Value *>, 4> loads;
+    for (auto pair : gutils->unwrappedLoads)
+      loads.emplace_back(const_cast<Instruction *>(pair.first), pair.second);
+    llvm::sort(loads, [&](const auto &a, const auto &b) {
+      auto fa = newOrder.find(a.first), fb = newOrder.find(b.first);
+      unsigned ia = fa == newOrder.end() ? ~0U : fa->second;
+      unsigned ib = fb == newOrder.end() ? ~0U : fb->second;
+      return ia < ib;
+    });
+    for (auto &pair : loads)
+      unwrapToOrig[pair.second].push_back(pair.first);
+  }
   gutils->unwrappedLoads.clear();
 
   for (auto pair : newIToNextI) {
