@@ -2548,6 +2548,86 @@ getDefaultFunctionTypeForGradient(FunctionType *called, DIFFE_TYPE retType) {
   return getDefaultFunctionTypeForGradient(called, retType, act);
 }
 
+/// Appends the scalar leaves of \p T (floating-point, integer and pointer
+/// values, struct fields, array elements and vector lanes), with their byte
+/// offsets from \p Base, to \p Leaves. Returns false for a type whose leaves
+/// have no byte offset, such as a scalable vector or a vector of i1.
+static bool
+appendScalarLeaves(const DataLayout &DL, Type *T, uint64_t Base,
+                   SmallVectorImpl<std::pair<uint64_t, Type *>> &Leaves) {
+  if (auto ST = dyn_cast<StructType>(T)) {
+    if (!ST->isSized())
+      return false;
+    auto SL = DL.getStructLayout(ST);
+    for (unsigned i = 0; i < ST->getNumElements(); i++)
+      if (!appendScalarLeaves(DL, ST->getElementType(i),
+                              Base + (uint64_t)SL->getElementOffset(i),
+                              Leaves))
+        return false;
+    return true;
+  }
+  if (auto AT = dyn_cast<ArrayType>(T)) {
+    uint64_t Stride = (uint64_t)DL.getTypeAllocSize(AT->getElementType());
+    for (uint64_t i = 0; i < AT->getNumElements(); i++)
+      if (!appendScalarLeaves(DL, AT->getElementType(), Base + i * Stride,
+                              Leaves))
+        return false;
+    return true;
+  }
+  if (auto VT = dyn_cast<FixedVectorType>(T)) {
+    uint64_t Bits = (uint64_t)DL.getTypeSizeInBits(VT->getElementType());
+    if (Bits % 8 != 0)
+      return false;
+    for (unsigned i = 0; i < VT->getNumElements(); i++)
+      Leaves.push_back({Base + i * (Bits / 8), VT->getElementType()});
+    return true;
+  }
+  if (T->isFloatingPointTy() || T->isIntegerTy() || T->isPointerTy()) {
+    Leaves.push_back({Base, T});
+    return true;
+  }
+  return false;
+}
+
+/// Whether a custom reverse pass returning \p Found holds, in memory, the
+/// gradients \p Expected laid out as the struct {Expected...}. That is how the
+/// C ABIs return such a struct by value: as the struct itself or a struct of
+/// other name (AArch64), an array of its fields (PowerPC), vectors of its float
+/// fields (x86-64, <2 x float> for two floats), or integers holding its bytes
+/// (x86-64 Windows, i64 for two floats; AArch64, [2 x i64] for a double and a
+/// float). Each expected value must be a floating-point value of the same type
+/// at the same offset in \p Found, or lie inside one integer of \p Found, so
+/// that a struct of other floating-point fields (a double where a float is
+/// expected) is refused rather than reinterpreted.
+static bool customReverseReturnFits(const DataLayout &DL, Type *Found,
+                                    ArrayRef<Type *> Expected) {
+  if (Found->isVoidTy() || !Found->isSized())
+    return false;
+  SmallVector<std::pair<uint64_t, Type *>, 4> want, have;
+  if (!appendScalarLeaves(DL, StructType::get(Found->getContext(), Expected),
+                          0, want))
+    return false;
+  if (!appendScalarLeaves(DL, Found, 0, have))
+    return false;
+  for (auto &W : want) {
+    uint64_t WEnd = W.first + (uint64_t)DL.getTypeStoreSize(W.second);
+    bool ok = false;
+    for (auto &H : have) {
+      uint64_t HEnd = H.first + (uint64_t)DL.getTypeStoreSize(H.second);
+      if (H.first > W.first || W.first >= HEnd)
+        continue;
+      if (H.second->isIntegerTy())
+        ok = WEnd <= HEnd;
+      else
+        ok = H.first == W.first && H.second == W.second;
+      break;
+    }
+    if (!ok)
+      return false;
+  }
+  return true;
+}
+
 bool shouldAugmentCall(CallInst *op, const GradientUtils *gutils) {
   assert(op->getParent()->getParent() == gutils->oldFunc);
 
@@ -5554,6 +5634,61 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
     auto gvemd = cast<ConstantAsMetadata>(md2->getOperand(0));
     auto foundcalled = cast<Function>(gvemd->getValue());
 
+    // A C or C++ reverse pass whose gradients do not fit in registers returns
+    // them through an sret pointer (three doubles on x86-64, any struct above
+    // eight bytes on Windows). Give it the by-value form the rest of this
+    // function expects, as the enzyme_augment path does for an augmented
+    // forward pass, and record the wrapper so later lookups reuse it.
+    if (!key.todiff->hasStructRetAttr()) {
+      int sretIdx = -1;
+      for (unsigned i = 0; i < foundcalled->arg_size(); i++)
+        if (foundcalled->hasParamAttribute(i, Attribute::StructRet)) {
+          sretIdx = (int)i;
+          break;
+        }
+      if (sretIdx != -1 && foundcalled->getReturnType()->isVoidTy()) {
+        Type *sretTy =
+            foundcalled->getParamAttribute(sretIdx, Attribute::StructRet)
+                .getValueAsType();
+        SmallVector<Type *, 4> args;
+        for (unsigned i = 0; i < foundcalled->arg_size(); i++)
+          if ((int)i != sretIdx)
+            args.push_back(foundcalled->getFunctionType()->getParamType(i));
+        FunctionType *FTy = FunctionType::get(
+            sretTy, args, foundcalled->getFunctionType()->isVarArg());
+        Function *NewF = Function::Create(
+            FTy, Function::LinkageTypes::InternalLinkage,
+            "fixgradient_" + foundcalled->getName(), foundcalled->getParent());
+
+        BasicBlock *BB = BasicBlock::Create(NewF->getContext(), "entry", NewF);
+        IRBuilder<> bb(BB);
+        auto AI = bb.CreateAlloca(sretTy);
+        SmallVector<Value *, 4> argVs;
+        auto arg = NewF->arg_begin();
+        size_t realidx = 0;
+        for (unsigned i = 0; i < foundcalled->arg_size(); i++) {
+          if ((int)i == sretIdx) {
+            argVs.push_back(bb.CreatePointerBitCastOrAddrSpaceCast(
+                AI, foundcalled->getFunctionType()->getParamType(i)));
+          } else {
+            arg->setName("arg" + Twine(realidx));
+            realidx++;
+            argVs.push_back(arg);
+            ++arg;
+          }
+        }
+        auto cal = bb.CreateCall(foundcalled, argVs);
+        cal->setCallingConv(foundcalled->getCallingConv());
+        bb.CreateRet(bb.CreateLoad(sretTy, AI));
+
+        key.todiff->setMetadata(
+            "enzyme_gradient",
+            llvm::MDTuple::get(key.todiff->getContext(),
+                               {llvm::ValueAsMetadata::get(NewF)}));
+        foundcalled = NewF;
+      }
+    }
+
     if (hasconstant) {
       EmitWarning("NoCustom", *key.todiff,
                   "Massaging provided custom reverse pass");
@@ -5623,9 +5758,44 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
         }
       }
 
-      FunctionType *FTy =
-          FunctionType::get(revfn->getReturnType(), dupargs,
-                            revfn->getFunctionType()->isVarArg());
+      // revfn returns, after any leading entries, the gradient of every
+      // argument next_constant_args makes active. The caller reads one entry
+      // per argument it made active, in order, so keep the leading entries and
+      // the gradients of key's OUT_DIFF arguments, and drop those of the
+      // constant arguments made active above.
+      Type *RetTy = revfn->getReturnType();
+      SmallVector<unsigned, 4> keep;
+      bool selectGradients = false;
+      if (auto ST = dyn_cast<StructType>(RetTy)) {
+        size_t nactive = 0;
+        for (auto cidx : next_constant_args)
+          if (cidx == DIFFE_TYPE::OUT_DIFF)
+            nactive++;
+        if (ST->getNumElements() >= nactive) {
+          unsigned lead = ST->getNumElements() - nactive;
+          for (unsigned i = 0; i < lead; i++)
+            keep.push_back(i);
+          unsigned gidx = lead;
+          for (size_t i = 0; i < next_constant_args.size(); i++) {
+            if (next_constant_args[i] != DIFFE_TYPE::OUT_DIFF)
+              continue;
+            if (key.constant_args[i] == DIFFE_TYPE::OUT_DIFF)
+              keep.push_back(gidx);
+            gidx++;
+          }
+          if (keep.size() != ST->getNumElements()) {
+            selectGradients = true;
+            SmallVector<Type *, 4> kept;
+            for (auto i : keep)
+              kept.push_back(ST->getElementType(i));
+            RetTy = kept.empty() ? Type::getVoidTy(ST->getContext())
+                                 : StructType::get(ST->getContext(), kept);
+          }
+        }
+      }
+
+      FunctionType *FTy = FunctionType::get(
+          RetTy, dupargs, revfn->getFunctionType()->isVarArg());
       Function *NewF = Function::Create(
           FTy, Function::LinkageTypes::InternalLinkage,
           "fixgradient_" + key.todiff->getName(), key.todiff->getParent());
@@ -5675,7 +5845,13 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
         bb.CreateRet(UndefValue::get(NewF->getReturnType()));
       else if (NewF->getReturnType()->isVoidTy())
         bb.CreateRetVoid();
-      else
+      else if (selectGradients) {
+        Value *out = UndefValue::get(NewF->getReturnType());
+        for (unsigned j = 0; j < keep.size(); j++)
+          out = bb.CreateInsertValue(out, bb.CreateExtractValue(cal, {keep[j]}),
+                                     {j});
+        bb.CreateRet(out);
+      } else
         bb.CreateRet(cal);
 
       return insert_or_assign2<ReverseCacheKey, Function *>(
@@ -5780,21 +5956,88 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
           wrongTape = true;
       }
 
-      auto st = dyn_cast<StructType>(foundcalled->getReturnType());
-      bool wrongRet =
-          st == nullptr && !foundcalled->getReturnType()->isVoidTy();
-      if (wrongRet || badDiffRet || wrongTape) {
-        Type *FRetTy =
-            res.second.empty()
-                ? Type::getVoidTy(key.todiff->getContext())
-                : StructType::get(key.todiff->getContext(), {res.second});
+      // The caller reads one gradient per active argument, in order, from the
+      // struct FRetTy. A custom reverse pass written in C or C++ returns that
+      // struct as its target's C ABI returns a struct by value (see
+      // customReverseReturnFits), so convert what it returns to FRetTy.
+      Type *FRetTy =
+          res.second.empty()
+              ? Type::getVoidTy(key.todiff->getContext())
+              : StructType::get(key.todiff->getContext(), {res.second});
+      Type *FoundRetTy = foundcalled->getReturnType();
+      auto &RDL = key.todiff->getParent()->getDataLayout();
+      enum class RetFix { None, Drop, Wrap, Fields, Reinterpret };
+      RetFix retFix = RetFix::None;
+      if (FoundRetTy == FRetTy ||
+          (res.second.empty() &&
+           (FoundRetTy->isVoidTy() || FoundRetTy->isEmptyTy()))) {
+        retFix = RetFix::None;
+      } else if (res.second.empty()) {
+        // Nothing active to return a gradient for: ignore the value.
+        retFix = RetFix::Drop;
+      } else if (res.second.size() == 1 && FoundRetTy == res.second[0]) {
+        retFix = RetFix::Wrap;
+      } else if (isa<StructType>(FoundRetTy) &&
+                 ArrayRef<Type *>(cast<StructType>(FoundRetTy)->elements())
+                     .equals(res.second)) {
+        retFix = RetFix::Fields;
+      } else if (customReverseReturnFits(RDL, FoundRetTy, res.second)) {
+        retFix = RetFix::Reinterpret;
+      } else {
+        std::string s;
+        llvm::raw_string_ostream ss(s);
+        ss << "Bad return type of custom reverse pass for function "
+           << key.todiff->getName() << " of type "
+           << *key.todiff->getFunctionType() << "\n";
+        ss << "  expected the gradients " << *FRetTy
+           << " (one per active argument, in order), or a value holding them "
+              "as the C ABI returns such a struct by value\n";
+        ss << "  Instead found " << foundcalled->getName() << " returning "
+           << *FoundRetTy << "\n";
+        if (context.req) {
+          ss << " at context: " << *context.req;
+        } else {
+          ss << *key.todiff << "\n";
+        }
 
+        // res.first already holds the tape type when there is one.
+        FunctionType *FTy = FunctionType::get(
+            FRetTy, res.first, key.todiff->getFunctionType()->isVarArg());
+        Function *NewF = Function::Create(
+            FTy, Function::LinkageTypes::InternalLinkage,
+            "badgradient_" + key.todiff->getName(), key.todiff->getParent());
+
+        BasicBlock *BB = BasicBlock::Create(NewF->getContext(), "entry", NewF);
+        IRBuilder<> bb(BB);
+        auto context2 = context;
+        if (!context2.ip)
+          context2.ip = &bb;
+        if (!EmitNoDerivativeError(ss.str(), key.todiff, context2)) {
+          assert(0 && "bad return type for custom gradient");
+          llvm_unreachable("bad return type for custom gradient");
+        }
+        if (!NewF->getReturnType()->isVoidTy())
+          bb.CreateRet(UndefValue::get(NewF->getReturnType()));
+        else
+          bb.CreateRetVoid();
+
+        return insert_or_assign2<ReverseCacheKey, Function *>(
+                   ReverseCachedFunctions, key, NewF)
+            ->second;
+      }
+
+      if (retFix != RetFix::None || badDiffRet || wrongTape) {
         FunctionType *FTy = FunctionType::get(
             FRetTy, res.first, key.todiff->getFunctionType()->isVarArg());
         Function *NewF = Function::Create(
             FTy, Function::LinkageTypes::InternalLinkage,
             "fixgradient_" + key.todiff->getName(), key.todiff->getParent());
         NewF->setAttributes(foundcalled->getAttributes());
+        // Return attributes of another type (nofpclass on a <2 x float>) do
+        // not apply to the struct this wrapper returns.
+        if (FRetTy != FoundRetTy)
+          NewF->setAttributes(NewF->getAttributes().removeAttributesAtIndex(
+              NewF->getContext(), AttributeList::ReturnIndex));
         if (NewF->hasFnAttribute(Attribute::NoInline)) {
           NewF->removeFnAttr(Attribute::NoInline);
         }
@@ -5847,20 +6090,40 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
         auto cal = bb.CreateCall(foundcalled, args);
         cal->setCallingConv(foundcalled->getCallingConv());
         Value *val = cal;
-        if (wrongRet) {
-          auto ut = UndefValue::get(NewF->getReturnType());
-          if (val->getType()->isEmptyTy() && res.second.size() == 0) {
-            val = ut;
-          } else if (res.second.size() == 1 &&
-                     res.second[0] == val->getType()) {
-            val = bb.CreateInsertValue(ut, cal, {0u});
-          } else {
-            llvm::errs() << *foundcalled << "\n";
-            assert(0 && "illegal type for reverse");
-            llvm_unreachable("illegal type for reverse");
-          }
+        switch (retFix) {
+        case RetFix::None:
+        case RetFix::Drop:
+          break;
+        case RetFix::Wrap:
+          val = bb.CreateInsertValue(UndefValue::get(FRetTy), cal, {0u});
+          break;
+        case RetFix::Fields: {
+          Value *out = UndefValue::get(FRetTy);
+          for (unsigned i = 0; i < res.second.size(); i++)
+            out = bb.CreateInsertValue(out, bb.CreateExtractValue(cal, {i}),
+                                       {i});
+          val = out;
+          break;
         }
-        if (val->getType()->isVoidTy())
+        case RetFix::Reinterpret: {
+          // Store the returned value and read the gradients back from the
+          // same bytes, which is how the C ABI built it from the struct.
+          Type *Big = (uint64_t)RDL.getTypeAllocSize(FoundRetTy) >=
+                              (uint64_t)RDL.getTypeAllocSize(FRetTy)
+                          ? FoundRetTy
+                          : FRetTy;
+          auto AI = bb.CreateAlloca(Big);
+          AI->setAlignment(std::max(RDL.getPrefTypeAlign(FoundRetTy),
+                                    RDL.getPrefTypeAlign(FRetTy)));
+          unsigned AS = AI->getType()->getPointerAddressSpace();
+          bb.CreateStore(cal, bb.CreatePointerCast(
+                                  AI, getPointerType(FoundRetTy, AS)));
+          val = bb.CreateLoad(
+              FRetTy, bb.CreatePointerCast(AI, getPointerType(FRetTy, AS)));
+          break;
+        }
+        }
+        if (NewF->getReturnType()->isVoidTy())
           bb.CreateRetVoid();
         else
           bb.CreateRet(val);
