@@ -2609,20 +2609,24 @@ static bool customReverseReturnFits(const DataLayout &DL, Type *Found,
     return false;
   if (!appendScalarLeaves(DL, Found, 0, have))
     return false;
+  // Both lists follow increasing byte offsets. Keep the matching leaf for
+  // successive gradients, since one integer can hold several float fields.
+  size_t hidx = 0;
   for (auto &W : want) {
     uint64_t WEnd = W.first + (uint64_t)DL.getTypeStoreSize(W.second);
-    bool ok = false;
-    for (auto &H : have) {
-      uint64_t HEnd = H.first + (uint64_t)DL.getTypeStoreSize(H.second);
-      if (H.first > W.first || W.first >= HEnd)
-        continue;
-      if (H.second->isIntegerTy())
-        ok = WEnd <= HEnd;
-      else
-        ok = H.first == W.first && H.second == W.second;
-      break;
-    }
-    if (!ok)
+    while (hidx < have.size() &&
+           have[hidx].first +
+                   (uint64_t)DL.getTypeStoreSize(have[hidx].second) <=
+               W.first)
+      hidx++;
+    if (hidx == have.size())
+      return false;
+    auto &H = have[hidx];
+    uint64_t HEnd = H.first + (uint64_t)DL.getTypeStoreSize(H.second);
+    if (H.first > W.first)
+      return false;
+    if (H.second->isIntegerTy() ? WEnd > HEnd
+                              : H.first != W.first || H.second != W.second)
       return false;
   }
   return true;
