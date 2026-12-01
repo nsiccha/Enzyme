@@ -6867,24 +6867,29 @@ std::string convertSRetTypeToString(Type *T) {
 
 // The sret types of the lit inputs, which write them by these names.
 static Type *sretTestType(StringRef str, LLVMContext &C) {
-  auto T_prjlvalue = getPointerType(StructType::get(C, {}), AddressSpace::Tracked);
-  auto i64 = Type::getInt64Ty(C);
-  auto f64 = Type::getDoubleTy(C);
+  // Element lists are spelled ArrayRef<Type *> throughout: a braced list of one
+  // pointer would select StructType::get(LLVMContext &, bool isPacked).
+  using Elts = ArrayRef<Type *>;
+  Type *T_prjlvalue =
+      getPointerType(StructType::get(C, Elts()), AddressSpace::Tracked);
+  Type *i64 = Type::getInt64Ty(C);
+  Type *f64 = Type::getDoubleTy(C);
   if (str == "test_type")
-    return StructType::get(C, {StructType::get(C, {T_prjlvalue})});
+    return StructType::get(C, Elts(StructType::get(C, Elts(T_prjlvalue))));
   if (str == "test_type2")
     return ArrayType::get(i64, 6);
   if (str == "test_type3")
-    return StructType::get(C, {f64});
+    return StructType::get(C, Elts(f64));
   if (str == "test_type4")
-    return StructType::get(C, {ArrayType::get(f64, 2), f64, i64});
+    return StructType::get(C, Elts({ArrayType::get(f64, 2), f64, i64}));
   if (str == "test_type5")
-    return StructType::get(C, {ArrayType::get(f64, 1), f64, i64});
+    return StructType::get(C, Elts({ArrayType::get(f64, 1), f64, i64}));
   if (str == "test_type6")
-    return StructType::get(C, {T_prjlvalue, i64});
+    return StructType::get(C, Elts({T_prjlvalue, i64}));
   if (str == "test_type7")
     return StructType::get(
-        C, {getPointerType(Type::getInt8Ty(C), AddressSpace::Tracked), i64});
+        C, Elts({getPointerType(Type::getInt8Ty(C), AddressSpace::Tracked),
+                 i64}));
   return nullptr;
 }
 
