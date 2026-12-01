@@ -4810,10 +4810,123 @@ BasicBlock *GradientUtils::getReverseOrLatchMerge(BasicBlock *BB,
 
     tbuild.CreateBr(resumeblock);
 
+    // This is where the reverse of each loop left here is entered.
+    for (auto &exitingContext : exitingContexts) {
+      reverseLoopEntries[exitingContext.header].emplace_back(incB, BB);
+      auto found = packedReverseStarts.find(exitingContext.header);
+      if (found != packedReverseStarts.end())
+        for (auto start : found->second)
+          storePackedReverseStart(start, incB, BB);
+    }
+
     return newBlocksForLoop_cache[tup] = incB;
   }
 
   return newBlocksForLoop_cache[tup] = reverseBlocks[BB].front();
+}
+
+std::pair<Value *, Value *> GradientUtils::packedReverseStart(
+    IRBuilder<> &BuilderM, Type *T, LimitContext ctx, Value *cache,
+    Value *extraSize, Value *key, const SubLimitType &sublimits,
+    Type *slotType, const ValueToValueMapTy &available) {
+  if (!EnzymePackedReverseEntry || omp || readingPackedReverseStart)
+    return {nullptr, nullptr};
+  if (mode != DerivativeMode::ReverseModeCombined &&
+      mode != DerivativeMode::ReverseModeGradient)
+    return {nullptr, nullptr};
+  BasicBlock *block = BuilderM.GetInsertBlock();
+  if (block == inversionAllocs || isOriginalBlock(*block))
+    return {nullptr, nullptr};
+  // Only in the reverse of a primal block: a replay of a loop's forward pass
+  // (prepRematerializedLoopEntry) maps to the blocks it replays, but replays
+  // an outer loop's iteration before the reverse of the loops inside it is
+  // entered.
+  auto primal = reverseBlockToPrimal.find(block);
+  if (primal == reverseBlockToPrimal.end())
+    return {nullptr, nullptr};
+  auto reverse = reverseBlocks.find(primal->second);
+  if (reverse == reverseBlocks.end() ||
+      !llvm::is_contained(reverse->second, block))
+    return {nullptr, nullptr};
+
+  // The table names the entry of the innermost chunk by the counters of the
+  // loops around it, which no iteration of the chunk's outermost loop
+  // changes. Every block of that loop's reverse runs after one of the merges
+  // that enter it, which set those counters. A cache of a block outside a loop
+  // (ForceSingleIteration) instead has a chunk of one stand-in iteration,
+  // whose header is that block and which has no counter; the block can be the
+  // header of a loop around it.
+  const auto &chunk = sublimits[0].second;
+  const LoopContext &outermost = chunk.back().first;
+  BasicBlock *header = outermost.header;
+  Loop *L = LI.getLoopFor(header);
+  LoopContext lc;
+  if (!outermost.var || !L || L->getHeader() != header ||
+      !getContext(header, lc) || lc.var != outermost.var ||
+      !L->contains(primal->second))
+    return {nullptr, nullptr};
+  // A caller may name another iteration only of the chunk's own loops. lookupM
+  // names the current one of every loop around the use, by loading its reverse
+  // counter in this block.
+  for (size_t i = 1; i < sublimits.size(); ++i)
+    for (const auto &loop : sublimits[i].second) {
+      auto found = available.find(loop.first.var);
+      if (found == available.end())
+        continue;
+      auto counter = dyn_cast<LoadInst>(found->second);
+      if (!counter || counter->getParent() != block ||
+          counter->getPointerOperand() != loop.first.antivaralloc)
+        return {nullptr, nullptr};
+    }
+
+  auto &starts = packedReverseStarts[header];
+  PackedReverseStart *start = nullptr;
+  for (auto &existing : starts)
+    if (existing.key == key)
+      start = &existing;
+  if (!start) {
+    IRBuilder<> entry(inversionAllocs);
+    starts.push_back(PackedReverseStart{
+        key, T, ctx, cache, extraSize,
+        entry.CreateAlloca(entry.getInt64Ty(), nullptr,
+                           cache->getName() + "_start"),
+        entry.CreateAlloca(slotType, nullptr, cache->getName() + "_buffer")});
+    start = &starts.back();
+    for (auto entered : reverseLoopEntries[header])
+      storePackedReverseStart(*start, entered.first, entered.second);
+  }
+  return {BuilderM.CreateLoad(BuilderM.getInt64Ty(), start->start),
+          BuilderM.CreateLoad(slotType, start->buffer)};
+}
+
+void GradientUtils::storePackedReverseStart(PackedReverseStart start,
+                                            BasicBlock *merge,
+                                            BasicBlock *resumed) {
+  BasicBlock *&tail = reverseLoopEntryTails[merge];
+  if (!tail)
+    tail = merge;
+  auto br = cast<BranchInst>(tail->getTerminator());
+  assert(br->isUnconditional());
+  BasicBlock *next = br->getSuccessor(0);
+  BasicBlock *block = BasicBlock::Create(
+      newFunc->getContext(), merge->getName() + "_packed", newFunc);
+  block->moveAfter(tail);
+  reverseBlockToPrimal[block] = resumed;
+
+  IRBuilder<> B(block);
+  B.setFastMathFlags(getFast());
+  bool reading = readingPackedReverseStart;
+  readingPackedReverseStart = true;
+  auto values = readPackedStart(B, start.T, start.ctx, start.cache,
+                                start.extraSize, /*inForwardPass*/ false,
+                                ValueToValueMapTy());
+  readingPackedReverseStart = reading;
+  B.CreateStore(values.first, start.start);
+  B.CreateStore(values.second, start.buffer);
+  B.CreateBr(next);
+  br->setSuccessor(0, block);
+  next->replacePhiUsesWith(tail, B.GetInsertBlock());
+  tail = B.GetInsertBlock();
 }
 
 void GradientUtils::forceContexts() {

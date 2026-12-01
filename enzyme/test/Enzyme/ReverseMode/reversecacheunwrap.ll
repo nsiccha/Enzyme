@@ -135,13 +135,10 @@ attributes #4 = { "enzyme_inactive" }
 ; SHARED-NEXT:   %"arrayidx'ipg_unwrap" = getelementptr inbounds double, double* %"tmp10'", i64 %"iv1'ac.0"
 ; SHARED-NEXT:   %[[V9:.+]] = load double, double* %"arrayidx'ipg_unwrap", align 8
 ; SHARED-NEXT:   store double 0.000000e+00, double* %"arrayidx'ipg_unwrap", align 8
-; SHARED-NEXT:   %[[V10:.+]] = add i64 %"iv'ac.0", 1
-; SHARED-NEXT:   %[[V11:.+]] = getelementptr inbounds double*, double** %[[V1]], i64 %[[V10]]
-; SHARED-NEXT:   %[[V12:.+]] = load double*, double** %[[V11]], align 8
-; SHARED-NEXT:   %[[V13:.+]] = ptrtoint double* %[[V12]] to i64
-; SHARED-NEXT:   %[[V14:.+]] = load double*, double** %[[V1]], align 8
-; SHARED-NEXT:   %[[V15:.+]] = add nuw i64 %[[V13]], %"iv1'ac.0"
-; SHARED-NEXT:   %[[V16:.+]] = getelementptr inbounds double, double* %[[V14]], i64 %[[V15]]
+; The adjoint's stores may alias the table on the tape, but the row's start
+; and the buffer are read once, where the reverse of the inner loop is entered.
+; SHARED-NEXT:   %[[V15:.+]] = add nuw i64 %[[V13:.+]], %"iv1'ac.0"
+; SHARED-NEXT:   %[[V16:.+]] = getelementptr inbounds double, double* %[[V14:.+]], i64 %[[V15]]
 ; SHARED-NEXT:   %[[V17:.+]] = load double, double* %[[V16]], align 8{{.*}}, !invariant.group ![[G1:[0-9]+]]
 ; SHARED-NEXT:   %[[V18:.+]] = fmul fast double %[[V9]], %[[V17]]
 ; SHARED-NEXT:   %[[V19:.+]] = fadd fast double %[[V18]], %[[V18]]
@@ -158,5 +155,10 @@ attributes #4 = { "enzyme_inactive" }
 ; SHARED-NEXT:   %[[V22:.+]] = getelementptr inbounds i64, i64* %[[V0]], i64 %"iv'ac.0"
 ; SHARED-NEXT:   %[[V23:.+]] = load i64, i64* %[[V22]], align 8{{.*}}, !invariant.group ![[G2:[0-9]+]]
 ; SHARED-NEXT:   %[[LAST]] = add i64 %[[V23]], -1
+; SHARED-NEXT:   %[[V10:.+]] = add i64 %"iv'ac.0", 1
+; SHARED-NEXT:   %[[V11:.+]] = getelementptr inbounds double*, double** %[[V1]], i64 %[[V10]]
+; SHARED-NEXT:   %[[V12:.+]] = load double*, double** %[[V11]], align 8
+; SHARED-NEXT:   %[[V13]] = ptrtoint double* %[[V12]] to i64
+; SHARED-NEXT:   %[[V14]] = load double*, double** %[[V1]], align 8
 ; SHARED-NEXT:   br label %invertfor.body15
 ; SHARED-NEXT: }

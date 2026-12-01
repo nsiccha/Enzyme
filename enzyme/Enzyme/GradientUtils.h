@@ -149,6 +149,17 @@ public:
   bool groupPackedCaches() const override {
     return mode == DerivativeMode::ReverseModeCombined;
   }
+
+  /// The reverse of the outermost loop of a packed cache's innermost chunk is
+  /// entered only through the merge blocks of getReverseOrLatchMerge. Each of
+  /// them reads the cache's start and buffer from the table once, into a stack
+  /// slot that lookups in that reverse load from.
+  std::pair<llvm::Value *, llvm::Value *>
+  packedReverseStart(llvm::IRBuilder<> &BuilderM, llvm::Type *T,
+                     LimitContext ctx, llvm::Value *cache,
+                     llvm::Value *extraSize, llvm::Value *key,
+                     const SubLimitType &sublimits, llvm::Type *slotType,
+                     const llvm::ValueToValueMapTy &available) override;
   llvm::DominatorTree *OrigDT;
   llvm::PostDominatorTree *OrigPDT;
   llvm::LoopInfo *OrigLI;
@@ -676,6 +687,39 @@ private:
   //! is `resume` itself if there is nothing to restore.
   llvm::BasicBlock *restoreLoopCachedAllocations(LoopContext &lc,
                                                  llvm::BasicBlock *resume);
+
+  /// The merge blocks that enter the reverse of a loop, each with the primal
+  /// block whose reverse it resumes, keyed by the loop's header.
+  std::map<llvm::BasicBlock *,
+           llvm::SmallVector<std::pair<llvm::BasicBlock *, llvm::BasicBlock *>,
+                             2>>
+      reverseLoopEntries;
+  /// The last block on the way from such a merge into the loop's reverse.
+  std::map<llvm::BasicBlock *, llvm::BasicBlock *> reverseLoopEntryTails;
+
+  /// A packed cache's start and buffer, stored once per entry of the reverse
+  /// of a loop (see packedReverseStart).
+  struct PackedReverseStart {
+    llvm::Value *key;
+    llvm::Type *T;
+    LimitContext ctx;
+    llvm::Value *cache;
+    llvm::Value *extraSize;
+    llvm::AllocaInst *start;
+    llvm::AllocaInst *buffer;
+  };
+  /// Keyed by the header of the loop whose reverse the values belong to.
+  std::map<llvm::BasicBlock *, llvm::SmallVector<PackedReverseStart, 2>>
+      packedReverseStarts;
+  /// Set while a merge block's successor reads them from the table, which
+  /// must not use any such value itself.
+  bool readingPackedReverseStart = false;
+
+  /// Read `start` from its table after `merge`, before the reverse of
+  /// `resumed` that the merge enters.
+  void storePackedReverseStart(PackedReverseStart start,
+                               llvm::BasicBlock *merge,
+                               llvm::BasicBlock *resumed);
 
 public:
   void forceContexts();

@@ -143,15 +143,12 @@ attributes #1 = { noinline nounwind uwtable }
 ; CHECK-NEXT:   %[[V28:.+]] = add nsw i64 %"iv'ac.0", -1
 ; CHECK-NEXT:   br label %invertfor.cond.cleanup6
 
+; The start of the outer iteration's row and the buffer are read once, where
+; the reverse of the inner loop is entered.
 ; CHECK: invertfor.body7:
 ; CHECK-NEXT:   %"iv1'ac.0" = phi i64 [ %"iv'ac.0", %invertfor.cond.cleanup6 ], [ %[[V40:.+]], %incinvertfor.body7 ]
-; CHECK-NEXT:   %[[V29:.+]] = add i64 %"iv'ac.0", 1
-; CHECK-NEXT:   %[[V30:.+]] = getelementptr inbounds double*, double** %call_groupmalloccache, i64 %[[V29]]
-; CHECK-NEXT:   %[[V31:.+]] = load double*, double** %[[V30]], align 8
-; CHECK-NEXT:   %[[V32:.+]] = ptrtoint double* %[[V31]] to i64
-; CHECK-NEXT:   %[[V33:.+]] = load double*, double** %call_groupmalloccache, align 8
-; CHECK-NEXT:   %[[V34:.+]] = add nuw i64 %[[V32]], %"iv1'ac.0"
-; CHECK-NEXT:   %[[V35:.+]] = getelementptr inbounds double, double* %[[V33]], i64 %[[V34]]
+; CHECK-NEXT:   %[[V34:.+]] = add nuw i64 %[[V32:.+]], %"iv1'ac.0"
+; CHECK-NEXT:   %[[V35:.+]] = getelementptr inbounds double, double* %[[V33:.+]], i64 %[[V34]]
 ; CHECK-NEXT:   %[[V36:.+]] = load double, double* %[[V35]], align 8, !invariant.group ![[G1]]
 ; CHECK-NEXT:   %[[V37:.+]] = fmul fast double %differeturn, %[[V36]]
 ; CHECK-NEXT:   %[[V38:.+]] = fadd fast double %[[V37]], %[[V37]]
@@ -165,5 +162,10 @@ attributes #1 = { noinline nounwind uwtable }
 
 ; CHECK: invertfor.cond.cleanup6:
 ; CHECK-NEXT:   %"iv'ac.0" = phi i64 [ %[[V28]], %incinvertfor.cond3.preheader ], [ %n, %for.cond.cleanup6 ]
+; CHECK-NEXT:   %[[V29:.+]] = add i64 %"iv'ac.0", 1
+; CHECK-NEXT:   %[[V30:.+]] = getelementptr inbounds double*, double** %call_groupmalloccache, i64 %[[V29]]
+; CHECK-NEXT:   %[[V31:.+]] = load double*, double** %[[V30]], align 8
+; CHECK-NEXT:   %[[V32]] = ptrtoint double* %[[V31]] to i64
+; CHECK-NEXT:   %[[V33]] = load double*, double** %call_groupmalloccache, align 8
 ; CHECK-NEXT:   br label %invertfor.body7
 ; CHECK-NEXT: }

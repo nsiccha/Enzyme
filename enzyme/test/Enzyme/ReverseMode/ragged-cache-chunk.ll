@@ -141,9 +141,15 @@ define void @test_float(ptr %x, ptr %dx, ptr %lengths, i64 %n, i64 %components) 
 ; An all-empty nest has a null value buffer. Its free must allow null.
 ; CHECK: call void @free(ptr %
 ; CHECK: call void @free(ptr nonnull %
+; The reverse pass reads the event's start and the buffer once, where the
+; reverse of the component loop is entered, not in every row.
 ; CHECK: invertrow:
-; CHECK: ptrtoint ptr {{.+}} to i64
-; CHECK: getelementptr inbounds double
+; CHECK-NOT: ptrtoint
+; CHECK: %[[INDEX:.+]] = add nuw i64 %[[START:[0-9]+]], %
+; CHECK-NEXT: getelementptr inbounds double, ptr %[[BUFFER:[0-9]+]], i64 %[[INDEX]]
+; CHECK: invertevent.end.loopexit:
+; CHECK: %[[START]] = ptrtoint ptr {{.+}} to i64
+; CHECK-NEXT: %[[BUFFER]] = load ptr, ptr %
 ; CHECK: ![[FLOAT]] = !{!"Float@double", i64 0}
 
 ; ZERO-LABEL: define internal void @differagged(

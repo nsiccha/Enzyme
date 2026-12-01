@@ -83,6 +83,12 @@ llvm::cl::opt<bool> EnzymePackDynamicCaches(
     cl::desc("In a loop nest, append the caches of a loop whose trip count is "
              "only known when it exits to one growing buffer for the nest, "
              "instead of growing a new buffer on every entry of that loop"));
+
+llvm::cl::opt<bool> EnzymePackedReverseEntry(
+    "enzyme-packed-reverse-entry", cl::init(true), cl::Hidden,
+    cl::desc("In the reverse pass, read where a packed cache's entry starts, "
+             "and its buffer, once per entry of the reverse of the cache's "
+             "innermost chunk instead of from its table at every use"));
 }
 
 CacheUtility::~CacheUtility() {}
@@ -1711,6 +1717,18 @@ static Value *packedSlot(IRBuilder<> &B, Value *table, Type *slotType,
   return slot;
 }
 
+// The start of the current entry of the innermost chunk, read from the table
+// at the entry's indices (packedTableIndices), and the value buffer's address,
+// as the table's slot type.
+static std::pair<Value *, Value *>
+packedTableStart(IRBuilder<> &B, Type *tableType, Type *slotType,
+                 unsigned buffers, Value *cache, ArrayRef<Value *> indices) {
+  auto table = B.CreateLoad(tableType, cache);
+  auto slot = packedSlot(B, table, slotType, buffers, indices);
+  auto offset = B.CreatePtrToInt(B.CreateLoad(slotType, slot), B.getInt64Ty());
+  return {offset, B.CreateLoad(slotType, table)};
+}
+
 static Instruction *previousInstruction(IRBuilder<> &B) {
   auto pos = B.GetInsertPoint();
   return pos == B.GetInsertBlock()->begin() ? nullptr : &*std::prev(pos);
@@ -2723,24 +2741,34 @@ Value *CacheUtility::getCachePointer(llvm::Type *T, bool inForwardPass,
     bool dynamicRoot = isDynamicChunk(sublimits.back());
     unsigned buffers = sublimits.size() - 1 + dynamicRoot;
     auto slotType = types[sublimits.size() - 1];
+    auto AI = dyn_cast<AllocaInst>(cache);
+    auto field = packedCacheFields.find(AI);
+    // The forward pass that fills the cache has the start of the current
+    // entry of the innermost chunk and the value buffer's address in
+    // registers. The reverse pass reads both once per entry of the reverse of
+    // the innermost chunk where it can, and otherwise, like a pass that
+    // received the cache on a tape, from the table.
+    Value *offset = nullptr;
+    Value *buffer = nullptr;
+    if (!inForwardPass) {
+      Value *key = field != packedCacheFields.end()
+                       ? (Value *)field->second.width
+                       : cache;
+      std::tie(offset, buffer) =
+          packedReverseStart(BuilderM, T, ctx, cache, extraSize, key,
+                             sublimits, slotType, available);
+      if (offset)
+        buffer = BuilderM.CreatePointerCast(buffer, types[1]);
+    }
     SmallVector<Value *, 4> indices;
-    if (dynamicRoot)
-      indices.push_back(BuilderM.getInt64(0));
-    for (unsigned i = sublimits.size() - 1; i > 0; --i)
-      indices.push_back(computeIndexOfChunk(inForwardPass, BuilderM,
-                                            sublimits[i].second, available));
+    if (!offset)
+      indices =
+          packedTableIndices(inForwardPass, BuilderM, sublimits, available);
     auto inner = computeIndexOfChunk(inForwardPass, BuilderM,
                                      sublimits[0].second, available);
     if (extraSize)
       inner = BuilderM.CreateNUWMul(inner, lookupM(extraSize, BuilderM));
     auto before = previousInstruction(BuilderM);
-    auto AI = dyn_cast<AllocaInst>(cache);
-    // The forward pass that fills the cache has the start of the current
-    // entry of the innermost chunk and the value buffer's address in
-    // registers. The reverse pass, and a pass that received the cache on a
-    // tape, read both from the table.
-    Value *offset = nullptr;
-    Value *buffer = nullptr;
     if (inForwardPass && AI && available.empty()) {
       auto forward = packedForwardValues.find(AI);
       if (forward != packedForwardValues.end()) {
@@ -2754,15 +2782,11 @@ Value *CacheUtility::getCachePointer(llvm::Type *T, bool inForwardPass,
       }
     }
     if (!offset) {
-      auto table = BuilderM.CreateLoad(types.back(), cache);
-      auto slot = packedSlot(BuilderM, table, slotType, buffers, indices);
-      offset =
-          BuilderM.CreatePtrToInt(BuilderM.CreateLoad(slotType, slot), i64);
-      buffer = BuilderM.CreatePointerCast(
-          BuilderM.CreateLoad(slotType, table), types[1]);
+      std::tie(offset, buffer) = packedTableStart(
+          BuilderM, types.back(), slotType, buffers, cache, indices);
+      buffer = BuilderM.CreatePointerCast(buffer, types[1]);
     }
     auto index = BuilderM.CreateNUWAdd(offset, inner);
-    auto field = packedCacheFields.find(AI);
     if (field != packedCacheFields.end()) {
       auto width = BuilderM.CreateLoad(i64, field->second.width);
       index = BuilderM.CreateNUWAdd(BuilderM.CreateNUWMul(index, width),
@@ -2838,6 +2862,34 @@ Value *CacheUtility::getCachePointer(llvm::Type *T, bool inForwardPass,
     assert(next->getType()->isPointerTy());
   }
   return next;
+}
+
+SmallVector<Value *, 4>
+CacheUtility::packedTableIndices(bool inForwardPass, IRBuilder<> &B,
+                                 const SubLimitType &sublimits,
+                                 const ValueToValueMapTy &available) {
+  SmallVector<Value *, 4> indices;
+  if (isDynamicChunk(sublimits.back()))
+    indices.push_back(B.getInt64(0));
+  for (unsigned i = sublimits.size() - 1; i > 0; --i)
+    indices.push_back(
+        computeIndexOfChunk(inForwardPass, B, sublimits[i].second, available));
+  return indices;
+}
+
+std::pair<Value *, Value *>
+CacheUtility::readPackedStart(IRBuilder<> &B, Type *T, LimitContext ctx,
+                              Value *cache, Value *extraSize,
+                              bool inForwardPass,
+                              const ValueToValueMapTy &available) {
+  auto sublimits = getSubLimits(inForwardPass, &B, ctx, extraSize, &available);
+  auto layout = getCacheLayout(*newFunc, T, sublimits);
+  assert(layout.packed);
+  unsigned buffers = sublimits.size() - 1 + isDynamicChunk(sublimits.back());
+  auto indices = packedTableIndices(inForwardPass, B, sublimits, available);
+  return packedTableStart(B, layout.types.back(),
+                          layout.types[sublimits.size() - 1], buffers, cache,
+                          indices);
 }
 
 /// Perform the final load from the cache, applying requisite invariant

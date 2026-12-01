@@ -63,6 +63,9 @@ extern llvm::cl::opt<bool> EnzymeGroupPackedCaches;
 /// Let a loop whose trip count is only known at its exit append its caches to
 /// the packed buffers of its loop nest
 extern llvm::cl::opt<bool> EnzymePackDynamicCaches;
+/// Let the reverse pass read where a packed cache's entry starts once per
+/// entry of the reverse of its innermost chunk
+extern llvm::cl::opt<bool> EnzymePackedReverseEntry;
 extern llvm::cl::opt<bool> EnzymeArenaCombinedCaches;
 }
 
@@ -338,6 +341,13 @@ private:
            llvm::Value *>
       SizeCache;
 
+  /// The index of the current entry of a packed cache's innermost chunk in
+  /// the tables of each outer chunk, outermost first.
+  llvm::SmallVector<llvm::Value *, 4>
+  packedTableIndices(bool inForwardPass, llvm::IRBuilder<> &B,
+                     const SubLimitType &sublimits,
+                     const llvm::ValueToValueMapTy &available);
+
   /// Given a loop context, compute the corresponding index into said loop at
   /// the IRBuilder<>
   llvm::Value *computeIndexOfChunk(
@@ -430,6 +440,29 @@ protected:
   /// Whether this function's packed ragged caches may be grouped: only when
   /// they never reach a tape, whose readers index each cache on its own.
   virtual bool groupPackedCaches() const { return false; }
+
+  /// Read from a packed cache's table where the current entry of its innermost
+  /// chunk starts in the value buffer, and that buffer's address (as the
+  /// table's slot type), for the iteration of the outer chunks that
+  /// `available` or, in the reverse pass, the loop counters name.
+  std::pair<llvm::Value *, llvm::Value *>
+  readPackedStart(llvm::IRBuilder<> &B, llvm::Type *T, LimitContext ctx,
+                  llvm::Value *cache, llvm::Value *extraSize,
+                  bool inForwardPass,
+                  const llvm::ValueToValueMapTy &available);
+
+  /// The same values, read in the reverse pass once per entry of the reverse
+  /// of the outermost loop of the cache's innermost chunk, for a lookup at
+  /// `BuilderM` (see GradientUtils); null where that does not apply. `key`
+  /// names the table: the cache, or the group whose table it shares.
+  virtual std::pair<llvm::Value *, llvm::Value *>
+  packedReverseStart(llvm::IRBuilder<> &BuilderM, llvm::Type *T,
+                     LimitContext ctx, llvm::Value *cache,
+                     llvm::Value *extraSize, llvm::Value *key,
+                     const SubLimitType &sublimits, llvm::Type *slotType,
+                     const llvm::ValueToValueMapTy &available) {
+    return {nullptr, nullptr};
+  }
 
   /// Perform the final load from the cache, applying requisite invariant
   /// group and alignment
