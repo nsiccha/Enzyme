@@ -433,6 +433,45 @@ getTypeFromTBAAString(std::string TypeName, llvm::Instruction &I,
   return ConcreteType(BaseType::Unknown);
 }
 
+/// The name of the type an access tagged with \p M reads or writes, or an
+/// empty string if the tag names none.
+static inline llvm::StringRef getAccessTypeNameTBAA(const llvm::MDNode *M) {
+  if (!M || M->getNumOperands() < 1)
+    return "";
+  if (!isStructPathTBAA(M)) {
+    if (auto *Tag1 = llvm::dyn_cast<llvm::MDString>(M->getOperand(0)))
+      return Tag1->getString();
+    return "";
+  }
+  auto *AccessType = TBAAStructTagNode(M).getAccessType();
+  if (!AccessType || AccessType->getNumOperands() < 1)
+    return "";
+  if (auto *Id = llvm::dyn_cast<llvm::MDString>(
+          TBAAStructTypeNode(AccessType).getId()))
+    return Id->getString();
+  return "";
+}
+
+/// What a pointer points to, as the frontend declared it. Clang 20 and later
+/// name the TBAA type of a pointer after its pointee
+/// (CodeGenTBAA::getTypeInfoHelper): "p1 double" is a `double *` and
+/// "p2 double" a `double **`. Return the type at the start of the pointee, or
+/// Unknown if \p TypeName is not such a name or names a pointee
+/// getTypeFromTBAAString has no type for (a record, a character type).
+static inline ConcreteType
+getDeclaredPointeeFromTBAAString(llvm::StringRef TypeName, llvm::Instruction &I,
+                                 std::shared_ptr<llvm::ModuleSlotTracker> MST) {
+  unsigned Depth = 0;
+  if (!TypeName.consume_front("p") || TypeName.consumeInteger(10, Depth) ||
+      Depth == 0 || !TypeName.consume_front(" ") || TypeName.empty())
+    return ConcreteType(BaseType::Unknown);
+  // A pointer to a pointer: whatever the innermost type is, the pointee
+  // itself is a pointer.
+  if (Depth > 1)
+    return ConcreteType(BaseType::Pointer);
+  return getTypeFromTBAAString(TypeName.str(), I, MST);
+}
+
 /// Given a TBAA access node return the corresponding TypeTree
 /// This includes recursively parsing the access nodes, with
 /// corresponding offsets in the result

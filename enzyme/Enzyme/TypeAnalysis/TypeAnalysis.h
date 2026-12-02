@@ -336,6 +336,35 @@ public:
   /// that they are really integral
   void runPHIHypotheses();
 
+  /// Type the memory copies (memcpy, memmove) whose first element no access
+  /// in reach types, from the type their pointers were declared to point to.
+  /// Inside a function that only moves a buffer, such as a copy constructor
+  /// that is not inlined, nothing reads or writes the elements, and the
+  /// declaration is all there is. Returns whether a type was added.
+  bool considerDeclaredPointees();
+
+  /// The type at the start of what \p Ptr was declared to point to, or
+  /// Unknown. The declaration is the TBAA of a load that produced the pointer
+  /// or of a store that put it in memory (clang 20 and later, "p1 double").
+  /// It is looked for through casts, on the phis and selects the pointer
+  /// flows into and, if those give none, on every value a phi or select
+  /// chooses from, which must then agree.
+  ConcreteType declaredPointee(llvm::Value *Ptr);
+
+private:
+  /// What the loads and stores of one pointer declare it to point to, and
+  /// the phis, selects and casts that pointer is an operand of.
+  struct PointerDeclaration {
+    ConcreteType Type = BaseType::Unknown;
+    bool Conflict = false;
+    llvm::SmallVector<llvm::Value *, 2> Merges;
+  };
+  std::map<llvm::Value *, PointerDeclaration> pointerDeclarations;
+  std::map<llvm::Value *, ConcreteType> declaredPointees;
+  bool declaredPointeesConsidered = false;
+  const PointerDeclaration &pointerDeclaration(llvm::Value *Ptr);
+
+public:
   /// During a PHI hypothesis run (\c PHIRecur), check whether \p Ptr,
   /// dereferenced (or freed) by \p I, has \c PHIRecur as its base pointer and a
   /// concrete non-pointer type. If so, set \c Invalid and return false to skip

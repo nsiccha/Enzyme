@@ -96,6 +96,11 @@ llvm::cl::opt<bool> RustTypeRules("enzyme-rust-type", cl::init(false),
 llvm::cl::opt<bool> EnzymeStrictAliasing(
     "enzyme-strict-aliasing", cl::init(true), cl::Hidden,
     cl::desc("Assume strict aliasing of types / type stability"));
+
+llvm::cl::opt<bool> EnzymeDeclaredPointeeTypes(
+    "enzyme-declared-pointee-types", cl::init(true), cl::Hidden,
+    cl::desc("Type a memory copy that nothing else types from the pointee "
+             "type its pointers were declared with (pointer TBAA)"));
 }
 
 const llvm::StringMap<llvm::Intrinsic::ID> LIBM_FUNCTIONS = {
@@ -1858,6 +1863,205 @@ void TypeAnalyzer::considerTBAA() {
   }
 }
 
+/// Fold the declared pointee type \p Next into \p Declared. Two different
+/// declarations leave nothing to go on.
+static void joinDeclaredPointee(ConcreteType Next, ConcreteType &Declared,
+                                bool &Conflict) {
+  if (!Next.isKnown())
+    return;
+  if (!Declared.isKnown())
+    Declared = Next;
+  else if (Declared != Next)
+    Conflict = true;
+}
+
+/// The declaration belongs to the pointer, whichever address space or (before
+/// opaque pointers) pointer type it is spelled in.
+static bool isPointerRespelling(const Value *V) {
+  auto *Op = dyn_cast<Operator>(V);
+  return Op && (Op->getOpcode() == Instruction::BitCast ||
+                Op->getOpcode() == Instruction::AddrSpaceCast);
+}
+
+const TypeAnalyzer::PointerDeclaration &
+TypeAnalyzer::pointerDeclaration(Value *Ptr) {
+  auto Found = pointerDeclarations.find(Ptr);
+  if (Found != pointerDeclarations.end())
+    return Found->second;
+
+  PointerDeclaration PD;
+  // The pointer was read out of memory declared to hold a pointer to this
+  // type,
+  if (auto *LI = dyn_cast<LoadInst>(Ptr))
+    joinDeclaredPointee(
+        getDeclaredPointeeFromTBAAString(
+            getAccessTypeNameTBAA(LI->getMetadata(LLVMContext::MD_tbaa)), *LI,
+            MST),
+        PD.Type, PD.Conflict);
+  for (User *U : Ptr->users()) {
+    if (auto *SI = dyn_cast<StoreInst>(U)) {
+      // or written into such memory,
+      if (SI->getValueOperand() != Ptr || notForAnalysis.count(SI->getParent()))
+        continue;
+      joinDeclaredPointee(
+          getDeclaredPointeeFromTBAAString(
+              getAccessTypeNameTBAA(SI->getMetadata(LLVMContext::MD_tbaa)), *SI,
+              MST),
+          PD.Type, PD.Conflict);
+    } else if (auto *Sel = dyn_cast<SelectInst>(U)) {
+      // or is one of the values a pointer takes that is.
+      if (Sel->getCondition() != Ptr)
+        PD.Merges.push_back(U);
+    } else if (isa<PHINode>(U) || isPointerRespelling(U)) {
+      PD.Merges.push_back(U);
+    }
+  }
+  return pointerDeclarations.emplace(Ptr, std::move(PD)).first->second;
+}
+
+ConcreteType TypeAnalyzer::declaredPointee(Value *Root) {
+  auto Found = declaredPointees.find(Root);
+  if (Found != declaredPointees.end())
+    return Found->second;
+
+  // Past this many pointers the declaration is not worth the walk.
+  unsigned Budget = 64;
+  bool Conflict = false;
+  ConcreteType Declared(BaseType::Unknown);
+
+  SmallPtrSet<Value *, 8> Seen;
+  SmallVector<Value *, 8> Todo = {Root};
+  while (!Todo.empty() && !Conflict) {
+    Value *Ptr = Todo.pop_back_val();
+    while (isPointerRespelling(Ptr))
+      Ptr = cast<Operator>(Ptr)->getOperand(0);
+    // A null or undefined pointer is no object of any type.
+    if (isa<ConstantPointerNull>(Ptr) || isa<UndefValue>(Ptr))
+      continue;
+    if (!Seen.insert(Ptr).second)
+      continue;
+    // A global is typed by its initializer, and its users span the module.
+    if (isa<Constant>(Ptr)) {
+      Conflict = true;
+      break;
+    }
+
+    // What declares this pointer, or a pointer it becomes: `p = cond ? a : b`
+    // followed by a store of `p` declares `a` as much as `p`.
+    ConcreteType Here(BaseType::Unknown);
+    SmallPtrSet<Value *, 8> SeenForward;
+    SmallVector<Value *, 8> Forward = {Ptr};
+    while (!Forward.empty() && !Conflict) {
+      Value *Next = Forward.pop_back_val();
+      if (!SeenForward.insert(Next).second)
+        continue;
+      if (Budget == 0) {
+        Conflict = true;
+        break;
+      }
+      --Budget;
+      const PointerDeclaration &PD = pointerDeclaration(Next);
+      Conflict |= PD.Conflict;
+      joinDeclaredPointee(PD.Type, Here, Conflict);
+      Forward.append(PD.Merges.begin(), PD.Merges.end());
+    }
+    if (Here.isKnown()) {
+      joinDeclaredPointee(Here, Declared, Conflict);
+      continue;
+    }
+
+    // An undeclared pointer chosen among several is declared only if every
+    // one of them is: the others say nothing about this one.
+    if (auto *PN = dyn_cast<PHINode>(Ptr)) {
+      for (Value *In : PN->incoming_values())
+        Todo.push_back(In);
+    } else if (auto *Sel = dyn_cast<SelectInst>(Ptr)) {
+      Todo.push_back(Sel->getTrueValue());
+      Todo.push_back(Sel->getFalseValue());
+    } else {
+      Conflict = true;
+    }
+  }
+
+  if (Conflict)
+    Declared = ConcreteType(BaseType::Unknown);
+  declaredPointees.emplace(Root, Declared);
+  return Declared;
+}
+
+bool TypeAnalyzer::considerDeclaredPointees() {
+  // A hypothesis run only refines what its parent run will decide. What is
+  // declared does not change while the analysis runs, and a copy typed here
+  // or by anything else stays typed, so one pass sees every candidate.
+  if (!EnzymeDeclaredPointeeTypes || PHIRecur || Invalid || direction != BOTH ||
+      declaredPointeesConsidered)
+    return false;
+  declaredPointeesConsidered = true;
+
+  auto &DL = fntypeinfo.Function->getParent()->getDataLayout();
+  bool Changed = false;
+
+  for (BasicBlock &BB : *fntypeinfo.Function) {
+    if (notForAnalysis.count(&BB))
+      continue;
+    for (Instruction &I : BB) {
+      auto *Copy = dyn_cast<CallBase>(&I);
+      if (!Copy)
+        continue;
+      if (!isa<MemTransferInst>(Copy)) {
+        StringRef Name = getFuncNameFromCall(Copy);
+        if ((Name != "memcpy" && Name != "memmove") || Copy->arg_size() < 3)
+          continue;
+      }
+      Value *Dst = Copy->getArgOperand(0);
+      Value *Src = Copy->getArgOperand(1);
+      if (!Dst->getType()->isPointerTy() || !Src->getType()->isPointerTy())
+        continue;
+
+      // Only a copy whose first element nothing else types. This is what the
+      // derivative of the copy asks for: a copy of a length known only at
+      // run time is differentiated as one of the type its first byte has.
+      size_t Size = 1;
+      if (auto *Len = dyn_cast<ConstantInt>(Copy->getArgOperand(2)))
+        Size = Len->getLimitedValue();
+      if (Size == 0)
+        continue;
+      TypeTree Known = getAnalysis(Dst).Data0().ShiftIndices(DL, 0, Size, 0);
+      Known |=
+          getAnalysis(Src).Data0().PurgeAnything().ShiftIndices(DL, 0, Size, 0);
+      if (Known.isKnownPastPointer())
+        continue;
+
+      // Either pointer may carry the declaration, for instance a source read
+      // out of a `double *` field and a fresh allocation as the destination.
+      // A copy between two different declarations stays untyped.
+      ConcreteType Declared(BaseType::Unknown);
+      bool Conflict = false;
+      joinDeclaredPointee(declaredPointee(Dst), Declared, Conflict);
+      joinDeclaredPointee(declaredPointee(Src), Declared, Conflict);
+      if (Conflict || !Declared.isKnown())
+        continue;
+
+      if (EnzymePrintType) {
+        llvm::errs() << "declared pointee " << Declared.str() << " types ";
+        if (MST)
+          Copy->print(llvm::errs(), *MST);
+        else
+          llvm::errs() << *Copy;
+        llvm::errs() << "\n";
+      }
+
+      TypeTree Pointee = TypeTree(Declared).Only(0, Copy);
+      Pointee |= TypeTree(BaseType::Pointer);
+      Pointee = Pointee.Only(-1, Copy);
+      updateAnalysis(Dst, Pointee, Copy);
+      updateAnalysis(Src, Pointee, Copy);
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
 void TypeAnalyzer::runPHIHypotheses() {
   if (PHIRecur)
     return;
@@ -2006,6 +2210,12 @@ void TypeAnalyzer::run() {
       break;
 
   } while (1);
+
+  // Like the hypotheses above, declared pointee types only fill in what every
+  // other source of types left unknown, so they come last. They are
+  // considered once: the second run propagates what they added.
+  if (considerDeclaredPointees())
+    run();
 }
 
 void TypeAnalyzer::visitValue(Value &val) {
