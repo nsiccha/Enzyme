@@ -4081,6 +4081,36 @@ public:
     }
   }
 
+  static size_t memTransferSegmentEnd(
+      llvm::ArrayRef<std::tuple<llvm::Type *, size_t, size_t>> segments,
+      size_t k, uint64_t size) {
+    return k + 1 < segments.size() ? std::get<1>(segments[k + 1]) : size;
+  }
+
+  static bool canMirrorMemTransfer(size_t k, size_t m, llvm::Value *dst,
+                                   llvm::Value *src) {
+    return k != m && dst->getType() == src->getType() &&
+           dst->getType()->isPointerTy();
+  }
+
+  static llvm::Value *memTransferOffsetPointer(llvm::IRBuilder<> &B,
+                                               llvm::Value *ptr,
+                                               llvm::Value *offset) {
+    using namespace llvm;
+    if (ptr->getType()->isIntegerTy())
+      ptr = B.CreateIntToPtr(ptr, getInt8PtrTy(B.getContext()));
+    if (auto C = dyn_cast<ConstantInt>(offset))
+      if (C->isZero())
+        return ptr;
+    auto AS = cast<PointerType>(ptr->getType())->getAddressSpace();
+    auto byteTy = B.getInt8Ty();
+    ptr = B.CreatePointerCast(ptr, getPointerType(byteTy, AS));
+    // Select the complete offset before the GEP. A negative displacement from
+    // the base followed by the original offset can form an out-of-bounds
+    // intermediate pointer, even when the final segment is inside the buffer.
+    return B.CreateInBoundsGEP(byteTy, ptr, offset);
+  }
+
   void visitMemTransferInst(llvm::MemTransferInst &MTI) {
     using namespace llvm;
     Value *isVolatile = gutils->getNewFromOriginal(MTI.getOperand(3));
@@ -4336,28 +4366,27 @@ public:
     // among the segments of that kind as k is from the start. Segments of
     // different kinds do not overlap each other's ranges in a move by whole
     // elements. A call does another segment by moving its pointers by the
-    // difference of the offsets, so the segments of a float type are made equal
+    // selected complete offset, so the segments of a float type are made equal
     // in length first, by giving each element a segment of its own.
     SmallVector<size_t, 4> mirror, seglength;
     if (ID == Intrinsic::memmove && toIterate.size() > 1 &&
         isa<ConstantInt>(new_size)) {
-      auto segEnd = [&](size_t k) -> size_t {
-        return k + 1 < toIterate.size()
-                   ? std::get<1>(toIterate[k + 1])
-                   : cast<ConstantInt>(new_size)->getZExtValue();
-      };
+      uint64_t moveSize = cast<ConstantInt>(new_size)->getZExtValue();
       auto &DL = gutils->newFunc->getParent()->getDataLayout();
       std::map<Type *, std::set<size_t>> lengths;
       for (size_t k = 0; k < toIterate.size(); k++)
-        lengths[std::get<0>(toIterate[k])].insert(segEnd(k) -
-                                                  std::get<1>(toIterate[k]));
+        lengths[std::get<0>(toIterate[k])].insert(
+            memTransferSegmentEnd(toIterate, k, moveSize) -
+            std::get<1>(toIterate[k]));
       decltype(toIterate) split;
       for (size_t k = 0; k < toIterate.size(); k++) {
         auto [floatTy, start, size] = toIterate[k];
         size_t elsize = floatTy ? DL.getTypeAllocSize(floatTy) : 0;
         if (floatTy && lengths[floatTy].size() > 1 &&
-            (segEnd(k) - start) % elsize == 0) {
-          for (size_t o = start; o < segEnd(k); o += elsize)
+            (memTransferSegmentEnd(toIterate, k, moveSize) - start) % elsize ==
+                0) {
+          for (size_t o = start;
+               o < memTransferSegmentEnd(toIterate, k, moveSize); o += elsize)
             split.emplace_back(floatTy, o, elsize);
         } else {
           split.emplace_back(floatTy, start, size);
@@ -4367,7 +4396,8 @@ public:
       std::map<Type *, SmallVector<size_t, 4>> kinds;
       for (size_t k = 0; k < toIterate.size(); k++) {
         kinds[std::get<0>(toIterate[k])].push_back(k);
-        seglength.push_back(segEnd(k) - std::get<1>(toIterate[k]));
+        seglength.push_back(memTransferSegmentEnd(toIterate, k, moveSize) -
+                            std::get<1>(toIterate[k]));
       }
       mirror.resize(toIterate.size());
       for (auto &pair : kinds)
@@ -4413,10 +4443,10 @@ public:
         }
       }
       // The segment this call does instead when the calls go back to front,
-      // how far its start is from this one's, and its length.
+      // its start, and its length.
       size_t k = segment++;
       size_t m = k < mirror.size() ? mirror[k] : k;
-      int64_t delta = (int64_t)std::get<1>(toIterate[m]) - (int64_t)seg_start;
+      size_t mirrorStart = std::get<1>(toIterate[m]);
       Value *mlength = length;
       if (m != k)
         mlength = ConstantInt::get(new_size->getType(), seglength[m]);
@@ -4430,19 +4460,6 @@ public:
               commonAlignment(srcAlign.valueOrOne(), start).value());
         }
       }
-      // Moves `ptr` to the mirrored segment if `backwards`.
-      auto mirrorPtr = [&](IRBuilder<> &B, Value *ptr, Value *backwards) {
-        return B.CreateInBoundsGEP(
-            Type::getInt8Ty(ptr->getContext()), ptr,
-            B.CreateSelect(backwards,
-                           ConstantInt::get(new_size->getType(), delta,
-                                            /*IsSigned*/ true),
-                           ConstantInt::get(new_size->getType(), 0)));
-      };
-      auto mirrored = [&](Value *dst, Value *src) {
-        return m != k && dst->getType() == src->getType() &&
-               dst->getType()->isPointerTy();
-      };
       IRBuilder<> BuilderZ(gutils->getNewFromOriginal(&MTI));
       Value *shadow_dst = gutils->isConstantValue(orig_dst)
                               ? nullptr
@@ -4459,6 +4476,7 @@ public:
         Value *primal_dst = gutils->getNewFromOriginal(orig_dst);
         Value *primal_src = gutils->getNewFromOriginal(orig_src);
         Value *seg_length = length;
+        size_t offset = seg_start;
         bool shadowsLookedUp = false;
         // Whether SubTransferHelper copies the segment in the forward pass.
         bool copies = floatTy
@@ -4469,7 +4487,8 @@ public:
                                 (backwardsShadow &&
                                  (Mode == DerivativeMode::ReverseModeGradient ||
                                   Mode == DerivativeMode::ForwardModeSplit));
-        if (mirrored(shadow_dst, shadow_src) && mlength == length && floatTy &&
+        if (canMirrorMemTransfer(k, m, shadow_dst, shadow_src) &&
+            mlength == length && floatTy &&
             (Mode == DerivativeMode::ReverseModeGradient ||
              Mode == DerivativeMode::ReverseModeCombined)) {
           // The derivative is taken in the reverse pass, from the looked up
@@ -4479,28 +4498,52 @@ public:
           shadow_dst = gutils->lookupM(shadow_dst, Builder2);
           shadow_src = gutils->lookupM(shadow_src, Builder2);
           Value *backwards = Builder2.CreateICmpULT(shadow_dst, shadow_src);
-          shadow_dst = mirrorPtr(Builder2, shadow_dst, backwards);
-          shadow_src = mirrorPtr(Builder2, shadow_src, backwards);
+          Value *selectedOffset = Builder2.CreateSelect(
+              backwards, ConstantInt::get(new_size->getType(), mirrorStart),
+              ConstantInt::get(new_size->getType(), seg_start));
+          shadow_dst =
+              memTransferOffsetPointer(Builder2, shadow_dst, selectedOffset);
+          shadow_src =
+              memTransferOffsetPointer(Builder2, shadow_src, selectedOffset);
+          offset = 0;
           if (gutils->runtimeActivity) {
-            primal_dst = mirrorPtr(
-                Builder2, gutils->lookupM(primal_dst, Builder2), backwards);
-            primal_src = mirrorPtr(
-                Builder2, gutils->lookupM(primal_src, Builder2), backwards);
+            primal_dst = memTransferOffsetPointer(
+                Builder2, gutils->lookupM(primal_dst, Builder2),
+                selectedOffset);
+            primal_src = memTransferOffsetPointer(
+                Builder2, gutils->lookupM(primal_src, Builder2),
+                selectedOffset);
           }
           shadowsLookedUp = true;
-        } else if (mirrored(shadow_dst, shadow_src) && copies) {
+        } else if (canMirrorMemTransfer(k, m, shadow_dst, shadow_src) &&
+                   copies) {
           // The copy of the shadow is made in the forward pass: back to front
           // if the destination is above the source.
-          Value *backwards = BuilderZ.CreateICmpUGT(shadow_dst, shadow_src);
-          shadow_dst = mirrorPtr(BuilderZ, shadow_dst, backwards);
-          shadow_src = mirrorPtr(BuilderZ, shadow_src, backwards);
+          // Split-forward float transfers are prepended by getForwardBuilder,
+          // so their emission order is the reverse of the visitation order.
+          Value *backwards =
+              floatTy && Mode == DerivativeMode::ForwardModeSplit
+                  ? BuilderZ.CreateICmpULT(shadow_dst, shadow_src)
+                  : BuilderZ.CreateICmpUGT(shadow_dst, shadow_src);
+          Value *selectedOffset = BuilderZ.CreateSelect(
+              backwards, ConstantInt::get(new_size->getType(), mirrorStart),
+              ConstantInt::get(new_size->getType(), seg_start));
+          shadow_dst =
+              memTransferOffsetPointer(BuilderZ, shadow_dst, selectedOffset);
+          shadow_src =
+              memTransferOffsetPointer(BuilderZ, shadow_src, selectedOffset);
+          primal_dst =
+              memTransferOffsetPointer(BuilderZ, primal_dst, selectedOffset);
+          primal_src =
+              memTransferOffsetPointer(BuilderZ, primal_src, selectedOffset);
+          offset = 0;
           seg_length = BuilderZ.CreateSelect(backwards, mlength, length);
         }
         SubTransferHelper(gutils, Mode, floatTy, ID, subdstalign, subsrcalign,
-                          /*offset*/ seg_start,
-                          gutils->isConstantValue(orig_dst), shadow_dst,
-                          primal_dst, gutils->isConstantValue(orig_src),
-                          shadow_src, primal_src,
+                          /*offset*/ offset, gutils->isConstantValue(orig_dst),
+                          shadow_dst, primal_dst,
+                          gutils->isConstantValue(orig_src), shadow_src,
+                          primal_src,
                           /*length*/ seg_length, /*volatile*/ isVolatile, &MTI,
                           /*allowForward*/ forwardsShadow, shadowsLookedUp,
                           /*backwardsShadow*/ backwardsShadow);
@@ -4511,12 +4554,16 @@ public:
           ddst = gutils->getNewFromOriginal(orig_dst);
         if (dsrc == nullptr)
           dsrc = gutils->getNewFromOriginal(orig_src);
+        Value *copyOffset = ConstantInt::get(new_size->getType(), seg_start);
+        Value *segmentLength = length;
         // The copy goes back to front if the destination is above the source.
-        if (mirrored(ddst, dsrc) && mlength == length &&
+        if (canMirrorMemTransfer(k, m, ddst, dsrc) &&
             !(floatTy && gutils->isConstantValue(orig_src))) {
           Value *backwards = BuilderZ.CreateICmpUGT(ddst, dsrc);
-          ddst = mirrorPtr(BuilderZ, ddst, backwards);
-          dsrc = mirrorPtr(BuilderZ, dsrc, backwards);
+          copyOffset = BuilderZ.CreateSelect(
+              backwards, ConstantInt::get(new_size->getType(), mirrorStart),
+              copyOffset);
+          segmentLength = BuilderZ.CreateSelect(backwards, mlength, length);
         }
         MaybeAlign dalign;
         if (subdstalign)
@@ -4524,45 +4571,30 @@ public:
         MaybeAlign salign;
         if (subsrcalign)
           salign = MaybeAlign(subsrcalign);
-        if (ddst->getType()->isIntegerTy())
-          ddst =
-              BuilderZ.CreateIntToPtr(ddst, getInt8PtrTy(ddst->getContext()));
-        if (seg_start != 0) {
-          ddst = BuilderZ.CreateConstInBoundsGEP1_64(
-              Type::getInt8Ty(ddst->getContext()), ddst, seg_start);
-        }
+        ddst = memTransferOffsetPointer(BuilderZ, ddst, copyOffset);
         CallInst *call;
         if (floatTy && gutils->isConstantValue(orig_src)) {
           call = BuilderZ.CreateMemSet(
               ddst, ConstantInt::get(Type::getInt8Ty(ddst->getContext()), 0),
-              length, dalign, cast<ConstantInt>(isVolatile)->isOne());
+              segmentLength, dalign, cast<ConstantInt>(isVolatile)->isOne());
         } else {
-          auto toPtr = [&](Value *ptr) {
-            if (ptr->getType()->isIntegerTy())
-              ptr =
-                  BuilderZ.CreateIntToPtr(ptr, getInt8PtrTy(ptr->getContext()));
-            if (seg_start != 0) {
-              ptr = BuilderZ.CreateConstInBoundsGEP1_64(
-                  Type::getInt8Ty(ptr->getContext()), ptr, seg_start);
-            }
-            return ptr;
-          };
-          dsrc = toPtr(dsrc);
+          dsrc = memTransferOffsetPointer(BuilderZ, dsrc, copyOffset);
 
           // With runtime activity, a source that is inactive at runtime has
           // its primal as its shadow. Its float data has a zero derivative, so
           // zero the shadow instead of copying the primal into it.
-          Value *copyLength = length;
+          Value *copyLength = segmentLength;
           Value *zeroLength = nullptr;
           if (floatTy && gutils->runtimeActivity) {
-            Value *src = toPtr(gutils->getNewFromOriginal(orig_src));
+            Value *src = memTransferOffsetPointer(
+                BuilderZ, gutils->getNewFromOriginal(orig_src), copyOffset);
             if (src->getType() != dsrc->getType())
               src = BuilderZ.CreatePointerBitCastOrAddrSpaceCast(
                   src, dsrc->getType());
             Value *inactive = BuilderZ.CreateICmpEQ(dsrc, src);
             Value *zero = ConstantInt::get(length->getType(), 0);
-            copyLength = BuilderZ.CreateSelect(inactive, zero, length);
-            zeroLength = BuilderZ.CreateSelect(inactive, length, zero);
+            copyLength = BuilderZ.CreateSelect(inactive, zero, segmentLength);
+            zeroLength = BuilderZ.CreateSelect(inactive, segmentLength, zero);
           }
 
           if (ID == Intrinsic::memmove) {
