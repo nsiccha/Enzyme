@@ -1700,6 +1700,10 @@ bool CacheUtility::getContext(BasicBlock *BB, LoopContext &loopContext,
 }
 
 Value *CacheUtility::getEntryBound(BasicBlock *header) {
+  // The caches this pass makes grow without a bound, as they do for a loop that
+  // has none.
+  if (readsTape())
+    return nullptr;
   Loop *L = LI.getLoopFor(header);
   if (!L)
     return nullptr;

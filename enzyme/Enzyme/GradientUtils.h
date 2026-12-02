@@ -270,6 +270,11 @@ public:
 
   bool assumeDynamicLoopOfSizeOne(llvm::Loop *L) const override;
 
+  bool readsTape() const override {
+    return mode == DerivativeMode::ReverseModeGradient ||
+           mode == DerivativeMode::ForwardModeSplit;
+  }
+
   /// Whether, in a split derivative (\p mode ReverseModePrimal or
   /// ReverseModeGradient), the reverse function replays the loop exited by the
   /// conditional branch \p term of the original function only once, so that

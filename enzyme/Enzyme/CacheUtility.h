@@ -436,6 +436,8 @@ protected:
 
   /// The entry bound of the dynamic loop with this header (LoopContext's
   /// entryBound), expanded in its preheader the first time it is asked for.
+  /// Null in a pass that reads the tape (readsTape): the bound is computed from
+  /// primal values which that pass may not have.
   llvm::Value *getEntryBound(llvm::BasicBlock *header);
 
   void createPackedCache(llvm::AllocaInst *alloc, const SubLimitType &sublimits,
@@ -529,6 +531,13 @@ public:
           bool tryLegalityCheck = true, llvm::BasicBlock *scope = nullptr) = 0;
 
   virtual bool assumeDynamicLoopOfSizeOne(llvm::Loop *L) const = 0;
+
+  /// Whether this pass reads the values an augmented primal cached (the reverse
+  /// or forward pass of a split derivative) instead of computing them. It keeps
+  /// only the primal values it needs and the tape does not hold, so it must not
+  /// ask for others later: they may be gone, and reading them again may read
+  /// memory that the program has changed or released since.
+  virtual bool readsTape() const = 0;
 
   /// If an allocation is requested to be freed, this subclass will be called to
   /// chose how and where to free it. It is by default not implemented, falling
