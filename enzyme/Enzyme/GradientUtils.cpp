@@ -10499,7 +10499,8 @@ void GradientUtils::computeMinCache() {
       std::deque<Instruction *> LoopBoundRequirements;
 
       for (auto &context : loopContexts) {
-        for (auto val : {context.second.maxLimit, context.second.trueLimit}) {
+        for (auto val : {context.second.maxLimit, context.second.trueLimit,
+                         context.second.entryBound}) {
           if (val)
             if (auto inst = dyn_cast<Instruction>(&*val)) {
               LoopBoundRequirements.push_back(inst);

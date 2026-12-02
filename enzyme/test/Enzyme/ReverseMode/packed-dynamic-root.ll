@@ -2,6 +2,7 @@
 ; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme,verify" -S | %lli -
 ; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-group-packed-caches=false -passes="enzyme,verify" -S | %lli -
 ; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-pack-dynamic-caches=false -passes="enzyme,verify" -S | %lli -
+; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-reserve-dynamic-caches=false -passes="enzyme,verify" -S | %lli -
 ;
 ; Loop nests whose outermost loop has no trip count at its entry.
 ;
@@ -15,21 +16,28 @@
 ; of the outermost loop are appended to a buffer like any other level. What
 ; that loop grows with realloc is a cache of its own alone: one value per row,
 ; grown as the row count doubles, once per call.
+;
+; Where the outer loop has an exit with a computable bound (@checked's count of
+; rows), both are sized for that many rows where the loop is entered
+; (-enzyme-reserve-dynamic-caches): the reserve in the row loop is then a second
+; copy of the inlined reserver, and the cache of its own grows with realloc only
+; past the reservation (dynamic-entry-reserve.ll).
+;
 ; CHECK-DAG: Ragged cache v: double, 2 chunks, packed
 ; CHECK-DAG: Ragged cache w: double, 2 chunks, packed
 ; CHECK-LABEL: define internal void @diffechecked(
 ; CHECK: @malloc(i64 24)
 ; CHECK: row:
-; CHECK: __enzyme_reserve_ragged_cache.exit:
+; CHECK: __enzyme_reserve_ragged_cache.exit{{[0-9]*}}:
 ; CHECK: cell:
-; CHECK: __enzyme_reserve_ragged_cache_double.exit:
+; CHECK: __enzyme_reserve_ragged_cache_double.exit{{[0-9]*}}:
 ; CHECK: store double %v, ptr %{{.+}}, align 8
 ; CHECK-LABEL: define internal void @diffeuntil(
 ; CHECK-NOT: realloc
 ; CHECK: @malloc(i64 24)
 ; CHECK: row:
-; CHECK: __enzyme_reserve_ragged_cache.exit:
-; CHECK: __enzyme_grow_ragged_cache_double.exit:
+; CHECK: __enzyme_reserve_ragged_cache.exit{{[0-9]*}}:
+; CHECK: __enzyme_grow_ragged_cache_double.exit{{[0-9]*}}:
 ; CHECK: store double %w, ptr %{{.+}}, align 8
 ; CHECK-NOT: realloc
 ; CHECK: ret void

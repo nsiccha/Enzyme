@@ -101,6 +101,12 @@ struct LoopContext {
 
   AssertingReplacingVH trueLimit;
 
+  /// For a dynamic loop, the last value of the canonical induction variable
+  /// that its exits with a computable bound allow (the sequential minimum of
+  /// those bounds), computed in the preheader, or null. Its caches reserve room
+  /// for that many iterations where the loop is entered.
+  AssertingReplacingVH entryBound;
+
   /// An offset to add to the index when getting the cache pointer.
   AssertingReplacingVH offset;
 
@@ -208,7 +214,8 @@ public:
   bool isInstructionUsedInLoopInduction(llvm::Instruction &I) {
     for (auto &context : loopContexts) {
       if (context.second.var == &I || context.second.incvar == &I ||
-          context.second.maxLimit == &I || context.second.trueLimit == &I) {
+          context.second.maxLimit == &I || context.second.trueLimit == &I ||
+          context.second.entryBound == &I) {
         return true;
       }
     }
@@ -419,6 +426,17 @@ protected:
   using PackedNest = std::vector<std::pair<llvm::Value *, llvm::BasicBlock *>>;
   std::map<std::tuple<llvm::Type *, PackedNest, bool>, PackedCacheGroup>
       packedCacheGroups;
+
+  /// The dynamic loops whose entry bound was looked for, found or not.
+  llvm::SmallPtrSet<llvm::Loop *, 4> entryBoundsSought;
+
+  /// The maximum iteration count computeLoopLimit gave each loop when
+  /// getContext first described it, before any placeholder phi existed.
+  std::map<llvm::Loop *, const llvm::SCEV *> loopMaxIterations;
+
+  /// The entry bound of the dynamic loop with this header (LoopContext's
+  /// entryBound), expanded in its preheader the first time it is asked for.
+  llvm::Value *getEntryBound(llvm::BasicBlock *header);
 
   void createPackedCache(llvm::AllocaInst *alloc, const SubLimitType &sublimits,
                          llvm::ArrayRef<llvm::Type *> types, llvm::Type *rawPtr,

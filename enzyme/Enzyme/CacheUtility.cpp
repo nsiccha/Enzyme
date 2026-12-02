@@ -26,6 +26,7 @@
 
 #include "CacheUtility.h"
 
+#include <algorithm>
 #include <limits>
 
 #include "llvm/IR/PatternMatch.h"
@@ -84,6 +85,23 @@ llvm::cl::opt<bool> EnzymePackDynamicCaches(
              "only known when it exits to one growing buffer for the nest, "
              "instead of growing a new buffer on every entry of that loop"));
 
+llvm::cl::opt<bool> EnzymeReserveDynamicCaches(
+    "enzyme-reserve-dynamic-caches", cl::init(true), cl::Hidden,
+    cl::desc("Where a loop whose trip count is only known when it exits is "
+             "entered, reserve room in its caches for the iterations its "
+             "exits with a computable bound allow, at most "
+             "-enzyme-reserve-dynamic-cache-bytes per buffer, instead of "
+             "growing them from two elements while the loop runs"));
+
+// Small by default: every entry of a loop keeps its buffers until the reverse
+// pass, so a loop that is entered often and leaves early (a capped convergence
+// loop in a function called once per data point) pays the reservation for
+// each entry, where it used to hold the few elements it ran for.
+llvm::cl::opt<int> EnzymeReserveDynamicCacheBytes(
+    "enzyme-reserve-dynamic-cache-bytes", cl::init(256), cl::Hidden,
+    cl::desc("The most bytes -enzyme-reserve-dynamic-caches reserves per "
+             "buffer each time a loop is entered"));
+
 llvm::cl::opt<bool> EnzymePackedReverseEntry(
     "enzyme-packed-reverse-entry", cl::init(true), cl::Hidden,
     cl::desc("In the reverse pass, read where a packed cache's entry starts, "
@@ -92,6 +110,10 @@ llvm::cl::opt<bool> EnzymePackedReverseEntry(
 }
 
 CacheUtility::~CacheUtility() {}
+
+static uint64_t entryReservationBytes() {
+  return (uint64_t)std::max<int>(EnzymeReserveDynamicCacheBytes, 0);
+}
 
 // Raw buffers can move when a chunk grows. Reject types that need GC or
 // pointer fixups, and types whose stride is unknown or zero.
@@ -1497,6 +1519,11 @@ bool CacheUtility::getContext(BasicBlock *BB, LoopContext &loopContext,
   const SCEV *Limit = nullptr;
   const SCEV *MaxIterations = nullptr;
   std::tie(Limit, MaxIterations) = computeLoopLimit(L);
+  // Kept for getEntryBound, which expands it while caches are created. It
+  // must not ask scalar evolution then: by that time the function holds the
+  // placeholder phis of forceAugmentedReturns, whose incoming blocks LLVM 20's
+  // loop guards read.
+  loopMaxIterations[L] = MaxIterations;
   assert(Limit);
   Value *LimitVar = nullptr;
 
@@ -1670,6 +1697,38 @@ bool CacheUtility::getContext(BasicBlock *BB, LoopContext &loopContext,
   }
   loopContext = loopContexts.find(L)->second;
   return true;
+}
+
+Value *CacheUtility::getEntryBound(BasicBlock *header) {
+  Loop *L = LI.getLoopFor(header);
+  if (!L)
+    return nullptr;
+  auto found = loopContexts.find(L);
+  if (found == loopContexts.end() || !found->second.dynamic ||
+      found->second.maxLimit || !found->second.var)
+    return nullptr;
+  if (!entryBoundsSought.insert(L).second)
+    return found->second.entryBound;
+  // The same bound as -enzyme-max-cache uses (computeLoopLimit, as getContext
+  // computed it), but only to reserve room up front: the caches still grow if
+  // the loop runs longer.
+  auto recorded = loopMaxIterations.find(L);
+  if (recorded == loopMaxIterations.end())
+    return nullptr;
+  const SCEV *MaxIterations = recorded->second;
+  if (!MaxIterations || MaxIterations == SE.getCouldNotCompute())
+    return nullptr;
+  Type *IVType = found->second.var->getType();
+  MaxIterations = SE.getTruncateOrZeroExtend(MaxIterations, IVType);
+#if LLVM_VERSION_MAJOR >= 22 && !defined(ENZYME_LLVM22_PRERELEASE)
+  SCEVExpander Exp(SE, "enzyme");
+#else
+  SCEVExpander Exp(SE, newFunc->getParent()->getDataLayout(), "enzyme");
+#endif
+  Value *bound = Exp.expandCodeFor(MaxIterations, IVType,
+                                   found->second.preheader->getTerminator());
+  found->second.entryBound = bound;
+  return bound;
 }
 
 // Whether an instruction inserted at the builder's position may use def. A
@@ -1880,6 +1939,36 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
           before = previousInstruction(init);
           init.CreateStore(Constant::getNullValue(rawPtr), current);
           recordCacheInstructions(owner, init, before);
+          // Where the loop's exits with a computable bound limit its
+          // iterations, reserve room for them where it is entered, so that it
+          // does not grow the buffer while it runs. At most
+          // -enzyme-reserve-dynamic-cache-bytes, so that a loop that leaves
+          // early pays no more than that for a large bound.
+          Value *bound = EnzymeReserveDynamicCaches
+                             ? getEntryBound(chunkLoop.header)
+                             : nullptr;
+          if (bound) {
+            before = previousInstruction(B);
+            auto i64 = B.getInt64Ty();
+            auto fit =
+                B.CreateUDiv(B.getInt64(entryReservationBytes()), stride);
+            auto perIteration = B.CreateSelect(
+                B.CreateICmpEQ(extent, B.getInt64(0)), B.getInt64(1), extent);
+            fit = B.CreateUDiv(fit, perIteration);
+            auto last = B.CreateBinaryIntrinsic(
+                Intrinsic::umin, B.CreateZExtOrTrunc(bound, i64), fit);
+            auto iterations = B.CreateBinaryIntrinsic(
+                Intrinsic::umin, B.CreateNUWAdd(last, B.getInt64(1)), fit);
+            auto required =
+                B.CreateNUWAdd(offset, B.CreateNUWMul(iterations, extent));
+            auto reserved = B.CreateCall(
+                getRaggedCacheReserver(*newFunc->getParent(), rawPtr, element,
+                                       EnzymeZeroCache),
+                {headerSlot, current, capacity, required, stride},
+                name + (shared ? "_groupentrycache" : "_entrycache"));
+            group->allocations.push_back(reserved);
+            recordCacheInstructions(owner, B, before);
+          }
           B.SetInsertPoint(chunkLoop.incvar->getNextNode());
           before = previousInstruction(B);
           auto required = B.CreateNUWAdd(
@@ -2127,13 +2216,79 @@ AllocaInst *CacheUtility::createCacheForScope(LimitContext ctx, Type *T,
         llvm::PointerType *mallocType = layout.mallocTypes[i];
 
         // Reallocate memory dynamically as a fallback
-        // TODO change this to a power-of-two allocation strategy
 
-        auto zerostore = allocationBuilder.CreateStore(
-            getUndefinedValueForType(*newFunc->getParent(), allocType,
-                                     /*forceZero*/ true),
-            storeInto);
-        scopeInstructions[alloc].push_back(zerostore);
+        // The exponential allocator grows the buffer to 2^(k+1) iterations
+        // when the loop begins iteration 2^k+1 (and to two at the first). If
+        // the loop's exits with a computable bound limit its iterations,
+        // allocate a power of two of iterations that covers them where the
+        // loop is entered instead, at least two and at most what fits in
+        // -enzyme-reserve-dynamic-cache-bytes, and let the allocator grow
+        // only past it: its thresholds carry on from that capacity.
+        Value *reserved = nullptr;
+        // The bound is shared by the caches of its loop: expand it before
+        // recording this cache's instructions, which a removal erases.
+        Value *bound = EnzymeReserveDynamicCaches
+                           ? getEntryBound(containedloops.back().first.header)
+                           : nullptr;
+        auto before = previousInstruction(allocationBuilder);
+        if (bound) {
+          auto &AB = allocationBuilder;
+          auto i64 = AB.getInt64Ty();
+          Value *bytes =
+              AB.CreateNUWMul(byteSizeOfType, AB.CreateZExtOrTrunc(size, i64));
+          bytes = AB.CreateSelect(AB.CreateICmpEQ(bytes, AB.getInt64(0)),
+                                  AB.getInt64(1), bytes);
+          Value *fit = AB.CreateBinaryIntrinsic(
+              Intrinsic::umax,
+              AB.CreateUDiv(AB.getInt64(entryReservationBytes()), bytes),
+              AB.getInt64(2));
+          Value *need = AB.CreateNUWAdd(
+              AB.CreateBinaryIntrinsic(Intrinsic::umin,
+                                       AB.CreateZExtOrTrunc(bound, i64), fit),
+              AB.getInt64(1));
+          need =
+              AB.CreateBinaryIntrinsic(Intrinsic::umax, need, AB.getInt64(2));
+          auto ctlz = getIntrinsicDeclaration(newFunc->getParent(),
+                                              Intrinsic::ctlz, {i64});
+          // The smallest power of two of at least need, and the largest of
+          // at most fit; both operands are at least two.
+          Value *up = AB.CreateShl(
+              AB.getInt64(1),
+              AB.CreateSub(
+                  AB.getInt64(64),
+                  AB.CreateCall(ctlz, {AB.CreateSub(need, AB.getInt64(1)),
+                                       AB.getTrue()})));
+          Value *down = AB.CreateShl(
+              AB.getInt64(1),
+              AB.CreateSub(AB.getInt64(63),
+                           AB.CreateCall(ctlz, {fit, AB.getTrue()})));
+          reserved = AB.CreateBinaryIntrinsic(Intrinsic::umin, up, down);
+        }
+
+        if (reserved) {
+          Instruction *ZeroInst = nullptr;
+          // Not one of scopeAllocs: a split derivative's tape carries the
+          // first of them, and this buffer is replaced when the loop outgrows
+          // it. The tape takes the allocator's result in the loop, as it does
+          // without a reservation.
+          Value *entryallocation = CreateAllocation(
+              allocationBuilder, myType,
+              allocationBuilder.CreateNUWMul(
+                  reserved, allocationBuilder.CreateZExtOrTrunc(
+                                size, allocationBuilder.getInt64Ty())),
+              name + "_entrycache", nullptr,
+              EnzymeZeroCache && i == 0 ? &ZeroInst : nullptr);
+          if (entryallocation->getType() != allocType)
+            entryallocation =
+                allocationBuilder.CreatePointerCast(entryallocation, allocType);
+          allocationBuilder.CreateStore(entryallocation, storeInto);
+        } else {
+          allocationBuilder.CreateStore(
+              getUndefinedValueForType(*newFunc->getParent(), allocType,
+                                       /*forceZero*/ true),
+              storeInto);
+        }
+        recordCacheInstructions(alloc, allocationBuilder, before);
 
         IRBuilder<> build(containedloops.back().first.incvar->getNextNode());
         Value *allocation = build.CreateLoad(allocType, storeInto);
@@ -2145,10 +2300,22 @@ AllocaInst *CacheUtility::createCacheForScope(LimitContext ctx, Type *T,
           allocation = I;
         }
 
+        // Within the reserved iterations the count is zero, which the
+        // allocator never grows at.
+        Value *count = containedloops.back().first.incvar;
+        if (reserved) {
+          auto prior = previousInstruction(build);
+          count = build.CreateSelect(
+              build.CreateICmpUGT(
+                  count, build.CreateZExtOrTrunc(reserved, count->getType())),
+              count, ConstantInt::get(count->getType(), 0));
+          recordCacheInstructions(alloc, build, prior);
+        }
+
         CallInst *realloccall = nullptr;
         auto reallocation = CreateReAllocation(
-            build, allocation, myType, containedloops.back().first.incvar, size,
-            name + "_realloccache", &realloccall, EnzymeZeroCache && i == 0);
+            build, allocation, myType, count, size, name + "_realloccache",
+            &realloccall, EnzymeZeroCache && i == 0);
 
         scopeInstructions[alloc].push_back(cast<Instruction>(reallocation));
 
