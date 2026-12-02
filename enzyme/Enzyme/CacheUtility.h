@@ -412,6 +412,9 @@ protected:
     /// buffer, and that buffer's address, as the forward pass computes them.
     llvm::Value *start = nullptr;
     llvm::Value *values = nullptr;
+    /// The last instruction with which the forward pass reserves the elements
+    /// of that entry (of its current iteration, for a dynamic chunk).
+    llvm::Instruction *reserved = nullptr;
   };
   using PackedNest = std::vector<std::pair<llvm::Value *, llvm::BasicBlock *>>;
   std::map<std::tuple<llvm::Type *, PackedNest, bool>, PackedCacheGroup>
@@ -432,10 +435,13 @@ protected:
 
   /// The start and buffer of a packed cache this function fills (see
   /// PackedCacheGroup): a store of the forward pass uses them in place of
-  /// reading the table.
-  std::map<llvm::AllocaInst *,
-           std::pair<llvm::WeakTrackingVH, llvm::WeakTrackingVH>>
-      packedForwardValues;
+  /// reading the table, and follows the instruction that reserved its element.
+  struct PackedForwardValues {
+    llvm::WeakTrackingVH start;
+    llvm::WeakTrackingVH values;
+    llvm::WeakTrackingVH reserved;
+  };
+  std::map<llvm::AllocaInst *, PackedForwardValues> packedForwardValues;
 
   /// Whether this function's packed ragged caches may be grouped: only when
   /// they never reach a tape, whose readers index each cache on its own.

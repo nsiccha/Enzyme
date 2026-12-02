@@ -1864,8 +1864,8 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
           // dynamic one records there where it starts, and reserves the
           // elements of one more iteration each time its loop begins one: the
           // buffer then holds the iterations that ran, whichever exit the
-          // loop takes. A value cached in the loop's header is stored after
-          // the first store that follows it, which is the one of the offset.
+          // loop takes. A phi of the loop's header is defined above that
+          // reserve: storeInstructionInCache stores it after the reserve.
           offset = B.CreateLoad(i64, used);
           auto saved = B.CreateStore(B.CreateIntToPtr(offset, slotType), slot);
           saved->setMetadata(LLVMContext::MD_invariant_group,
@@ -1925,6 +1925,7 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
         if (level == 0) {
           group->start = offset;
           group->values = values;
+          group->reserved = previousInstruction(B);
         }
       }
     }
@@ -1948,8 +1949,9 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
   scopeAllocs[alloc].append(group->allocations.begin(),
                             group->allocations.end());
   if (group->start && group->values)
-    packedForwardValues[alloc] = std::make_pair(
-        WeakTrackingVH(group->start), WeakTrackingVH(group->values));
+    packedForwardValues[alloc] = PackedForwardValues{
+        WeakTrackingVH(group->start), WeakTrackingVH(group->values),
+        WeakTrackingVH(group->reserved)};
   if (shared) {
     packedCacheFields[alloc] = PackedCacheField{group->width, group->fields++};
     group->widthStore->setOperand(0, entry.getInt64(group->fields));
@@ -2629,6 +2631,22 @@ void CacheUtility::storeInstructionInCache(LimitContext ctx,
     }
   }
 
+  // The caches of a packed group share the instructions that reserve their
+  // elements, made with the group's first cache, and a loop's header holds one
+  // such reserve for every group and cache of the loop, the latest made first.
+  // So the store that follows a phi of that header may be another group's: a
+  // cache that joins its group later stores after its own group's reserve.
+  if (v.GetInsertPoint() != v.GetInsertBlock()->end()) {
+    auto forward = packedForwardValues.find(cache);
+    if (forward != packedForwardValues.end())
+      if (auto reserved =
+              dyn_cast_or_null<Instruction>(forward->second.reserved))
+        if (reserved->getParent() == v.GetInsertBlock() &&
+            !reserved->comesBefore(&*v.GetInsertPoint()))
+          v.SetInsertPoint(reserved->getParent(),
+                           std::next(reserved->getIterator()));
+  }
+
   Type *storageType = nullptr;
   Value *bitIndex = nullptr;
   Value *loc =
@@ -2772,8 +2790,8 @@ Value *CacheUtility::getCachePointer(llvm::Type *T, bool inForwardPass,
     if (inForwardPass && AI && available.empty()) {
       auto forward = packedForwardValues.find(AI);
       if (forward != packedForwardValues.end()) {
-        auto start = dyn_cast_or_null<Instruction>(forward->second.first);
-        auto values = dyn_cast_or_null<Instruction>(forward->second.second);
+        auto start = dyn_cast_or_null<Instruction>(forward->second.start);
+        auto values = dyn_cast_or_null<Instruction>(forward->second.values);
         if (start && values && dominatesInsertPoint(DT, start, BuilderM) &&
             dominatesInsertPoint(DT, values, BuilderM)) {
           offset = start;
