@@ -60,6 +60,15 @@ lowerCustomReverseRuleToFunc(enzyme::CustomReverseRuleOp revRule,
                              bool prepareForAD = false) {
   SymbolTable symbolTable(SymbolTable::getNearestSymbolTable(revRule));
 
+  // Unknown symbol scope is not an empty use list. Check before finalizing
+  // caches or moving either body: otherwise lowering can erase the rule
+  // while leaving references to it in operations we could not enumerate.
+  if (!SymbolTable::getSymbolUses(
+          StringAttr::get(revRule->getContext(), revRule.getName()),
+          symbolTable.getOp()))
+    return revRule->emitError()
+           << "cannot lower a custom reverse rule with unknown symbol uses";
+
   if (!revRule.getBody().hasOneBlock())
     return revRule->emitError() << "a custom reverse rule needs one body block";
 
@@ -171,25 +180,12 @@ lowerCustomReverseRuleToFunc(enzyme::CustomReverseRuleOp revRule,
 
   for (Operation &op :
        llvm::make_early_inc_range(bodyDef->without_terminator())) {
-    if (isa<enzyme::InitOp, enzyme::CustomReverseRuleReverseOp,
+    if (isa<enzyme::InitOp, enzyme::PushOp, enzyme::PopOp,
+            enzyme::CustomReverseRuleReverseOp,
             enzyme::CustomReverseRuleAugmentedPrimalOp>(op)) {
-      // allowed
-      continue;
-    }
-
-    if (auto pushOp = dyn_cast<PushOp>(&op)) {
-      CacheInfo info(pushOp.getCache());
-
-      if (info.initOp->getBlock() == bodyDef &&
-          info.pushOp->getBlock() == bodyDef &&
-          info.popOp->getBlock() == bodyDef) {
-        info.popOp.getResult().replaceAllUsesWith(info.pushedValue());
-
-        info.pushOp.erase();
-        info.popOp.erase();
-        info.initOp.erase();
-      }
-
+      // Cache operations are consumed through the saved CacheInfo below.
+      // In an already-finalized rule they may still live in the outer body;
+      // keep its frozen ABI and never clone or erase those handles here.
       continue;
     }
 
@@ -301,10 +297,9 @@ lowerCustomReverseRuleToFunc(enzyme::CustomReverseRuleOp revRule,
 
   auto uses = SymbolTable::getSymbolUses(
       StringAttr::get(revRule->getContext(), revRuleName), symbolTable.getOp());
-  if (!uses) {
-    revRule->erase();
-    return success();
-  }
+  if (!uses)
+    return revRule->emitError()
+           << "cannot lower a custom reverse rule with unknown symbol uses";
 
   for (auto use : *uses) {
     Operation *user = use.getUser();
