@@ -2942,6 +2942,13 @@ void TypeAnalyzer::visitSIToFPInst(SIToFPInst &I) {
 }
 
 void TypeAnalyzer::visitPtrToIntInst(PtrToIntInst &I) {
+  // An address already typed as an integer (e.g. by an integer TBAA store)
+  // need not carry its pointee's layout when all its uses remain integers.
+  // Do not propagate that integer type back into the pointer. Otherwise keep
+  // pointer propagation, including through comparisons with other addresses.
+  if (getAnalysis(&I).Inner0().isIntegral() && mustRemainInteger(&I)) {
+    return;
+  }
   // Note it is illegal to assume here that either is a pointer or an int
   if (direction & DOWN)
     updateAnalysis(&I, getAnalysis(I.getOperand(0)), &I);
