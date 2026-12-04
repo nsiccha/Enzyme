@@ -7520,7 +7520,25 @@ FnTypeInfo TypeAnalyzer::getCallInfo(CallBase &call, Function &fn) {
       ++argnum;
       continue;
     }
-    auto dt = getAnalysis(call.getArgOperand(argnum));
+    const TypeTree &callerTree = getAnalysis(call.getArgOperand(argnum));
+    // The frontend may declare that the callee reaches only the first N bytes
+    // behind a pointer parameter (Julia: an immutable passed by reference).
+    // What the caller knows past them describes other objects, such as the
+    // next element of the tuple the pointer points into. Kept, it would make
+    // the call into each element of a large record its own analysis and its
+    // own derivative of the same callee.
+    int64_t pointeeSize = -1;
+    if (arg.getType()->isPointerTy() &&
+        fn.getAttributes().hasParamAttr(argnum, "enzyme_pointee_size") &&
+        fn.getAttributes()
+            .getParamAttr(argnum, "enzyme_pointee_size")
+            .getValueAsString()
+            .getAsInteger(10, pointeeSize))
+      pointeeSize = -1;
+    TypeTree dt = (pointeeSize >= 0 &&
+                   pointeeSize <= std::numeric_limits<int>::max())
+                      ? callerTree.PointeeBelow((int)pointeeSize)
+                      : callerTree;
     if (arg.getType()->isIntOrIntVectorTy() &&
         dt.Inner0() == BaseType::Anything) {
       if (mustRemainInteger(&arg, nullptr, /*offsetsIntoObjects*/ true)) {

@@ -659,6 +659,32 @@ public:
     return Result;
   }
 
+  /// The tree of a pointer, without what it says about the pointee's bytes at
+  /// or past Size: entries [i, k, ...] with k >= Size. Entries for every
+  /// element (k == -1) and for the pointer itself are kept.
+  GenericTypeTree PointeeBelow(int Size) const {
+    GenericTypeTree Result = emptyWithOffsetLimit();
+    for (auto It = mapping.begin(); It != mapping.end();) {
+      const auto &Key = It->first;
+      if (Key.size() > 1 && Key[1] >= Size) {
+        // Every later entry under this outer index is past Size too.
+        if (Key[0] == std::numeric_limits<int>::max())
+          break;
+        It = mapping.lower_bound({Key[0] + 1});
+        continue;
+      }
+      for (size_t i = 0, Len = Key.size(); i < Len; ++i) {
+        if (i == Result.minIndices.size())
+          Result.minIndices.push_back(Key[i]);
+        else if (Key[i] < Result.minIndices[i])
+          Result.minIndices[i] = Key[i];
+      }
+      Result.mapping.emplace_hint(Result.mapping.end(), Key, It->second);
+      ++It;
+    }
+    return Result;
+  }
+
   /// Peel off the outermost index at offset 0
   GenericTypeTree Data0() const {
     GenericTypeTree Result = emptyWithOffsetLimit();
