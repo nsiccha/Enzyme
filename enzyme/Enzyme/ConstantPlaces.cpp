@@ -194,6 +194,53 @@ static bool fixedStoreSize(const DataLayout &DL, Type *T, uint64_t &Size) {
   return true;
 }
 
+/// A differentiation request takes the primal's address, but does not add an
+/// unseen caller to a copy specialized for a different request. Requests inside
+/// the analyzed body are rejected by visitCall; requests elsewhere keep calling
+/// the original function. All other address escapes remain conservative.
+static bool hasNonDerivativeAddressUse(const Function &F) {
+  SmallVector<const Value *, 8> Todo{&F};
+  SmallPtrSet<const Value *, 8> Seen;
+  while (!Todo.empty()) {
+    const Value *V = Todo.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    for (const Use &U : V->uses()) {
+      const User *User = U.getUser();
+      if (auto *CE = dyn_cast<ConstantExpr>(User)) {
+        if (CE->getOpcode() == Instruction::BitCast ||
+            CE->getOpcode() == Instruction::AddrSpaceCast) {
+          Todo.push_back(CE);
+          continue;
+        }
+      }
+      if (isa<BlockAddress>(User))
+        continue;
+      if (auto *CB = dyn_cast<CallBase>(User)) {
+        if (CB->isCallee(&U))
+          continue;
+        if (isa<CallInst>(CB) && CB->isArgOperand(&U) &&
+            CB->getArgOperandNo(&U) == 0) {
+          if (auto *Called = dyn_cast<Function>(
+                  CB->getCalledOperand()->stripPointerCasts())) {
+            StringRef Name = Called->getName();
+            if (Name.contains("__enzyme_autodiff") ||
+                Name.contains("__enzyme_fwddiff") ||
+                Name.contains("__enzyme_error_estimate") ||
+                Name.contains("__enzyme_fwdsplit") ||
+                Name.contains("__enzyme_augmentfwd") ||
+                Name.contains("__enzyme_augmentsize") ||
+                Name.contains("__enzyme_reverse"))
+              continue;
+          }
+        }
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 class ConstantPlaceAnalysis {
   Function &Root;
   const DataLayout &DL;
@@ -296,7 +343,7 @@ private:
     // A function whose address is taken can be called with arguments that are
     // not seen here. Root's address is taken by the differentiation request
     // itself, and its arguments are given by that request.
-    if (&F != &Root && F.hasAddressTaken())
+    if (&F != &Root && hasNonDerivativeAddressUse(F))
       for (Argument &Arg : F.args()) {
         if (Arg.getType()->isPointerTy())
           Values[&Arg].Unknown = true;
@@ -621,7 +668,7 @@ private:
         update(Returns[F], From);
         // The caller of the differentiated function, or a caller that is not
         // seen, receives the pointer.
-        if (F == &Root || F->hasAddressTaken())
+        if (F == &Root || hasNonDerivativeAddressUse(*F))
           escape(From);
       }
       return;
