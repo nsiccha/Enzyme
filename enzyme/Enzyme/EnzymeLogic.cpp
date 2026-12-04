@@ -3324,10 +3324,21 @@ void restoreCache(
   // This most occur after all the replacements have been made
   // in the previous loop, lest a loop bound being unwrapped use
   // a value being replaced.
-  for (auto pair : newIToNextI) {
-    auto newi = pair.first;
-    auto nexti = pair.second;
-    for (auto V : unwrapToOrig[newi]) {
+  DenseMap<Instruction *, Value *> unwrappedToNext;
+  for (auto pair : newIToNextI)
+    for (auto V : unwrapToOrig[pair.first])
+      unwrappedToNext[V] = pair.second;
+
+  // Visit the unwrapped loads in program order. Values looked up while
+  // unwrapping are cached per block, so an earlier load must be replaced
+  // before a later one in the same block can reuse them.
+  for (auto &BB : *gutils->newFunc) {
+    for (auto &I : make_early_inc_range(BB)) {
+      auto found = unwrappedToNext.find(&I);
+      if (found == unwrappedToNext.end())
+        continue;
+      auto V = found->first;
+      auto nexti = found->second;
       ValueToValueMapTy available;
       if (auto MD = hasMetadata(V, "enzyme_available")) {
         for (auto &pair : MD->operands()) {
@@ -3736,11 +3747,17 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
       else
         bb.CreateRet(cal);
 
+      // The wrapper has the signature of the call, so record the activity of
+      // the call, not the massaged activity given to the custom rule. The
+      // reverse pass of a split-mode caller compares the activity of the call
+      // with the one recorded here.
       return insert_or_assign<AugmentedCacheKey, AugmentedReturn>(
                  AugmentedCachedFunctions, tup,
                  AugmentedReturn(NewF, aug.tapeType, aug.tapeIndices,
                                  aug.returns, aug.overwritten_args_map,
-                                 aug.can_modref_map, next_constant_args,
+                                 aug.can_modref_map,
+                                 std::vector<DIFFE_TYPE>(constant_args.begin(),
+                                                         constant_args.end()),
                                  shadowReturnUsed))
           ->second;
     }
@@ -4329,9 +4346,11 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
     }
   }
 
+  // A large tape is kept in heap memory like the tape of a recursive function,
+  // so that the augmented function returns only a pointer to it.
   bool recursive =
       AugmentedCachedFunctions.find(tup)->second.fn->getNumUses() > 0 ||
-      forceAnonymousTape;
+      forceAnonymousTape || (!omp && isLargeTapeType(tapeType));
   bool noTape = MallocTypes.size() == 0 && !forceAnonymousTape;
 
   StructType *sty = cast<StructType>(gutils->newFunc->getReturnType());

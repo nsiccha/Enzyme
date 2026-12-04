@@ -2118,6 +2118,10 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
       auto inst = dyn_cast<Instruction>(val);
       if (!inst)
         continue;
+      // inversionAllocs is merged into the entry block, so its values are in
+      // no loop.
+      if (inversionAllocs && inst->getParent() == inversionAllocs)
+        continue;
       auto origInstParent = isOriginal(inst->getParent());
       assert(origInstParent);
       const llvm::Loop *InstLoop = OrigLI->getLoopFor(origInstParent);
@@ -3228,8 +3232,15 @@ Value *GradientUtils::fixLCSSA(Instruction *inst, BasicBlock *forwardBlock,
     }
   }
 
-  if (lcssaFixes[inst].find(forwardBlock) != lcssaFixes[inst].end()) {
-    return lcssaFixes[inst][forwardBlock];
+  {
+    auto &fixes = lcssaFixes[inst];
+    auto found = fixes.find(forwardBlock);
+    if (found != fixes.end()) {
+      // A cached value may since have been erased (the handle is then null).
+      if (Value *V = found->second)
+        return V;
+      fixes.erase(found);
+    }
   }
 
   // TODO replace forwardBlock with the first block dominated by inst,
@@ -3310,7 +3321,16 @@ Value *GradientUtils::fixLCSSA(Instruction *inst, BasicBlock *forwardBlock,
         }
       }
       if (!nonSelfUse) {
-        lcssaFixes[inst].erase(forwardBlock);
+        // Remember val for forwardBlock instead of forgetting the block:
+        // otherwise every later query for it walks all its predecessors
+        // again, which is exponential in the number of joins on the way
+        // (MITgcm). Only a val that is available in forwardBlock is valid
+        // for any later query, whatever its legalInBlock.
+        if (!isa<Instruction>(val) ||
+            DT.dominates(cast<Instruction>(val), lcssaPHI))
+          lcssaFixes[inst][forwardBlock] = val;
+        else
+          lcssaFixes[inst].erase(forwardBlock);
         while (lcssaPHI->getNumOperands())
           lcssaPHI->removeIncomingValue(lcssaPHI->getNumOperands() - 1, false);
         lcssaPHIToOrig.erase(lcssaPHI);
@@ -7229,20 +7249,10 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
       } else {
         subTT = TT.ShiftIndices(DL, Off, ObjSize, 0);
         if (auto MD = hasMetadata(arg, "enzyme_truetype")) {
-          for (size_t i = 0; i < MD->getNumOperands(); i += 2) {
-            ConcreteType base(
-                llvm::cast<llvm::MDString>(MD->getOperand(i))->getString(),
-                MD->getContext());
-            auto offset =
-                llvm::cast<llvm::ConstantInt>(
-                    llvm::cast<llvm::ConstantAsMetadata>(MD->getOperand(i + 1))
-                        ->getValue())
-                    ->getSExtValue();
-            if (offset < Off || offset >= Off + ObjSize) {
-              continue;
-            }
-            subTT.insert({(int)(offset - Off)}, base);
-          }
+          auto TrueTT =
+              TypeTree::fromTrueTypeMD(MD, ObjSize, DL, Off, /*Slice*/ true);
+          for (auto &pair : TrueTT.getMapping())
+            subTT.insert(pair.first, pair.second);
         }
         subTT.CanonicalizeInPlace(ObjSize, DL);
       }

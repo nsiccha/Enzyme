@@ -297,8 +297,11 @@ collectMemoryOps(Value *Arg, const DataLayout &DL,
         // Casts don't change offset
         ToProcess.push_back({CI, CurrentOffset});
       } else if (auto *Call = dyn_cast<CallInst>(Usr)) {
-        // Callee and operand-bundle uses are not argument uses. In particular,
-        // querying a parameter attribute for the callee is out of bounds.
+        // Calling a pointer does not capture it.
+        if (Call->isCallee(&U))
+          continue;
+        // Operand-bundle uses are not argument uses. In particular, querying
+        // a parameter attribute for them is out of bounds.
         if (!Call->isArgOperand(&U))
           return false;
         unsigned ArgIdx = Call->getArgOperandNo(&U);

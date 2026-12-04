@@ -212,6 +212,7 @@ extern llvm::cl::opt<bool> EnzymeNonPower2Cache;
 /// Refuse, rather than warn about, a pointer to data of an enzyme_const
 /// argument for which static activity analysis has no derivative storage
 extern llvm::cl::opt<bool> EnzymeMixedActivityError;
+extern llvm::cl::opt<int> EnzymeMaxTapeFields;
 extern llvm::cl::opt<bool> EnzymeBlasCopy;
 extern llvm::cl::opt<bool> EnzymeLapackCopy;
 extern llvm::cl::opt<bool> EnzymeJuliaAddrLoad;
@@ -249,6 +250,12 @@ llvm::Value *CreateReAllocation(llvm::IRBuilder<> &B, llvm::Value *prev,
                                 bool ZeroMem = false);
 
 llvm::PointerType *getDefaultAnonymousTapeType(llvm::LLVMContext &C);
+
+/// Whether a tape of type \p T has more scalar fields than
+/// -enzyme-max-tape-fields allows to be returned by value. Such a tape is kept
+/// in heap memory and passed around by pointer, since code generation cannot
+/// lower aggregates with very many fields. Disabled by default.
+bool isLargeTapeType(llvm::Type *T);
 
 class GradientUtils;
 extern llvm::StringMap<std::function<llvm::Value *(
@@ -454,6 +461,15 @@ llvm::Value *EmitNoDerivativeError(const std::string &message,
 bool EmitNoDerivativeError(const std::string &message, llvm::Value *todiff,
                            RequestContext &ctx);
 
+/// Report that a type needed to differentiate could not be deduced. val is
+/// the value whose type is unknown, which need not be an instruction (e.g. an
+/// argument), and Loc is where to report the error, in the function of val if
+/// it is an instruction and the one gutils is differentiating otherwise.
+void EmitNoTypeError(const std::string &, llvm::Value &val,
+                     const llvm::DebugLoc &Loc, GradientUtils *gutils,
+                     llvm::IRBuilder<> &B);
+
+/// As above, reported at the location of inst.
 void EmitNoTypeError(const std::string &, llvm::Instruction &inst,
                      GradientUtils *gutils, llvm::IRBuilder<> &B);
 
@@ -954,9 +970,6 @@ std::optional<BlasInfo> extractBLAS(llvm::StringRef in);
 #else
 llvm::Optional<BlasInfo> extractBLAS(llvm::StringRef in);
 #endif
-
-std::vector<std::tuple<llvm::Type *, size_t, size_t>>
-parseTrueType(const llvm::MDNode *, DerivativeMode, bool const_src);
 
 /// Restrict an `enzyme_truetype` annotation describing a memory region to the
 /// byte range [start, start + length), rebasing its offsets to that range.
@@ -2788,11 +2801,11 @@ llvm::Value *to_blas_fp_callconv(llvm::IRBuilder<> &B, llvm::Value *V,
                                  llvm::IRBuilder<> &entryBuilder,
                                  llvm::Twine const & = "");
 
-/// The BLAS scalar `val` in the type `fpType` of a BLAS routine. A complex
-/// routine's scalar is a two-element vector holding the real and the imaginary
-/// part, so a real constant is (val, 0), never the splat (val, val), which
-/// would be val + val * im.
-llvm::Constant *blasFPConstant(llvm::Type *fpType, double val);
+/// Create the BLAS floating-point constant `val` of type `fpType`. Complex
+/// BLAS types are represented as `<2 x fp>` vectors holding `{re, im}`, for
+/// which `ConstantFP::get` would splat `val` into both lanes and produce
+/// `val + val*im`. Here the real lane holds `val` and the imaginary lane zero.
+llvm::Constant *getBlasFPConstant(llvm::Type *fpType, double val);
 
 llvm::Value *get_cached_mat_width(llvm::IRBuilder<> &B,
                                   llvm::ArrayRef<llvm::Value *> trans,

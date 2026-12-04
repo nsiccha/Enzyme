@@ -133,6 +133,11 @@ llvm::cl::opt<bool> EnzymeMixedActivityError(
     cl::desc("Refuse, rather than warn about, a pointer to data of an "
              "enzyme_const argument for which static activity analysis has "
              "no derivative storage"));
+llvm::cl::opt<int> EnzymeMaxTapeFields(
+    "enzyme-max-tape-fields", cl::init(-1), cl::Hidden,
+    cl::desc("Keep a subcall tape with more scalar fields than this in heap "
+             "memory and pass it by pointer, instead of returning it by value "
+             "(-1: never)"));
 }
 
 #define addAttribute addAttributeAtIndex
@@ -659,6 +664,42 @@ llvm::PointerType *getDefaultAnonymousTapeType(llvm::LLVMContext &C) {
   if (EnzymeDefaultTapeType)
     return cast<PointerType>(unwrap(EnzymeDefaultTapeType(wrap(&C))));
   return getInt8PtrTy(C);
+}
+
+/// Number of scalar fields in \p T, saturating at \p Limit.
+static uint64_t countScalarFields(Type *T, uint64_t Limit) {
+  if (auto ST = dyn_cast<StructType>(T)) {
+    uint64_t N = 0;
+    for (auto E : ST->elements()) {
+      N += countScalarFields(E, Limit);
+      if (N >= Limit)
+        return Limit;
+    }
+    return N;
+  }
+  uint64_t Count = 0;
+  Type *Elem = nullptr;
+  if (auto AT = dyn_cast<ArrayType>(T)) {
+    Count = AT->getNumElements();
+    Elem = AT->getElementType();
+  } else if (auto VT = dyn_cast<FixedVectorType>(T)) {
+    Count = VT->getNumElements();
+    Elem = VT->getElementType();
+  } else {
+    return 1;
+  }
+  uint64_t PerElem = countScalarFields(Elem, Limit);
+  if (PerElem == 0)
+    return 0;
+  // Both factors are at most Limit here, so the product cannot overflow.
+  return std::min(std::min(Count, Limit) * PerElem, Limit);
+}
+
+bool isLargeTapeType(Type *T) {
+  if (EnzymeMaxTapeFields < 0)
+    return false;
+  uint64_t Max = EnzymeMaxTapeFields;
+  return countScalarFields(T, Max + 1) > Max;
 }
 
 Function *getOrInsertExponentialAllocator(Module &M, Function *newFunc,
@@ -1314,18 +1355,6 @@ Type *BlasInfo::fpType(LLVMContext &ctx, bool to_scalar) const {
 bool BlasInfo::isComplex() const {
   return floatType == "c" || floatType == "C" || floatType == "z" ||
          floatType == "Z";
-}
-
-Constant *blasFPConstant(Type *fpType, double val) {
-  if (auto VT = dyn_cast<FixedVectorType>(fpType)) {
-    // A complex BLAS scalar: (re, im). Only the real part carries the value.
-    assert(VT->getNumElements() == 2);
-    auto elTy = VT->getElementType();
-    Constant *parts[2] = {ConstantFP::get(elTy, val),
-                          ConstantFP::get(elTy, 0.0)};
-    return ConstantVector::get(parts);
-  }
-  return ConstantFP::get(fpType, val);
 }
 
 IntegerType *BlasInfo::intType(LLVMContext &ctx) const {
@@ -5171,6 +5200,16 @@ llvm::Value *to_blas_callconv(IRBuilder<> &B, llvm::Value *V, bool byRef,
 
   return allocV;
 }
+llvm::Constant *getBlasFPConstant(llvm::Type *fpType, double val) {
+  if (auto VT = dyn_cast<FixedVectorType>(fpType)) {
+    assert(VT->getNumElements() == 2 && "complex BLAS type must be <2 x fp>");
+    auto eltTy = VT->getElementType();
+    return ConstantVector::get(
+        {ConstantFP::get(eltTy, val), ConstantFP::get(eltTy, 0.0)});
+  }
+  return ConstantFP::get(fpType, val);
+}
+
 llvm::Value *to_blas_fp_callconv(IRBuilder<> &B, llvm::Value *V, bool byRef,
                                  Type *fpTy, IRBuilder<> &entryBuilder,
                                  llvm::Twine const &name) {
@@ -5774,21 +5813,25 @@ bool EmitNoDerivativeError(const std::string &message, Value *todiff,
   return false;
 }
 
-void EmitNoTypeError(const std::string &message, llvm::Instruction &inst,
-                     GradientUtils *gutils, llvm::IRBuilder<> &Builder2) {
+void EmitNoTypeError(const std::string &message, llvm::Value &val,
+                     const llvm::DebugLoc &Loc, GradientUtils *gutils,
+                     llvm::IRBuilder<> &Builder2) {
+  auto inst = dyn_cast<Instruction>(&val);
+  Function *F = inst ? inst->getParent()->getParent() : gutils->oldFunc;
   if (CustomErrorHandler) {
     LLVMBuilderRef BR = startCallbackBuilder(Builder2);
-    CustomErrorHandler(message.c_str(), wrap(&inst), ErrorType::NoType,
+    CustomErrorHandler(message.c_str(), wrap(&val), ErrorType::NoType,
                        gutils->TR.analyzer, nullptr, BR);
     finishCallbackBuilder(BR, Builder2);
   } else if (EnzymeRuntimeError) {
-    auto &M = *inst.getParent()->getParent()->getParent();
+    auto &M = *F->getParent();
     FunctionType *FT = FunctionType::get(Type::getInt32Ty(M.getContext()),
                                          {getInt8PtrTy(M.getContext())}, false);
     std::string str;
     raw_string_ostream ss(str);
     ss << message << "\n";
-    emit_backtrace(&inst, ss);
+    if (inst)
+      emit_backtrace(inst, ss);
     auto msg = getString(M, ss.str());
     auto PutsF = M.getOrInsertFunction("puts", FT);
     Builder2.CreateCall(PutsF, msg);
@@ -5802,16 +5845,21 @@ void EmitNoTypeError(const std::string &message, llvm::Instruction &inst,
                         ConstantInt::get(Type::getInt32Ty(M.getContext()), 1));
   } else {
     // Without a custom handler, append the function and its type analysis.
-    // (A custom handler is given the analyzer and the instruction and can
-    // produce these itself, if and as much as it wants.)
+    // (A custom handler is given the analyzer and the value and can produce
+    // these itself, if and as much as it wants.)
     std::string str;
     raw_string_ostream ss(str);
     ss << message << "\n";
-    ss << "fn: " << *inst.getParent()->getParent() << "\n";
+    ss << "fn: " << *F << "\n";
     if (gutils)
       gutils->TR.dump(ss);
-    EmitFailure("CannotDeduceType", inst.getDebugLoc(), &inst, ss.str());
+    EmitFailure("CannotDeduceType", Loc, F, ss.str());
   }
+}
+
+void EmitNoTypeError(const std::string &message, llvm::Instruction &inst,
+                     GradientUtils *gutils, llvm::IRBuilder<> &Builder2) {
+  EmitNoTypeError(message, inst, inst.getDebugLoc(), gutils, Builder2);
 }
 
 llvm::MDNode *sliceTrueType(const llvm::MDNode *md, size_t start,
@@ -5847,69 +5895,6 @@ llvm::MDNode *sliceTrueType(const llvm::MDNode *md, size_t start,
   if (out.empty())
     return nullptr;
   return llvm::MDNode::get(md->getContext(), out);
-}
-
-std::vector<std::tuple<llvm::Type *, size_t, size_t>>
-parseTrueType(const llvm::MDNode *md, DerivativeMode Mode, bool const_src) {
-  std::vector<std::pair<ConcreteType, size_t>> parsed;
-  for (size_t i = 0; i < md->getNumOperands(); i += 2) {
-    ConcreteType base(
-        llvm::cast<llvm::MDString>(md->getOperand(i))->getString(),
-        md->getContext());
-    auto size = llvm::cast<llvm::ConstantInt>(
-                    llvm::cast<llvm::ConstantAsMetadata>(md->getOperand(i + 1))
-                        ->getValue())
-                    ->getSExtValue();
-    parsed.emplace_back(base, size);
-  }
-
-  std::vector<std::tuple<llvm::Type *, size_t, size_t>> toIterate;
-  size_t idx = 0;
-  while (idx < parsed.size()) {
-
-    auto dt = parsed[idx].first;
-    size_t start = parsed[idx].second;
-    size_t end = 0x0fffffff;
-    for (idx = idx + 1; idx < parsed.size(); ++idx) {
-      bool Legal = true;
-      auto tmp = dt;
-      auto next = parsed[idx].first;
-      tmp.checkedOrIn(next, /*PointerIntSame*/ true, Legal);
-      // Prevent fusion of {Anything, Float} since anything is an int rule
-      // but float requires zeroing.
-      if ((dt == BaseType::Anything &&
-           (next != BaseType::Anything && next.isKnown())) ||
-          (next == BaseType::Anything &&
-           (dt != BaseType::Anything && dt.isKnown())))
-        Legal = false;
-      if (!Legal) {
-        if (Mode == DerivativeMode::ForwardMode ||
-            Mode == DerivativeMode::ForwardModeError) {
-          // if both are floats (of any type), forward mode is the same.
-          //   + [potentially zero if const, otherwise copy]
-          // if both are int/pointer (of any type), also the same
-          //   + copy
-          // if known non-constant, also the same
-          //   + copy
-          if ((parsed[idx].first.isFloat() == nullptr) ==
-              (parsed[idx - 1].first.isFloat() == nullptr)) {
-            Legal = true;
-          }
-          if (const_src) {
-            Legal = true;
-          }
-        }
-        if (!Legal) {
-          end = parsed[idx].second;
-          break;
-        }
-      } else
-        dt = tmp;
-    }
-    assert(dt.isKnown());
-    toIterate.emplace_back(dt.isFloat(), start, end - start);
-  }
-  return toIterate;
 }
 
 void dumpModule(llvm::Module *mod) { llvm::errs() << *mod << "\n"; }
