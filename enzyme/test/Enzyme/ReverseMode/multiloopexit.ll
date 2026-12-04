@@ -1,5 +1,7 @@
-; RUN: if [ %llvmver -lt 16 ]; then %opt < %s %loadEnzyme -enzyme-preopt=false -enzyme -S | FileCheck %s; fi
-; RUN: %opt < %s %newLoadEnzyme -enzyme-preopt=false -passes="enzyme" -S | FileCheck %s
+; Keep this test's original cache-growth layout; unbounded-cache-start.ll
+; and unbounded-cache-start-split.ll exercise the new default and growth.
+; RUN: if [ %llvmver -lt 16 ]; then %opt < %s %loadEnzyme -enzyme-unbounded-cache-initial-iterations=0 -enzyme-preopt=false -enzyme -S | FileCheck %s; fi
+; RUN: %opt < %s %newLoadEnzyme -enzyme-unbounded-cache-initial-iterations=0 -enzyme-preopt=false -passes="enzyme" -S | FileCheck %s
 
 declare i1 @end()
 

@@ -1,6 +1,8 @@
-; RUN: if [ %llvmver -lt 16 ]; then %opt < %s %OPloadEnzyme -mtriple=amdgcn-amd-amdhsa -enzyme-preopt=false -enzyme -mem2reg -instsimplify -S | FileCheck %s --implicit-check-not=@realloc; fi
-; RUN: %opt < %s %OPnewLoadEnzyme -mtriple=amdgcn-amd-amdhsa -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify),verify" -S | FileCheck %s --implicit-check-not=@realloc
-; RUN: %opt < %s %OPnewLoadEnzyme -mtriple=amdgcn-amd-amdhsa -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify),verify" -S | sed '/^target triple/d;/^target datalayout/d' | %lli -
+; Keep this test's original cache-growth layout; unbounded-cache-start.ll
+; and unbounded-cache-start-split.ll exercise the new default and growth.
+; RUN: if [ %llvmver -lt 16 ]; then %opt < %s %OPloadEnzyme -enzyme-unbounded-cache-initial-iterations=0 -mtriple=amdgcn-amd-amdhsa -enzyme-preopt=false -enzyme -mem2reg -instsimplify -S | FileCheck %s --implicit-check-not=@realloc; fi
+; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-unbounded-cache-initial-iterations=0 -mtriple=amdgcn-amd-amdhsa -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify),verify" -S | FileCheck %s --implicit-check-not=@realloc
+; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-unbounded-cache-initial-iterations=0 -mtriple=amdgcn-amd-amdhsa -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify),verify" -S | sed '/^target triple/d;/^target datalayout/d' | %lli -
 
 ; AMDGPU device code has no realloc: the cache of a loop whose trip count is not
 ; known on entry grows by malloc and a copy, and frees the buffer it replaces.

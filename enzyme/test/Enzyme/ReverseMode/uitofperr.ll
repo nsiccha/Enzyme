@@ -1,5 +1,7 @@
-; RUN: if [ %llvmver -lt 16 ]; then %opt < %s %loadEnzyme -enzyme-preopt=false -enzyme -mem2reg -sroa -simplifycfg -instsimplify -early-cse -correlated-propagation -adce -S | FileCheck %s; fi
-; RUN: %opt < %s %newLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,sroa,%simplifycfg,instsimplify,early-cse,correlated-propagation,adce)" -S | FileCheck %s
+; Keep this test's original cache-growth layout; unbounded-cache-start.ll
+; and unbounded-cache-start-split.ll exercise the new default and growth.
+; RUN: if [ %llvmver -lt 16 ]; then %opt < %s %loadEnzyme -enzyme-unbounded-cache-initial-iterations=0 -enzyme-preopt=false -enzyme -mem2reg -sroa -simplifycfg -instsimplify -early-cse -correlated-propagation -adce -S | FileCheck %s; fi
+; RUN: %opt < %s %newLoadEnzyme -enzyme-unbounded-cache-initial-iterations=0 -enzyme-preopt=false -passes="enzyme,function(mem2reg,sroa,%simplifycfg,instsimplify,early-cse,correlated-propagation,adce)" -S | FileCheck %s
 
 %"class.std::ios_base::Init" = type { i8 }
 %struct._IO_FILE = type { i32, i8*, i8*, i8*, i8*, i8*, i8*, i8*, i8*, i8*, i8*, i8*, %struct._IO_marker*, %struct._IO_FILE*, i32, i32, i64, i16, i8, [1 x i8], i8*, i64, i8*, i8*, i8*, i8*, i64, i32, [20 x i8] }

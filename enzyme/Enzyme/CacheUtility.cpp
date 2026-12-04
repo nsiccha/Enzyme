@@ -102,6 +102,13 @@ llvm::cl::opt<int> EnzymeReserveDynamicCacheBytes(
     cl::desc("The most bytes -enzyme-reserve-dynamic-caches reserves per "
              "buffer each time a loop is entered"));
 
+llvm::cl::opt<int> EnzymeUnboundedCacheInitialIterations(
+    "enzyme-unbounded-cache-initial-iterations", cl::init(16), cl::Hidden,
+    cl::desc("Initial iterations reserved by standalone caches of a loop "
+             "with no computable exit bound, limited by "
+             "-enzyme-reserve-dynamic-cache-bytes; at most two keeps the "
+             "original allocation on the first iteration"));
+
 llvm::cl::opt<bool> EnzymePackedReverseEntry(
     "enzyme-packed-reverse-entry", cl::init(true), cl::Hidden,
     cl::desc("In the reverse pass, read where a packed cache's entry starts, "
@@ -2231,15 +2238,19 @@ AllocaInst *CacheUtility::createCacheForScope(LimitContext ctx, Type *T,
         // allocate a power of two of iterations that covers them where the
         // loop is entered instead, at least two and at most what fits in
         // -enzyme-reserve-dynamic-cache-bytes, and let the allocator grow
-        // only past it: its thresholds carry on from that capacity.
+        // only past it: its thresholds carry on from that capacity. With no
+        // exit bound, use the configured small initial capacity instead.
         Value *reserved = nullptr;
         // The bound is shared by the caches of its loop: expand it before
         // recording this cache's instructions, which a removal erases.
-        Value *bound = EnzymeReserveDynamicCaches
-                           ? getEntryBound(containedloops.back().first.header)
-                           : nullptr;
+        Value *bound =
+            (EnzymeReserveDynamicCaches ||
+             EnzymeUnboundedCacheInitialIterations > 2)
+                ? getEntryBound(containedloops.back().first.header)
+                : nullptr;
         auto before = previousInstruction(allocationBuilder);
-        if (bound) {
+        if ((bound && EnzymeReserveDynamicCaches) ||
+            (!bound && EnzymeUnboundedCacheInitialIterations > 2)) {
           auto &AB = allocationBuilder;
           auto i64 = AB.getInt64Ty();
           Value *bytes =
@@ -2250,10 +2261,17 @@ AllocaInst *CacheUtility::createCacheForScope(LimitContext ctx, Type *T,
               Intrinsic::umax,
               AB.CreateUDiv(AB.getInt64(entryReservationBytes()), bytes),
               AB.getInt64(2));
-          Value *need = AB.CreateNUWAdd(
-              AB.CreateBinaryIntrinsic(Intrinsic::umin,
-                                       AB.CreateZExtOrTrunc(bound, i64), fit),
-              AB.getInt64(1));
+          // Unbounded convergence loops cannot use their exit count, but
+          // a small initial allocation can avoid their first growth steps.
+          // Bounded loops keep their existing reservation policy, even when
+          // that policy is disabled for a comparison.
+          Value *need = bound
+                            ? AB.CreateNUWAdd(
+                                  AB.CreateBinaryIntrinsic(
+                                      Intrinsic::umin,
+                                      AB.CreateZExtOrTrunc(bound, i64), fit),
+                                  AB.getInt64(1))
+                            : AB.getInt64(EnzymeUnboundedCacheInitialIterations);
           need =
               AB.CreateBinaryIntrinsic(Intrinsic::umax, need, AB.getInt64(2));
           auto ctlz = getIntrinsicDeclaration(newFunc->getParent(),

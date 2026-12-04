@@ -1,6 +1,8 @@
-; RUN: if [ %llvmver -lt 16 ]; then %opt < %s %OPloadEnzyme -mtriple=nvptx64-nvidia-cuda -enzyme-preopt=false -enzyme -mem2reg -instsimplify -S | FileCheck %s; fi
-; RUN: %opt < %s %OPnewLoadEnzyme -mtriple=nvptx64-nvidia-cuda -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify),verify" -S | FileCheck %s
-; RUN: %opt < %s %OPnewLoadEnzyme -mtriple=nvptx64-nvidia-cuda -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify),verify" -S | sed '/^target triple/d' | %lli -
+; Keep this test's original cache-growth layout; unbounded-cache-start.ll
+; and unbounded-cache-start-split.ll exercise the new default and growth.
+; RUN: if [ %llvmver -lt 16 ]; then %opt < %s %OPloadEnzyme -enzyme-unbounded-cache-initial-iterations=0 -mtriple=nvptx64-nvidia-cuda -enzyme-preopt=false -enzyme -mem2reg -instsimplify -S | FileCheck %s; fi
+; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-unbounded-cache-initial-iterations=0 -mtriple=nvptx64-nvidia-cuda -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify),verify" -S | FileCheck %s
+; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-unbounded-cache-initial-iterations=0 -mtriple=nvptx64-nvidia-cuda -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify),verify" -S | sed '/^target triple/d' | %lli -
 
 ; Regression test for https://github.com/EnzymeAD/Enzyme/issues/3219:
 ; on NVPTX targets, exponential cache growth allocates a replacement buffer and

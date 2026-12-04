@@ -1,4 +1,5 @@
-; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme,verify" -S | FileCheck %s
+; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-unbounded-cache-initial-iterations=0 -passes="enzyme,verify" -S | FileCheck %s
+; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefix=START
 ; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme,verify" -S | %lli -
 ; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-reserve-dynamic-caches=false -passes="enzyme,verify" -S | %lli -
 
@@ -8,6 +9,10 @@
 ; the inner loop's iteration counts. It keeps the loop test's value (%last)
 ; from the tape but neither %n nor %box, and must not ask for them to reserve
 ; that cache: this stopped with "Illegal replace ficticious phi".
+; That cache grows as it does for a loop without a bound. By default it starts
+; with -enzyme-unbounded-cache-initial-iterations, a constant: sixteen
+; eight-byte counts (START). The first run turns that start off, so no
+; allocation made where the loop is entered remains in the reverse pass.
 
 declare { ptr, i32 } @__enzyme_augmentfwd(ptr, ...)
 declare void @__enzyme_reverse(ptr, ...)
@@ -76,6 +81,16 @@ error:
 ; CHECK-NOT: entrycache
 ; CHECK-NOT: load i64, ptr %box
 ; CHECK: ret void
+
+; START-LABEL: define internal void @diffef(
+; START-NOT: @acquire
+; START-NOT: @box
+; START-NOT: load i64, ptr %box
+; START: call noalias nonnull ptr @malloc(i64 128)
+; START-NOT: @acquire
+; START-NOT: @box
+; START-NOT: load i64, ptr %box
+; START: ret void
 
 define i32 @test(ptr %x, ptr %dx, double %limit, ptr %out, ptr %dout) {
   %aug = call { ptr, i32 } (ptr, ...) @__enzyme_augmentfwd(ptr @f, metadata !"enzyme_allocated", i64 -1, metadata !"enzyme_dup", ptr %x, ptr %dx, metadata !"enzyme_const", double %limit, metadata !"enzyme_dup", ptr %out, ptr %dout)
