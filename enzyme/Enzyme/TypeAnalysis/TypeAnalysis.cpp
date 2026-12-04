@@ -1332,8 +1332,6 @@ void TypeAnalyzer::updateAnalysis(Value *Val, TypeTree Data, Value *Origin) {
       getConstantAnalysis(cast<Constant>(Val), *this, analysis);
   }
 
-  TypeTree prev = analysis[Val];
-
   auto &DL = fntypeinfo.Function->getParent()->getDataLayout();
   auto RegSize = (DL.getTypeSizeInBits(Val->getType()) + 7) / 8;
   Data.CanonicalizeInPlace(RegSize, DL);
@@ -1355,8 +1353,15 @@ void TypeAnalyzer::updateAnalysis(Value *Val, TypeTree Data, Value *Origin) {
     }
   }
 
+  // Most updates add nothing. The previous tree is only needed to report an
+  // update that does, or fails, so do not copy a large record for the others.
+  TypeTree &Current = analysis[Val];
+  bool Contained = Current.contains(Data);
+  TypeTree prev;
+  if (!Contained || EnzymePrintType)
+    prev = Current;
   bool Changed =
-      analysis[Val].checkedOrIn(Data, /*PointerIntSame*/ false, LegalOr);
+      !Contained && Current.checkedOrIn(Data, /*PointerIntSame*/ false, LegalOr);
 
   // Print the update being made, if requested
   if (EnzymePrintType) {
@@ -2210,8 +2215,7 @@ void TypeAnalyzer::visitStoreInst(StoreInst &I) {
     // Anything
     updateAnalysis(I.getValueOperand(),
                    getAnalysis(I.getPointerOperand())
-                       .PurgeAnything()
-                       .Lookup(StoreSize, DL),
+                       .Lookup(StoreSize, DL, /*skipAnything*/ true),
                    &I);
   }
 }
@@ -2294,7 +2298,9 @@ void TypeAnalyzer::visitGEPOperator(GEPOperator &gep) {
 
   auto &DL = fntypeinfo.Function->getParent()->getDataLayout();
 
-  auto pointerAnalysis = getAnalysis(gep.getPointerOperand());
+  // Not copied: only updated by the update of the pointer operand below, after
+  // its last use.
+  const TypeTree &pointerAnalysis = getAnalysis(gep.getPointerOperand());
 
   // If we know that the pointer operand is indeed a pointer, then the indicies
   // must be integers Note that we can't do this if we don't know the pointer
@@ -2348,41 +2354,8 @@ void TypeAnalyzer::visitGEPOperator(GEPOperator &gep) {
   if (!pointerPropagate)
     return;
 
-  if (direction & DOWN) {
-    bool legal = true;
-    auto keepMinus = pointerAnalysis.KeepMinusOne(legal);
-    if (!legal) {
-      if (CustomErrorHandler)
-        CustomErrorHandler("Could not keep minus one", wrap(&gep),
-                           ErrorType::IllegalTypeAnalysis, this, nullptr,
-                           nullptr);
-      else {
-        dump();
-        llvm::errs() << " could not perform minus one for gep'd: " << gep
-                     << "\n";
-      }
-    }
-    updateAnalysis(&gep, keepMinus, &gep);
-    // Don't propagate pointer type when the input pointer is null
-    if (!isa<ConstantPointerNull>(gep.getPointerOperand())) {
-      updateAnalysis(&gep, TypeTree(pointerAnalysis.Inner0()).Only(-1, inst),
-                     &gep);
-    }
-  }
-  if (direction & UP)
-    updateAnalysis(gep.getPointerOperand(),
-                   TypeTree(getAnalysis(&gep).Inner0()).Only(-1, inst), &gep);
-
-  TypeTree upTree;
-  TypeTree downTree;
-
-  TypeTree gepData0;
-  TypeTree pointerData0;
-  if (direction & UP)
-    gepData0 = getAnalysis(&gep).Data0();
-  if (direction & DOWN)
-    pointerData0 = pointerAnalysis.Data0();
-
+  // Find the offsets first: they decide which part of the record is needed.
+  bool knownOffsets = true;
   auto BitWidth = DL.getIndexSizeInBits(gep.getPointerAddressSpace());
 
   APInt constOffset(BitWidth, 0);
@@ -2431,8 +2404,10 @@ void TypeAnalyzer::visitGEPOperator(GEPOperator &gep) {
         continue;
       vset.insert(i);
     }
-    if (vset.size() == 0)
-      return;
+    if (vset.size() == 0) {
+      knownOffsets = false;
+      break;
+    }
 
     // If seen the same variable before with > 1 option, we will accidentally
     // do an offset for [option1, option2] * oldOffset + [option1, option2] *
@@ -2444,7 +2419,9 @@ void TypeAnalyzer::visitGEPOperator(GEPOperator &gep) {
       SmallPtrSet<PHINode *, 1> seen;
       for (auto loopInd : findLoopIndices(pair.first, LI, DT, seen))
         if (previousLoopInductionHeaders.count(loopInd))
-          return;
+          knownOffsets = false;
+      if (!knownOffsets)
+        break;
     }
     idnext.push_back(vset);
   }
@@ -2452,10 +2429,10 @@ void TypeAnalyzer::visitGEPOperator(GEPOperator &gep) {
   // Stores pair ([whether first offset is zero], offset)
   std::vector<std::pair<bool, int>> offsets;
   Value *firstIdx = *gep.idx_begin();
-  if (VariableOffsets.size() == 0) {
+  if (knownOffsets && VariableOffsets.size() == 0) {
     bool firstIsZero = cast<ConstantInt>(firstIdx)->getLimitedValue() == 0;
     offsets.emplace_back(firstIsZero, (int)constOffset.getLimitedValue());
-  } else {
+  } else if (knownOffsets) {
     bool firstIsZero = false;
     if (auto CI = dyn_cast<ConstantInt>(firstIdx))
       firstIsZero = CI->getLimitedValue() == 0;
@@ -2469,6 +2446,50 @@ void TypeAnalyzer::visitGEPOperator(GEPOperator &gep) {
       offsets.emplace_back(firstIsZero, (int)nextOffset.getLimitedValue());
     }
   }
+
+  if (direction & DOWN) {
+    bool legal = true;
+    auto keepMinus = pointerAnalysis.KeepMinusOne(legal);
+    if (!legal) {
+      if (CustomErrorHandler)
+        CustomErrorHandler("Could not keep minus one", wrap(&gep),
+                           ErrorType::IllegalTypeAnalysis, this, nullptr,
+                           nullptr);
+      else {
+        dump();
+        llvm::errs() << " could not perform minus one for gep'd: " << gep
+                     << "\n";
+      }
+    }
+    updateAnalysis(&gep, std::move(keepMinus), &gep);
+    // Don't propagate pointer type when the input pointer is null
+    if (!isa<ConstantPointerNull>(gep.getPointerOperand())) {
+      updateAnalysis(&gep, TypeTree(pointerAnalysis.Inner0()).Only(-1, inst),
+                     &gep);
+    }
+  }
+  TypeTree upTree;
+  TypeTree downTree;
+
+  TypeTree gepData0;
+  TypeTree pointerData0;
+  if (knownOffsets && (direction & DOWN)) {
+    if (offsets.size() == 1) {
+      int off = offsets[0].second;
+      int maxSize = -1;
+      if (offsets[0].first && gep.getNumIndices() > 1)
+        maxSize = DL.getTypeAllocSizeInBits(gep.getResultElementType()) / 8;
+      pointerData0 = pointerAnalysis.Data0InRange(off, maxSize);
+    } else
+      pointerData0 = pointerAnalysis.Data0();
+  }
+  if (direction & UP)
+    updateAnalysis(gep.getPointerOperand(),
+                   TypeTree(getAnalysis(&gep).Inner0()).Only(-1, inst), &gep);
+  if (!knownOffsets)
+    return;
+  if (direction & UP)
+    gepData0 = getAnalysis(&gep).Data0();
 
   bool seenIdx = false;
 
@@ -3298,7 +3319,8 @@ void TypeAnalyzer::visitAtomicCmpXchgInst(llvm::AtomicCmpXchgInst &I) {
     }
 
     TypeTree PointeeType =
-        getAnalysis(PointerOperand).PurgeAnything().Lookup(ValueSize, Layout);
+        getAnalysis(PointerOperand)
+            .Lookup(ValueSize, Layout, /*skipAnything*/ true);
     updateAnalysis(CompareOperand, PointeeType, &I);
     updateAnalysis(NewValueOperand, PointeeType, &I);
     if (!SkipNewValueConstant)
@@ -6253,7 +6275,7 @@ void TypeAnalyzer::visitCallBase(CallBase &call) {
         ptr |= purged;
         updateAnalysis(PtrOp, ptr.Only(-1, &call), &call);
         updateAnalysis(ValOp,
-                       getAnalysis(PtrOp).PurgeAnything().Lookup(StoreSize, DL),
+                       getAnalysis(PtrOp).Lookup(StoreSize, DL, /*skipAnything*/ true),
                        &call);
       } else {
         updateAnalysis(PtrOp, TypeTree(BaseType::Pointer).Only(-1, &call),

@@ -122,6 +122,62 @@ private:
   // pointer shifts must never increase this bound (a loop could do so forever).
   int maxOffset = Traits::maxOffset();
 
+  // Advance past every key with this prefix, without overflowing an offset.
+  static bool advancePrefix(std::vector<int> &Prefix) {
+    while (!Prefix.empty()) {
+      if (Prefix.back() != std::numeric_limits<int>::max()) {
+        ++Prefix.back();
+        return true;
+      }
+      Prefix.pop_back();
+    }
+    return false;
+  }
+
+  // Only equal offsets or wildcards can make two entries comparable. Jump
+  // over incompatible prefixes in the ordered map instead of visiting every
+  // field of a large record for each insertion. Return entries in map order;
+  // the caller still decides which wildcard entry is more general.
+  // This is the comparable-prefix pruning of EnzymeAD/Enzyme#3682 expressed
+  // as an iterator, leaving the insertion rules and offset limits unchanged.
+  typename ConcreteTypeMapType::iterator
+  nextCompatible(typename ConcreteTypeMapType::iterator It,
+                 const std::vector<int> &Seq) {
+    while (It != mapping.end()) {
+      const auto &Key = It->first;
+      size_t I = 0;
+      size_t Common = std::min(Key.size(), Seq.size());
+      for (; I < Common; ++I)
+        if (Key[I] != Seq[I] && Key[I] != -1 && Seq[I] != -1)
+          break;
+      if (I != Common) {
+        std::vector<int> Seek(Key.begin(), Key.begin() + I + 1);
+        if (Key[I] < Seq[I] || Key[I] < -1) {
+          Seek.back() = Key[I] < Seq[I] ? Seq[I] : -1;
+          if (Key[I] < -1)
+            Seek.back() = std::min(Seek.back(), -1);
+        } else {
+          Seek.pop_back();
+          if (!advancePrefix(Seek))
+            return mapping.end();
+        }
+        It = mapping.lower_bound(Seek);
+        continue;
+      }
+      if (Key.size() == Seq.size())
+        return It;
+      if (Key.size() < Seq.size()) {
+        ++It;
+        continue;
+      }
+      std::vector<int> Seek(Key.begin(), Key.begin() + Seq.size());
+      if (!advancePrefix(Seek))
+        return mapping.end();
+      It = mapping.lower_bound(Seek);
+    }
+    return It;
+  }
+
   GenericTypeTree emptyWithOffsetLimit() const {
     GenericTypeTree result;
     result.maxOffset = maxOffset;
@@ -138,6 +194,8 @@ public:
   }
 
   GenericTypeTree() {}
+  GenericTypeTree(const GenericTypeTree &) = default;
+  GenericTypeTree(GenericTypeTree &&) = default;
   GenericTypeTree(ConcreteType dat) {
     if (dat != ConcreteType(BaseType::Unknown)) {
       mapping.insert(std::pair<const std::vector<int>, ConcreteType>({}, dat));
@@ -238,7 +296,7 @@ public:
 
   /// Lookup the underlying ConcreteType at a given offset sequence
   /// or Unknown if none exists
-  ConcreteType operator[](const std::vector<int> Seq) const {
+  ConcreteType operator[](const std::vector<int> &Seq) const {
     auto Found0 = mapping.find(Seq);
     if (Found0 != mapping.end())
       return Found0->second;
@@ -334,7 +392,11 @@ public:
     // Check if there is an existing match, e.g. [-1, -1, -1] and inserting
     // [-1, 8, -1]
     {
-      for (const auto &pair : llvm::make_early_inc_range(mapping)) {
+      for (auto It = nextCompatible(mapping.begin(), Seq);
+           It != mapping.end();) {
+        auto Current = It;
+        It = nextCompatible(std::next(It), Seq);
+        const auto &pair = *Current;
         if (pair.first.size() == SeqSize) {
           // Whether the the inserted val (e.g. [-1, 0] or [0, 0]) is at least
           // as general as the existing map val (e.g. [0, 0]).
@@ -550,8 +612,49 @@ public:
       Vec.push_back(Off);
       for (auto Val : pair.first)
         Vec.push_back(Val);
-      Result.mapping.insert(
-          std::pair<const std::vector<int>, ConcreteType>(Vec, pair.second));
+      Result.mapping.emplace_hint(Result.mapping.end(), std::move(Vec),
+                                  pair.second);
+    }
+    return Result;
+  }
+
+  /// Data0() restricted to what ShiftIndices(dl, offset, maxSize) can use
+  GenericTypeTree Data0InRange(int offset, int maxSize) const {
+    // Merging entries below offset 0 with those below -1 can depend on entries
+    // outside of the range, via the offset limit. Pointer operands are
+    // normally canonicalized to -1 and have none.
+    auto zero = mapping.lower_bound({0});
+    // ShiftIndices answers an empty range from the depth of the whole tree.
+    if (offset < 0 || maxSize == 0 ||
+        (zero != mapping.end() && zero->first[0] == 0))
+      return Data0();
+
+    GenericTypeTree Result = emptyWithOffsetLimit();
+    for (auto It = mapping.lower_bound({-1}); It != zero;) {
+      const auto &Key = It->first;
+      if (Key.size() > 1) {
+        int idx = Key[1];
+        if (idx < -1) {
+          It = mapping.lower_bound({-1, -1});
+          continue;
+        }
+        if (idx != -1 && idx < offset) {
+          It = mapping.lower_bound({-1, offset});
+          continue;
+        }
+        if (idx != -1 && maxSize != -1 && idx - offset >= maxSize)
+          break;
+      }
+      std::vector<int> next(Key.begin() + 1, Key.end());
+      for (size_t i = 0, Len = next.size(); i < Len; ++i) {
+        if (i == Result.minIndices.size())
+          Result.minIndices.push_back(next[i]);
+        else if (next[i] < Result.minIndices[i])
+          Result.minIndices[i] = next[i];
+      }
+      Result.mapping.emplace_hint(Result.mapping.end(), std::move(next),
+                                  It->second);
+      ++It;
     }
     return Result;
   }
@@ -568,14 +671,14 @@ public:
 
       if (pair.first[0] == -1) {
         std::vector<int> next(pair.first.begin() + 1, pair.first.end());
-        Result.mapping.insert(
-            std::pair<const std::vector<int>, ConcreteType>(next, pair.second));
         for (size_t i = 0, Len = next.size(); i < Len; ++i) {
           if (i == Result.minIndices.size())
             Result.minIndices.push_back(next[i]);
           else if (next[i] < Result.minIndices[i])
             Result.minIndices[i] = next[i];
         }
+        Result.mapping.emplace_hint(Result.mapping.end(), std::move(next),
+                                    pair.second);
       }
     }
     for (const auto &pair : mapping) {
@@ -636,34 +739,40 @@ public:
   }
 
   /// Select all submappings whose first index is in range [0, len) and remove
-  /// the first index. This is the inverse of the `Only` operation
-  GenericTypeTree Lookup(size_t len, const llvm::DataLayout &dl) const {
+  /// the first index. This is the inverse of the `Only` operation. With
+  /// `skipAnything`, as if called on PurgeAnything().
+  GenericTypeTree Lookup(size_t len, const llvm::DataLayout &dl,
+                         bool skipAnything = false) const {
 
     // Map of indices[1:] => ( End => possible Index[0] )
     std::map<std::vector<int>, std::map<ConcreteType, std::set<int>>> staging;
 
-    for (const auto &pair : mapping) {
-      assert(pair.first.size() != 0);
-
-      // Pointer is at offset 0 from this object
-      if (pair.first[0] != 0 && pair.first[0] != -1)
-        continue;
-
-      if (pair.first.size() == 1) {
-        assert(pair.second == ConcreteType(BaseType::Pointer) ||
-               pair.second == ConcreteType(BaseType::Anything));
-        continue;
-      }
-
-      if (pair.first[1] == -1) {
-      } else {
-        if ((size_t)pair.first[1] >= len)
+    // Pointer is at offset 0 from this object
+    for (int base : {-1, 0}) {
+      // Entries are sorted, so those past len end the search.
+      for (auto It = mapping.lower_bound({base});
+           It != mapping.end() && It->first[0] == base; ++It) {
+        const auto &pair = *It;
+        if (pair.first.size() == 1) {
+          assert(pair.second == ConcreteType(BaseType::Pointer) ||
+                 pair.second == ConcreteType(BaseType::Anything));
           continue;
+        }
+
+        if (pair.first[1] != -1) {
+          if (pair.first[1] >= 0 && (size_t)pair.first[1] >= len)
+            break;
+          if ((size_t)pair.first[1] >= len)
+            continue;
+        }
+
+        if (skipAnything && pair.second == ConcreteType(BaseType::Anything))
+          continue;
+
+        std::vector<int> next(pair.first.begin() + 2, pair.first.end());
+
+        staging[next][pair.second].insert(pair.first[1]);
       }
-
-      std::vector<int> next(pair.first.begin() + 2, pair.first.end());
-
-      staging[next][pair.second].insert(pair.first[1]);
     }
 
     GenericTypeTree Result = emptyWithOffsetLimit();
@@ -997,7 +1106,28 @@ public:
     // First compute the minimum 0th index to be kept.
     Result.minIndices.resize(minIndices.size(), INT_MAX);
 
-    for (const auto &pair : mapping) {
+    // Only entries at -1 or inside of the range matter. Find them in the sorted
+    // map instead of visiting every entry of a large record.
+    llvm::SmallVector<const typename ConcreteTypeMapType::value_type *, 16>
+        Entries;
+    if (offset < 0) {
+      for (const auto &pair : mapping)
+        Entries.push_back(&pair);
+    } else {
+      if (!mapping.empty() && mapping.begin()->first.empty())
+        Entries.push_back(&*mapping.begin());
+      auto It = mapping.lower_bound({-1});
+      for (; It != mapping.end() && It->first[0] == -1; ++It)
+        Entries.push_back(&*It);
+      for (It = mapping.lower_bound({offset}); It != mapping.end(); ++It) {
+        if (maxSize != -1 && It->first[0] - offset >= maxSize)
+          break;
+        Entries.push_back(&*It);
+      }
+    }
+
+    for (const auto *Entry : Entries) {
+      const auto &pair = *Entry;
       if (pair.first.size() == 0) {
         if (pair.second == BaseType::Pointer ||
             pair.second == BaseType::Anything) {
@@ -1056,7 +1186,8 @@ public:
     size_t maxInsertedDepth = 0;
 
     // Insert all
-    for (const auto &pair : mapping) {
+    for (const auto *Entry : Entries) {
+      const auto &pair = *Entry;
       if (pair.first.size() == 0)
         continue;
 
@@ -1109,14 +1240,16 @@ public:
 
       std::vector<int> next(pair.first);
       next[0] = next0;
-      Result.mapping.emplace(next, pair.second);
       if (next.size() > maxInsertedDepth)
         maxInsertedDepth = next.size();
+      Result.mapping.emplace_hint(Result.mapping.end(), std::move(next),
+                                  pair.second);
     }
 
     // Insert and expand the minus one, if needed
     if (maxSize != -1)
-      for (const auto &pair : mapping) {
+      for (const auto *Entry : Entries) {
+        const auto &pair = *Entry;
         if (pair.first.size() == 0)
           continue;
         if (pair.first[0] != -1)
@@ -1166,7 +1299,7 @@ public:
     for (const auto &pair : mapping) {
       if (pair.second == ConcreteType(BaseType::Anything))
         continue;
-      Result.mapping.insert(pair);
+      Result.mapping.insert(Result.mapping.end(), pair);
       for (size_t i = 0, Len = pair.first.size(); i < Len; ++i) {
         if (i == Result.minIndices.size())
           Result.minIndices.push_back(pair.first[i]);
@@ -1223,10 +1356,17 @@ public:
       return false;
     maxOffset = RHS.maxOffset;
     minIndices = RHS.minIndices;
-    mapping.clear();
-    for (const auto &elems : RHS.mapping) {
-      mapping.emplace(elems);
-    }
+    mapping = RHS.mapping;
+    return true;
+  }
+
+  /// Take over another TypeTree, returning if this was changed
+  bool operator=(GenericTypeTree &&RHS) {
+    if (*this == RHS)
+      return false;
+    maxOffset = RHS.maxOffset;
+    minIndices = std::move(RHS.minIndices);
+    mapping = std::move(RHS.mapping);
     return true;
   }
 
@@ -1260,7 +1400,11 @@ public:
       // Check if there is an existing match, e.g. [-1, -1, -1] and inserting
       // [-1, 8, -1]
       {
-        for (const auto &pair : llvm::make_early_inc_range(mapping)) {
+        for (auto It = nextCompatible(mapping.begin(), Seq);
+             It != mapping.end();) {
+          auto Current = It;
+          It = nextCompatible(std::next(It), Seq);
+          const auto &pair = *Current;
           if (pair.first.size() == SeqSize) {
             // Whether the the inserted val (e.g. [-1, 0] or [0, 0]) is at least
             // as general as the existing map val (e.g. [0, 0]).
@@ -1360,6 +1504,20 @@ public:
     bool Result = checkedOrIn(Seq, RHS, PointerIntSame, LegalOr);
     assert(LegalOr);
     return Result;
+  }
+
+  /// Whether a legal checkedOrIn of RHS would leave this unchanged
+  bool contains(const GenericTypeTree &RHS) const {
+    if (RHS.maxOffset > maxOffset)
+      return false;
+    for (const auto &pair : RHS.mapping) {
+      bool Legal = true;
+      ConcreteType CT = operator[](pair.first);
+      if (CT.checkedOrIn(pair.second, /*PointerIntSame*/ false, Legal) ||
+          !Legal)
+        return false;
+    }
+    return true;
   }
 
   /// Set this to the logical or of itself and RHS, returning whether this value
