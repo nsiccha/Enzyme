@@ -767,6 +767,21 @@ mlir::enzyme::finalizeCustomReverseRule(enzyme::CustomReverseRuleOp rule) {
                 rewriter, fwdrevmap);
   }
 
+  // Min-cut can hoist a push and pop of an enclosing value into the rule
+  // body. Such a value is available to both halves without a cache. Settle
+  // these pairs before callers capture the cache layout, not while lowering
+  // a rule whose calls already carry that layout.
+  Block *body = &rule.getBody().front();
+  for (enzyme::InitOp init : getCustomReverseRuleCacheInits(rule)) {
+    CacheInfo info(init.getResult());
+    if (info.pushOp->getBlock() != body || info.popOp->getBlock() != body)
+      continue;
+    info.popOp.getResult().replaceAllUsesWith(info.pushedValue());
+    info.pushOp.erase();
+    info.popOp.erase();
+    info.initOp.erase();
+  }
+
   rule->setAttr("enzyme.caches_final", UnitAttr::get(rule.getContext()));
   return success();
 }
