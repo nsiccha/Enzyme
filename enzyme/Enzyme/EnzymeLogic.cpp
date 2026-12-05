@@ -2632,6 +2632,113 @@ static bool customReverseReturnFits(const DataLayout &DL, Type *Found,
   return true;
 }
 
+/// How a custom reverse pass takes the tape its custom augmented forward pass
+/// returned. Written in C or C++, both passes use one struct type for the tape,
+/// and the C ABI returns it in one form and passes it in another, holding the
+/// same bytes in memory. x86-64 returns struct { double r[2]; } as
+/// { double, double } and passes it as two double parameters (Split), returns
+/// struct { double r[3]; } through an sret pointer, which the enzyme_augment
+/// path turns into a by-value %struct, and passes it as a byval pointer
+/// (Indirect); AArch64 and x86-64 Windows pass a struct too large for registers
+/// through a plain pointer to a copy (Indirect). Same: the parameter has the
+/// tape's type. Reinterpret: one parameter of another type, read from the
+/// tape's bytes. Invalid: the parameters would read bytes the tape does not
+/// have.
+enum class CustomTapeABI { Same, Reinterpret, Split, Indirect, Invalid };
+
+static CustomTapeABI customTapeABI(const DataLayout &DL, Function *Rev,
+                                   unsigned First, Type *Tape) {
+  auto FT = Rev->getFunctionType();
+  unsigned N = FT->getNumParams() - First;
+  if (N == 0 || !Tape->isSized())
+    return CustomTapeABI::Invalid;
+  uint64_t TapeBytes = (uint64_t)DL.getTypeStoreSize(Tape);
+  if (N == 1) {
+    Type *P = FT->getParamType(First);
+    if (P == Tape)
+      return CustomTapeABI::Same;
+    if (auto ByVal = Rev->getParamByValType(First))
+      return ByVal->isSized() &&
+                     (uint64_t)DL.getTypeStoreSize(ByVal) <= TapeBytes
+                 ? CustomTapeABI::Indirect
+                 : CustomTapeABI::Invalid;
+    // A pointer parameter cannot hold an aggregate of another size by value,
+    // so the ABI passes it through a pointer to a copy. One of pointer size
+    // ({ ptr }, an i64 on x86-64 Windows) keeps being reinterpreted.
+    if (P->isPointerTy() && !Tape->isPtrOrPtrVectorTy() &&
+        (Tape->isAggregateType() || Tape->isVectorTy()) &&
+        TapeBytes != (uint64_t)DL.getTypeStoreSize(P))
+      return CustomTapeABI::Indirect;
+    return CustomTapeABI::Reinterpret;
+  }
+  SmallVector<Type *, 4> Ps(FT->param_begin() + First, FT->param_end());
+  for (auto P : Ps)
+    if (!P->isSized() || !P->isFirstClassType())
+      return CustomTapeABI::Invalid;
+  auto ST = StructType::get(Tape->getContext(), Ps);
+  auto SL = DL.getStructLayout(ST);
+  uint64_t End = (uint64_t)SL->getElementOffset(N - 1) +
+                 (uint64_t)DL.getTypeStoreSize(Ps.back());
+  return End <= TapeBytes ? CustomTapeABI::Split : CustomTapeABI::Invalid;
+}
+
+/// Append to \p Args the parameters from \p First on of the custom reverse pass
+/// \p Rev that pass \p Tape as \p ABI says, building them with \p B.
+static void passCustomTape(IRBuilder<> &B, const DataLayout &DL,
+                           CustomTapeABI ABI, Value *Tape, Function *Rev,
+                           unsigned First, SmallVectorImpl<Value *> &Args) {
+  auto FT = Rev->getFunctionType();
+  Type *TapeTy = Tape->getType();
+  Type *P = FT->getParamType(First);
+  if (ABI == CustomTapeABI::Same) {
+    Args.push_back(Tape);
+    return;
+  }
+  if (ABI == CustomTapeABI::Reinterpret && TapeTy->isIntegerTy() &&
+      P->isIntegerTy()) {
+    Args.push_back(B.CreateZExtOrTrunc(Tape, P));
+    return;
+  }
+  // Every other form reads the tape's bytes from memory. The buffer holds the
+  // tape and is aligned for every type read from it.
+  Type *Buf = TapeTy;
+  Align A = DL.getPrefTypeAlign(TapeTy);
+  StructType *ST = nullptr;
+  if (ABI == CustomTapeABI::Split) {
+    SmallVector<Type *, 4> Ps(FT->param_begin() + First, FT->param_end());
+    ST = StructType::get(Tape->getContext(), Ps);
+    A = std::max(A, DL.getABITypeAlign(ST));
+  } else if (ABI == CustomTapeABI::Indirect) {
+    A = std::max(A, Rev->getParamAlign(First).valueOrOne());
+    if (auto ByVal = Rev->getParamByValType(First))
+      A = std::max(A, DL.getABITypeAlign(ByVal));
+  } else {
+    A = std::max(A, DL.getABITypeAlign(P));
+    if (DL.getTypeAllocSize(P) > DL.getTypeAllocSize(TapeTy))
+      Buf = P;
+  }
+  auto AI = B.CreateAlloca(Buf);
+  AI->setAlignment(A);
+  B.CreateStore(Tape,
+                B.CreatePointerBitCastOrAddrSpaceCast(AI, getUnqual(TapeTy)));
+  switch (ABI) {
+  case CustomTapeABI::Split: {
+    auto SP = B.CreatePointerBitCastOrAddrSpaceCast(AI, getUnqual(ST));
+    for (unsigned i = 0; i < ST->getNumElements(); i++)
+      Args.push_back(
+          B.CreateLoad(ST->getElementType(i), B.CreateStructGEP(ST, SP, i)));
+    return;
+  }
+  case CustomTapeABI::Indirect:
+    Args.push_back(B.CreatePointerBitCastOrAddrSpaceCast(AI, P));
+    return;
+  default:
+    Args.push_back(B.CreateLoad(
+        P, B.CreatePointerBitCastOrAddrSpaceCast(AI, getUnqual(P))));
+    return;
+  }
+}
+
 bool shouldAugmentCall(CallInst *op, const GradientUtils *gutils) {
   assert(op->getParent()->getParent() == gutils->oldFunc);
 
@@ -3822,7 +3929,14 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
           ->second;
     }
 
-    if (auto ST = dyn_cast<StructType>(foundcalled->getReturnType())) {
+    // A function returning void has no primal or shadow return slot, so
+    // whatever its custom augmented forward pass returns is the tape (below),
+    // a struct included: a C or C++ pass returns struct { double r[2]; } as
+    // { double, double } on x86-64.
+    StructType *ST = nullptr;
+    if (!todiff->getReturnType()->isVoidTy())
+      ST = dyn_cast<StructType>(foundcalled->getReturnType());
+    if (ST) {
       if (ST->getNumElements() == 3) {
         std::map<AugmentedStruct, int> returnMapping;
         returnMapping[AugmentedStruct::Tape] = 0;
@@ -5889,14 +6003,18 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
       assert(augmenteddata);
       bool badDiffRet = false;
       bool hasTape = true;
-      if (foundcalled->arg_size() == res.first.size() + 1 /*tape*/ &&
-          key.additionalType != nullptr) {
-        auto lastarg = foundcalled->arg_end();
-        lastarg--;
+      // The tape is the reverse pass's last parameter, or its last several
+      // when the C ABI passes the tape's struct in several registers.
+      unsigned tapeArg = res.first.size();
+      auto &RDL = key.todiff->getParent()->getDataLayout();
+      CustomTapeABI tapeABI = CustomTapeABI::Invalid;
+      if (key.additionalType != nullptr && foundcalled->arg_size() > tapeArg)
+        tapeABI = customTapeABI(RDL, foundcalled, tapeArg, key.additionalType);
+      if (tapeABI != CustomTapeABI::Invalid) {
         res.first.push_back(key.additionalType);
         if (key.retType == DIFFE_TYPE::OUT_DIFF) {
-          lastarg--;
-          if (lastarg->getType() != key.todiff->getReturnType())
+          if ((foundcalled->arg_begin() + (tapeArg - 1))->getType() !=
+              key.todiff->getReturnType())
             badDiffRet = true;
         }
       } else if (foundcalled->arg_size() == res.first.size() &&
@@ -5971,13 +6089,8 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
             ->second;
       }
 
-      bool wrongTape = false;
-      if (hasTape && key.additionalType != nullptr) {
-        auto lastarg = foundcalled->arg_end();
-        lastarg--;
-        if (lastarg->getType() != key.additionalType)
-          wrongTape = true;
-      }
+      bool wrongTape = hasTape && key.additionalType != nullptr &&
+                       tapeABI != CustomTapeABI::Same;
 
       // The caller reads one gradient per active argument, in order, from the
       // struct FRetTy. A custom reverse pass written in C or C++ returns that
@@ -5988,7 +6101,6 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
               ? Type::getVoidTy(key.todiff->getContext())
               : StructType::get(key.todiff->getContext(), {res.second});
       Type *FoundRetTy = foundcalled->getReturnType();
-      auto &RDL = key.todiff->getParent()->getDataLayout();
       enum class RetFix { None, Drop, Wrap, Fields, Reinterpret };
       RetFix retFix = RetFix::None;
       if (FoundRetTy == FRetTy ||
@@ -6055,12 +6167,27 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
         Function *NewF = Function::Create(
             FTy, Function::LinkageTypes::InternalLinkage,
             "fixgradient_" + key.todiff->getName(), key.todiff->getParent());
-        NewF->setAttributes(foundcalled->getAttributes());
-        // Return attributes of another type (nofpclass on a <2 x float>) do
-        // not apply to the struct this wrapper returns.
-        if (FRetTy != FoundRetTy)
-          NewF->setAttributes(NewF->getAttributes().removeAttributesAtIndex(
-              NewF->getContext(), AttributeList::ReturnIndex));
+        {
+          // Keep the reverse pass's attributes on what this wrapper passes on
+          // unchanged. One it converts (a differential return or tape of
+          // another type) has a type they may not apply to, as byval and
+          // readonly on a tape the wrapper takes by value, and the tape's
+          // parameters past the wrapper's last one have no counterpart.
+          AttributeList FA = foundcalled->getAttributes();
+          SmallVector<AttributeSet, 4> paramAttrs;
+          for (unsigned i = 0; i < FTy->getNumParams(); i++) {
+            bool same = i < foundcalled->arg_size() &&
+                        FTy->getParamType(i) ==
+                            foundcalled->getFunctionType()->getParamType(i);
+            paramAttrs.push_back(same ? FA.getParamAttrs(i) : AttributeSet());
+          }
+          // Return attributes of another type (nofpclass on a <2 x float>) do
+          // not apply to the struct this wrapper returns.
+          NewF->setAttributes(AttributeList::get(
+              NewF->getContext(), FA.getFnAttrs(),
+              FRetTy == FoundRetTy ? FA.getRetAttrs() : AttributeSet(),
+              paramAttrs));
+        }
         if (NewF->hasFnAttribute(Attribute::NoInline)) {
           NewF->removeFnAttr(Attribute::NoInline);
         }
@@ -6094,17 +6221,8 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
         }
 
         if (wrongTape) {
-          auto idx = args.size() - 1;
-          Type *T = (foundcalled->arg_begin() + idx)->getType();
-          if (args[idx]->getType()->isIntegerTy() && T->isIntegerTy()) {
-            args[idx] = bb.CreateZExtOrTrunc(args[idx], T);
-          } else {
-            auto AI = bb.CreateAlloca(T);
-            bb.CreateStore(args[idx], bb.CreatePointerCast(
-                                          AI, getUnqual(args[idx]->getType())));
-            Value *vres = bb.CreateLoad(T, AI);
-            args[idx] = vres;
-          }
+          Value *tape = args.pop_back_val();
+          passCustomTape(bb, RDL, tapeABI, tape, foundcalled, tapeArg, args);
         }
 
         // if (!hasTape) {
@@ -6112,6 +6230,14 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
         //}
         auto cal = bb.CreateCall(foundcalled, args);
         cal->setCallingConv(foundcalled->getCallingConv());
+        if (wrongTape && tapeABI == CustomTapeABI::Indirect) {
+          if (auto ByVal = foundcalled->getParamByValType(tapeArg))
+            cal->addParamAttr(
+                tapeArg, Attribute::getWithByValType(cal->getContext(), ByVal));
+          if (auto PA = foundcalled->getParamAlign(tapeArg))
+            cal->addParamAttr(
+                tapeArg, Attribute::getWithAlignment(cal->getContext(), *PA));
+        }
         Value *val = cal;
         switch (retFix) {
         case RetFix::None:
