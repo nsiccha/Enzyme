@@ -10624,6 +10624,53 @@ void GradientUtils::computeMinCache() {
     SetVector<Value *> Required;
     std::deque<Value *> todo(Recomputes.begin(), Recomputes.end());
 
+    // Whether V is a rematerializable allocation, a pointer into one, or a
+    // value loaded through such a pointer.
+    auto fromRematerializable = [&](Value *V) {
+      while (!rematerializableAllocations.count(V)) {
+        Value *ptr = V;
+        if (auto LI = dyn_cast<LoadInst>(V))
+          ptr = LI->getPointerOperand();
+        else if (!V->getType()->isPointerTy())
+          return false;
+        Value *base = getBaseObject(ptr);
+        if (base == V)
+          return false;
+        V = base;
+      }
+      return true;
+    };
+
+    // A cycle through a rematerializable allocation and its stores can leave
+    // provisional false entries in FullSeen: a value reached while a load that
+    // needs it was still being decided stays unneeded when that load turns out
+    // to be needed. The allocation, the pointers into it and the loads of it
+    // must stay connected to the stored values in the cache graph, so ask for
+    // them again without those entries. The value a query starts from is always
+    // decided correctly, and if it is not needed, neither is any value the
+    // query visited. So the false entries of such a query are kept for the next
+    // one, and those of a query that found a need are dropped.
+    std::map<UsageKey, bool> ExactSeen;
+    auto neededFromScratch = [&](Value *V) {
+      if (ExactSeen.empty())
+        for (auto &entry : FullSeen)
+          if (entry.second)
+            ExactSeen.insert(entry);
+      if (!DifferentialUseAnalysis::is_value_needed_in_reverse<
+              QueryType::Primal>(this, V, minCutMode, ExactSeen,
+                                 notForAnalysis))
+        return false;
+      for (auto it = ExactSeen.begin(); it != ExactSeen.end();) {
+        if (it->second) {
+          FullSeen[it->first] = true;
+          ++it;
+        } else {
+          it = ExactSeen.erase(it);
+        }
+      }
+      return true;
+    };
+
     while (todo.size()) {
       Value *V = todo.front();
       todo.pop_front();
@@ -10631,22 +10678,8 @@ void GradientUtils::computeMinCache() {
         continue;
       bool multiLevel = DifferentialUseAnalysis::is_value_needed_in_reverse<
           QueryType::Primal>(this, V, minCutMode, FullSeen, notForAnalysis);
-      // A cycle through a rematerialized allocation and its stores can leave
-      // provisional false entries in FullSeen. Recheck the allocation without
-      // those entries so required loads and their pointer operands remain
-      // connected to the stored values in the cache graph. Only true results
-      // are independent of the recursion's starting point.
-      if (!multiLevel && rematerializableAllocations.count(V)) {
-        std::map<UsageKey, bool> RematSeen;
-        for (auto &entry : FullSeen)
-          if (entry.second)
-            RematSeen.insert(entry);
-        multiLevel = DifferentialUseAnalysis::is_value_needed_in_reverse<
-            QueryType::Primal>(this, V, minCutMode, RematSeen, notForAnalysis);
-        for (auto &entry : RematSeen)
-          if (entry.second)
-            FullSeen[entry.first] = true;
-      }
+      if (!multiLevel && fromRematerializable(V))
+        multiLevel = neededFromScratch(V);
       if (!multiLevel) {
         continue;
       }
