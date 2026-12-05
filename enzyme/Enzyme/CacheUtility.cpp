@@ -1457,7 +1457,11 @@ std::pair<const SCEV *, const SCEV *> CacheUtility::computeLoopLimit(Loop *L) {
                                     const std::pair<BasicBlock *, const SCEV *> &B) {
     return A.first != B.first && DT.dominates(A.first, B.first);
   });
+#if LLVM_VERSION_MAJOR >= 23
+  SmallVector<SCEVUse, 4> Bounds;
+#else
   SmallVector<const SCEV *, 4> Bounds;
+#endif
   for (auto &EB : ExitBounds)
     Bounds.push_back(EB.second);
   if (Bounds.empty())

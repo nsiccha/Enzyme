@@ -366,10 +366,14 @@ private:
     // Nor is a library function Enzyme knows by name, which a copy under
     // another name would no longer be.
     StringRef Name = F->getName();
+#if LLVM_VERSION_MAJOR >= 24
+    bool IsLibFunc = GetTLI(*F).getLibFunc(*F) != NotLibFunc;
+#else
     LibFunc Known;
-    if (GetTLI(*F).getLibFunc(*F, Known) || extractBLAS(Name) ||
-        startsWith(Name, "MPI_") || startsWith(Name, "PMPI_") ||
-        startsWith(Name, "__kmpc"))
+    bool IsLibFunc = GetTLI(*F).getLibFunc(*F, Known);
+#endif
+    if (IsLibFunc || extractBLAS(Name) || startsWith(Name, "MPI_") ||
+        startsWith(Name, "PMPI_") || startsWith(Name, "__kmpc"))
       return false;
     for (Argument &Arg : F->args())
       if (Arg.hasInAllocaAttr() || Arg.hasPreallocatedAttr())
@@ -837,7 +841,11 @@ private:
       case Intrinsic::experimental_noalias_scope_decl:
         return;
       case Intrinsic::launder_invariant_group:
-      case Intrinsic::strip_invariant_group: {
+#if LLVM_VERSION_MAJOR < 24
+      // LLVM 24 has only the launder intrinsic and upgrades this one to it.
+      case Intrinsic::strip_invariant_group:
+#endif
+      {
         PointsTo From = get(II->getArgOperand(0));
         update(Values[&CB], From);
         return;

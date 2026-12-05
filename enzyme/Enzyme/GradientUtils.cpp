@@ -691,8 +691,14 @@ static bool pointsToIntegersOnly(const Value *V, const TypeTree &TT,
                                  const DataLayout &DL) {
   if (TT[{-1, -1}] == BaseType::Integer)
     return true;
-  bool CanBeNull = false, CanBeFreed = false;
+  bool CanBeNull = false;
+#if LLVM_VERSION_MAJOR >= 24
+  uint64_t Bytes = V->getPointerDereferenceableBytes(DL, CanBeNull,
+                                                     /*CanBeFreed*/ nullptr);
+#else
+  bool CanBeFreed = false;
   uint64_t Bytes = V->getPointerDereferenceableBytes(DL, CanBeNull, CanBeFreed);
+#endif
   if (Bytes == 0)
     return false;
   for (uint64_t Byte = 0; Byte < Bytes; ++Byte)
@@ -4925,8 +4931,8 @@ void GradientUtils::storePackedReverseStart(PackedReverseStart start,
   BasicBlock *&tail = reverseLoopEntryTails[merge];
   if (!tail)
     tail = merge;
-  auto br = cast<BranchInst>(tail->getTerminator());
-  assert(br->isUnconditional());
+  Instruction *br = tail->getTerminator();
+  assert(isUnconditionalBranch(br));
   BasicBlock *next = br->getSuccessor(0);
   BasicBlock *block = BasicBlock::Create(
       newFunc->getContext(), merge->getName() + "_packed", newFunc);
