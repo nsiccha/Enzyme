@@ -512,7 +512,22 @@ bool DifferentialUseAnalysis::is_use_directly_needed_in_reverse(
       return needed;
     }
 
+  // The generated rules describe how a derivative flows through
+  // floating-point values, and in reverse mode their freeze rule needs no
+  // shadow of the operand. A freeze that may hold a pointer (a pointer, or an
+  // aggregate holding one, such as a returned {data, length} pair) instead
+  // carries its operand's shadow: invertPointerM builds the freeze's shadow by
+  // freezing the operand's. That operand shadow is then needed whenever the
+  // freeze's own shadow is, which the shadow handling below decides as a
+  // recursive use.
+  bool shadowThroughFreeze = shadow && isa<FreezeInst>(user) &&
+                             TR.anyPointer(const_cast<Instruction *>(user)) &&
+                             mode != DerivativeMode::ForwardMode &&
+                             mode != DerivativeMode::ForwardModeSplit &&
+                             mode != DerivativeMode::ForwardModeError;
+  if (!shadowThroughFreeze) {
 #include "BlasDiffUse.inc"
+  }
 
   if (auto CI = dyn_cast<CallInst>(user)) {
 
