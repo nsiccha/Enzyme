@@ -798,10 +798,26 @@ Function *getOrInsertExponentialAllocator(Module &M, Function *newFunc,
                      Arch == Triple::amd_target;
 
   if (!custom && !forceMalloc) {
-    auto reallocF = M.getOrInsertFunction("realloc", allocType, allocType,
-                                          Type::getInt64Ty(M.getContext()));
+    // realloc takes size_t, the target's pointer-sized integer, as
+    // CreateAllocation's malloc does: i32 on wasm32, i686 or armv7. Declaring
+    // it with i64 there mismatches the C library's definition (wasm-ld
+    // replaces every such call with a trap). A size too wide for size_t
+    // cannot be allocated, so it saturates to SIZE_MAX, which realloc
+    // refuses, instead of wrapping to a small buffer.
+    auto SizeTy = cast<IntegerType>(M.getDataLayout().getIntPtrType(allocType));
+    Value *reallocSize = next;
+    if (SizeTy->getBitWidth() < next->getType()->getIntegerBitWidth()) {
+      auto SizeMax = ConstantInt::get(
+          next->getType(), APInt::getMaxValue(SizeTy->getBitWidth())
+                               .zext(next->getType()->getIntegerBitWidth()));
+      reallocSize = B.CreateTrunc(
+          B.CreateSelect(B.CreateICmpUGT(next, SizeMax), SizeMax, next),
+          SizeTy);
+    }
+    auto reallocF =
+        M.getOrInsertFunction("realloc", allocType, allocType, SizeTy);
 
-    Value *args[] = {B.CreatePointerCast(ptr, allocType), next};
+    Value *args[] = {B.CreatePointerCast(ptr, allocType), reallocSize};
     gVal = B.CreateCall(reallocF, args);
   } else {
     Value *tsize = ConstantInt::get(
