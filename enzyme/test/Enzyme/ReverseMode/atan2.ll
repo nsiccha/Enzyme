@@ -66,11 +66,14 @@ declare double @__enzyme_autodiff(...)
 
 ; CHECK: define internal { double, double } @diffetester3(double %y, double %x, double %differeturn)
 ; CHECK-NEXT: entry:
-; CHECK-DAG:   %[[sy:.+]] = fmul fast double %differeturn, %x
+; CHECK-DAG:   %[[zr:.+]] = fcmp fast oeq double %differeturn, 0.000000e+00
+; CHECK-DAG:   %[[my:.+]] = fmul fast double %differeturn, %x
+; CHECK-DAG:   %[[sy:.+]] = select fast i1 %[[zr]], double 0.000000e+00, double %[[my]]
 ; CHECK-DAG:   %[[qy:.+]] = fdiv fast double %[[sy]], %[[den:.+]]
 ; CHECK-DAG:   %[[zy:.+]] = fcmp fast oeq double %[[sy]], 0.000000e+00
 ; CHECK-DAG:   %[[dy:.+]] = select fast i1 %[[zy]], double 0.000000e+00, double %[[qy]]
-; CHECK-DAG:   %[[sx:.+]] = fmul fast double %differeturn, %y
+; CHECK-DAG:   %[[mx:.+]] = fmul fast double %differeturn, %y
+; CHECK-DAG:   %[[sx:.+]] = select fast i1 %[[zr]], double 0.000000e+00, double %[[mx]]
 ; CHECK-DAG:   %[[qx:.+]] = fdiv fast double %[[sx]], %[[den]]
 ; CHECK-DAG:   %[[zx:.+]] = fcmp fast oeq double %[[sx]], 0.000000e+00
 ; CHECK-DAG:   %[[gx:.+]] = select fast i1 %[[zx]], double 0.000000e+00, double %[[qx]]

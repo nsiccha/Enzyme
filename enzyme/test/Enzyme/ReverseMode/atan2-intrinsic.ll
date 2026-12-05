@@ -74,11 +74,14 @@ define { double, double } @gradient_sz(double %y, double %x) {
 
 ; CHECK-LABEL: define internal { double, double } @diffeatan2_sz(
 ; CHECK-NEXT: entry:
-; CHECK-DAG: %[[SYSZ:.+]] = fmul fast double %differeturn, %x
+; CHECK-DAG: %[[ZRSZ:.+]] = fcmp fast oeq double %differeturn, 0.000000e+00
+; CHECK-DAG: %[[MYSZ:.+]] = fmul fast double %differeturn, %x
+; CHECK-DAG: %[[SYSZ:.+]] = select fast i1 %[[ZRSZ]], double 0.000000e+00, double %[[MYSZ]]
 ; CHECK-DAG: %[[QYSZ:.+]] = fdiv fast double %[[SYSZ]], %[[DENSZ:.+]]
 ; CHECK-DAG: %[[ZYSZ:.+]] = fcmp fast oeq double %[[SYSZ]], 0.000000e+00
 ; CHECK-DAG: %[[DYSZ:.+]] = select fast i1 %[[ZYSZ]], double 0.000000e+00, double %[[QYSZ]]
-; CHECK-DAG: %[[SXSZ:.+]] = fmul fast double %differeturn, %y
+; CHECK-DAG: %[[MXSZ:.+]] = fmul fast double %differeturn, %y
+; CHECK-DAG: %[[SXSZ:.+]] = select fast i1 %[[ZRSZ]], double 0.000000e+00, double %[[MXSZ]]
 ; CHECK-DAG: %[[QXSZ:.+]] = fdiv fast double %[[SXSZ]], %[[DENSZ]]
 ; CHECK-DAG: %[[ZXSZ:.+]] = fcmp fast oeq double %[[SXSZ]], 0.000000e+00
 ; CHECK-DAG: %[[GXSZ:.+]] = select fast i1 %[[ZXSZ]], double 0.000000e+00, double %[[QXSZ]]
