@@ -2797,9 +2797,9 @@ static void emitDerivatives(const RecordKeeper &recordKeeper, raw_ostream &os,
          << "));\n";
       // A shadow placeholder is a PHI. A value that may hold a pointer, in an
       // aggregate as well as a pointer itself, can instead have its real shadow
-      // here, built by invertPointerM for a use visited before it (the freeze of
-      // a returned {data, length} pair, whose data the reverse pass writes, in
-      // the same block): that shadow stays, as a pointer's does.
+      // here, built by invertPointerM for a use visited before it (the freeze
+      // of a returned {data, length} pair, whose data the reverse pass writes,
+      // in the same block): that shadow stays, as a pointer's does.
       os << "        if (found != gutils->invertedPointers.end() && "
             "!isa<PointerType>("
          << origName
