@@ -780,6 +780,34 @@ bool GradientUtils::onlyActiveUseInLoopIsPHI(const Instruction *val,
   return true;
 }
 
+/// The operations of an FAdd recurrence from its header phi to its loop exit
+/// value, each with a single use. RecurrenceDescriptor::getReductionOpChain
+/// accepts only the recurrence's own opcode, so it returns no chain for a sum
+/// that subtracts its terms (s = s - t), although isReductionPHI accepts that
+/// as an FAdd recurrence, @simd marks the fsub reassoc, and InstCombine writes
+/// s + (-c) * t that way. Mirrors that walk with fsub links allowed; the
+/// caller still checks which operand carries the sum.
+static SmallVector<Instruction *, 4> additiveReductionChain(PHINode *Phi,
+                                                            Instruction *Exit) {
+  auto isLink = [](Instruction *I) {
+    return I && (I->getOpcode() == Instruction::FAdd ||
+                 I->getOpcode() == Instruction::FSub);
+  };
+  if (!Exit || !Exit->hasNUses(2) || !Phi->hasOneUse())
+    return {};
+  SmallVector<Instruction *, 4> chain;
+  auto Cur = dyn_cast<Instruction>(*Phi->user_begin());
+  while (isLink(Cur)) {
+    chain.push_back(Cur);
+    if (Cur == Exit)
+      return chain;
+    if (!Cur->hasOneUse())
+      return {};
+    Cur = dyn_cast<Instruction>(*Cur->user_begin());
+  }
+  return {};
+}
+
 void GradientUtils::findReassociableAdjoints(Loop *L,
                                              SmallPtrSetImpl<Value *> &result) {
   // Memory recurrences, nested loops and atomic accumulation need a separate
@@ -806,7 +834,7 @@ void GradientUtils::findReassociableAdjoints(Loop *L,
         RD.getRecurrenceKind() != RecurKind::FAdd ||
         !RD.getFastMathFlags().allowReassoc())
       return;
-    auto chain = RD.getReductionOpChain(&Phi, L);
+    auto chain = additiveReductionChain(&Phi, RD.getLoopExitInstr());
     if (chain.empty())
       return;
     SmallPtrSet<Instruction *, 8> members;

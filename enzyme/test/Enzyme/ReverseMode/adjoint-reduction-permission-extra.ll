@@ -5,8 +5,9 @@
 ;
 ; Exercise subtraction both in the primal reduction and the adjoint update,
 ; division without reassociation, a shared non-reduction use, and aliased state.
-; LLVM's reduction-chain analysis currently excludes a primal fsub chain;
-; that case stays conservative even though isReductionPHI recognizes it.
+; A primal sum that subtracts its terms (s = s - t), alone or mixed with
+; additions, is an FAdd recurrence like an additive one; a recurrence that
+; subtracts the running sum (s = t - s) stays conservative.
 
 ; OPT-LABEL: define internal {{.*}} @diffesubtract(
 ; OPT: fsub reassoc nsz contract double
@@ -55,6 +56,51 @@ exit:
 
 define double @d_negative_sum(double %x, i64 %n) noinline {
   %g = call double (i8*, ...) @__enzyme_autodiff(i8* bitcast (double (double, i64)* @negative_sum to i8*), double %x, i64 %n)
+  ret double %g
+}
+
+define double @mixed_sum(double %x, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %sum = phi double [ 0.0, %entry ], [ %sum.next, %loop ]
+  %next = add nuw i64 %i, 1
+  %d = uitofp i64 %next to double
+  %r = fmul double %d, %x
+  %square = fmul double %r, %r
+  %sum.add = fadd reassoc double %sum, %square
+  %sum.next = fsub reassoc double %sum.add, %r
+  %done = icmp eq i64 %next, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret double %sum.next
+}
+
+define double @d_mixed_sum(double %x, i64 %n) noinline {
+  %g = call double (i8*, ...) @__enzyme_autodiff(i8* bitcast (double (double, i64)* @mixed_sum to i8*), double %x, i64 %n)
+  ret double %g
+}
+
+define double @alternating(double %x, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %sum = phi double [ 0.0, %entry ], [ %sum.next, %loop ]
+  %next = add nuw i64 %i, 1
+  %d = uitofp i64 %next to double
+  %r = fmul double %d, %x
+  %square = fmul double %r, %r
+  %sum.next = fsub reassoc double %square, %sum
+  %done = icmp eq i64 %next, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret double %sum.next
+}
+
+define double @d_alternating(double %x, i64 %n) noinline {
+  %g = call double (i8*, ...) @__enzyme_autodiff(i8* bitcast (double (double, i64)* @alternating to i8*), double %x, i64 %n)
   ret double %g
 }
 
@@ -136,6 +182,19 @@ define double @d_alias(double %x, i64 %n, double* %state, double* %dstate) noinl
 ; CHECK-LABEL: define internal {{.*}} @diffenegative_sum(
 ; CHECK: invertloop:
 ; CHECK-NOT: f{{mul|div}} reassoc
+; CHECK: f{{add|sub}} reassoc nsz contract double
+; CHECK-NOT: f{{mul|div}} reassoc
+; CHECK: }
+
+; CHECK-LABEL: define internal {{.*}} @diffemixed_sum(
+; CHECK: invertloop:
+; CHECK-NOT: f{{mul|div}} reassoc
+; CHECK: f{{add|sub}} reassoc nsz contract double
+; CHECK-NOT: f{{mul|div}} reassoc
+; CHECK: }
+
+; CHECK-LABEL: define internal {{.*}} @diffealternating(
+; CHECK: invertloop:
 ; CHECK-NOT: f{{add|sub}} reassoc nsz contract
 ; CHECK: fmul nsz contract double
 ; CHECK-NOT: f{{add|sub}} reassoc nsz contract
@@ -174,6 +233,14 @@ define i32 @main() {
   %negative_sum.err = fsub double %negative_sum, -3.30000000000000000e+02
   %negative_sum.abs = call double @llvm.fabs.f64(double %negative_sum.err)
   %negative_sum.ok = fcmp olt double %negative_sum.abs, 1.0e-12
+  %mixed_sum = call double @d_mixed_sum(double 3.0, i64 5)
+  %mixed_sum.err = fsub double %mixed_sum, 3.15000000000000000e+02
+  %mixed_sum.abs = call double @llvm.fabs.f64(double %mixed_sum.err)
+  %mixed_sum.ok = fcmp olt double %mixed_sum.abs, 1.0e-12
+  %alternating = call double @d_alternating(double 3.0, i64 5)
+  %alternating.err = fsub double %alternating, 9.00000000000000000e+01
+  %alternating.abs = call double @llvm.fabs.f64(double %alternating.err)
+  %alternating.ok = fcmp olt double %alternating.abs, 1.0e-12
   %divide = call double @d_divide(double 3.0, i64 5)
   %divide.err = fsub double %divide, -4.07407407407407440e+00
   %divide.abs = call double @llvm.fabs.f64(double %divide.err)
@@ -194,7 +261,9 @@ define i32 @main() {
   %ok2 = and i1 %divide.ok, %shared.ok
   %ok3 = and i1 %alias.ok, %initial.ok
   %ok4 = and i1 %ok1, %ok2
-  %ok = and i1 %ok3, %ok4
+  %ok5 = and i1 %mixed_sum.ok, %alternating.ok
+  %ok6 = and i1 %ok3, %ok4
+  %ok = and i1 %ok5, %ok6
   %rc = select i1 %ok, i32 0, i32 1
   ret i32 %rc
 }
