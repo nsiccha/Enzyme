@@ -371,6 +371,11 @@ public:
   /// the operation; otherwise return true.
   bool checkHypothesisPointerOperand(llvm::Value *Ptr, llvm::Instruction *I);
 
+  /// Whether the store \p I of the pointer \p V goes through a field the
+  /// frontend declared as a type-erased pointer (a `void *`), so that objects
+  /// of different layouts can be held through it.
+  bool typeErasedPointerSlot(llvm::Instruction &I, llvm::Value *V);
+
   void visitValue(llvm::Value &val);
 
   void visitConstantExpr(llvm::ConstantExpr &CE);
@@ -473,6 +478,17 @@ public:
 
   /// Map of possible query states to TypeAnalyzer intermediate results
   std::map<FnTypeInfo, std::shared_ptr<TypeAnalyzer>> analyzedFunctions;
+
+  /// Whether a module's TBAA names pointer types after their pointee
+  /// (see namesPointeesInTBAA)
+  std::map<const llvm::Module *, bool> pointeeNamingTBAA;
+
+  /// Whether the TBAA of \p M names pointer types after their pointee, as
+  /// Clang 20 and later do unless built with -fno-pointer-tbaa. In such a
+  /// module an access the frontend tags `any pointer` reads or writes a
+  /// pointer whose pointee it does not name: a `void *`, a function pointer
+  /// or a pointer to a record without a name.
+  bool namesPointeesInTBAA(const llvm::Module &M);
 
   /// Analyze a particular function, returning the results
   TypeResults analyzeFunction(const FnTypeInfo &fn);

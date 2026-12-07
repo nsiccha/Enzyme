@@ -2367,10 +2367,70 @@ static bool boxedJuliaElement(Value *address, Value *value) {
          address->getType()->getPointerAddressSpace() == 13;
 }
 
-static TypeTree boxedJuliaSlot(Instruction &I) {
+/// The address of a pointer whose pointee can differ between the objects
+/// that hold it: it holds a pointer, and nothing is known of what that
+/// pointer points to.
+static TypeTree opaquePointerSlot(Instruction &I) {
   auto address = TypeTree(BaseType::Pointer);
   address |= TypeTree(BaseType::Pointer).Only(0, &I);
   return address.Only(-1, &I);
+}
+
+/// Whether \p Name is the TBAA type name Clang 20 and later give a pointer
+/// after its pointee (CodeGenTBAA::getTypeInfoHelper): "p1 double",
+/// "p1 _ZTS5owner", or "any p2 pointer" for a pointer to a type-erased one.
+static bool namesPointerPointee(StringRef Name) {
+  Name.consume_front("any ");
+  unsigned Depth = 0;
+  return Name.consume_front("p") && !Name.consumeInteger(10, Depth) &&
+         Depth != 0 && Name.consume_front(" ");
+}
+
+bool TypeAnalysis::namesPointeesInTBAA(const Module &M) {
+  auto Found = pointeeNamingTBAA.find(&M);
+  if (Found != pointeeNamingTBAA.end())
+    return Found->second;
+
+  bool Names = false;
+  for (const Function &F : M) {
+    for (const BasicBlock &BB : F) {
+      for (const Instruction &I : BB) {
+        auto *Tag = I.getMetadata(LLVMContext::MD_tbaa);
+        if (!Tag)
+          continue;
+        Names = namesPointerPointee(getAccessTypeNameTBAA(Tag));
+        // A record whose own pointer fields the module never reads alone
+        // still lists their types.
+        if (!Names && isStructPathTBAA(Tag))
+          if (auto *Base = TBAAStructTagNode(Tag).getBaseType()) {
+            TBAAStructTypeNode Record(Base);
+            for (unsigned i = 0, e = Record.getNumFields(); i < e && !Names;
+                 ++i)
+              if (auto *Id = dyn_cast<MDString>(Record.getFieldType(i).getId()))
+                Names = namesPointerPointee(Id->getString());
+          }
+        if (Names)
+          break;
+      }
+      if (Names)
+        break;
+    }
+    if (Names)
+      break;
+  }
+  return pointeeNamingTBAA[&M] = Names;
+}
+
+bool TypeAnalyzer::typeErasedPointerSlot(Instruction &I, Value *V) {
+  // Without names for pointees every pointer is an `any pointer`, so the tag
+  // says nothing about what the pointer may point to. With them, `any
+  // pointer` is a `void *`, a function pointer, or a pointer to a record
+  // without a name (`typedef struct {...} T`): only the first holds objects
+  // of different types, and the others lose nothing a load does not recover.
+  return V->getType()->isPointerTy() &&
+         getAccessTypeNameTBAA(I.getMetadata(LLVMContext::MD_tbaa)) ==
+             "any pointer" &&
+         interprocedural.namesPointeesInTBAA(*I.getModule());
 }
 
 void TypeAnalyzer::visitLoadInst(LoadInst &I) {
@@ -2380,7 +2440,7 @@ void TypeAnalyzer::visitLoadInst(LoadInst &I) {
   if (I.getMetadata("enzyme_opaque_element") &&
       boxedJuliaElement(I.getPointerOperand(), &I)) {
     if (direction & UP)
-      updateAnalysis(I.getPointerOperand(), boxedJuliaSlot(I), &I);
+      updateAnalysis(I.getPointerOperand(), opaquePointerSlot(I), &I);
     if (direction & DOWN)
       updateAnalysis(&I, TypeTree(BaseType::Pointer).Only(-1, &I), &I);
     return;
@@ -2423,9 +2483,28 @@ void TypeAnalyzer::visitStoreInst(StoreInst &I) {
   if (I.getMetadata("enzyme_opaque_element") &&
       boxedJuliaElement(I.getPointerOperand(), I.getValueOperand())) {
     if (direction & UP) {
-      updateAnalysis(I.getPointerOperand(), boxedJuliaSlot(I), &I);
+      updateAnalysis(I.getPointerOperand(), opaquePointerSlot(I), &I);
       updateAnalysis(I.getValueOperand(),
                      TypeTree(BaseType::Pointer).Only(-1, &I), &I);
+    }
+    return;
+  }
+
+  // A `void *` field of a C or C++ record can hold objects of different
+  // layouts over time, as a list owning a `double` array and an `int64_t`
+  // array through `void *data` does. Storing a pointer there records only
+  // that the field holds a pointer, so the layouts of the objects stored
+  // through it are not merged into one. The stored pointer still takes the
+  // type the field has, and a load through the field still exchanges types
+  // with it: a typed read there is what types an untyped copy of the same
+  // field elsewhere (a generic vector grown with memcpy).
+  if (typeErasedPointerSlot(I, I.getValueOperand())) {
+    if (direction & UP) {
+      updateAnalysis(I.getPointerOperand(), opaquePointerSlot(I), &I);
+      updateAnalysis(I.getValueOperand(),
+                     getAnalysis(I.getPointerOperand())
+                         .Lookup(StoreSize, DL, /*skipAnything*/ true),
+                     &I);
     }
     return;
   }
@@ -8053,7 +8132,10 @@ std::set<int64_t> TypeAnalyzer::knownIntegralValues(Value *val) {
   return fntypeinfo.knownIntegralValues(val, DT, intseen, SE);
 }
 
-void TypeAnalysis::clear() { analyzedFunctions.clear(); }
+void TypeAnalysis::clear() {
+  analyzedFunctions.clear();
+  pointeeNamingTBAA.clear();
+}
 
 FnTypeInfo preventTypeAnalysisLoops(const FnTypeInfo &oldTypeInfo_,
                                     llvm::Function *todiff) {
