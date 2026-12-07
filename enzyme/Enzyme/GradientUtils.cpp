@@ -11617,6 +11617,27 @@ void GradientUtils::computeForwardingProperties(
     } else if (auto CI = dyn_cast<CallInst>(cur)) {
       StringRef funcName = getFuncNameFromCall(CI);
       if (isDeallocationFunction(funcName, TLI)) {
+        // A free of a phi or select that merges V with another allocation of
+        // this function (for example two copies of one malloc that jump
+        // threading put on two paths) frees whichever of them the path
+        // brought. Each allocation decides on its own whether its frees stay
+        // in the forward pass, so the other allocation could keep this free
+        // there while V is kept for the reverse pass, which would then read V
+        // after it was freed and free it again.
+        bool mayFreeOther = false;
+        for (auto obj : getBaseObjects(CI->getArgOperand(0)))
+          if (auto OCI = dyn_cast<CallInst>(obj))
+            if (OCI != V && OCI->getFunction() == CI->getFunction() &&
+                isAllocationFunction(getFuncNameFromCall(OCI), TLI))
+              mayFreeOther = true;
+        if (mayFreeOther) {
+          EmitWarning("NotPromotable", *cur, " Could not promote allocation ",
+                      *V, " due to free ", *cur,
+                      " which may free another allocation");
+          promotable = false;
+          shadowpromotable = false;
+          break;
+        }
         frees.insert(CI);
         continue;
       }

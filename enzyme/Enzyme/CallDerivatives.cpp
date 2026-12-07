@@ -5037,6 +5037,30 @@ bool AdjointGenerator::handleKnownCallDerivatives(
       return true;
     }
 
+    // A free of a phi or select of several allocations made in this function
+    // is no single allocation's free, so none of them is rematerialized or
+    // relies on it (computeForwardingProperties). Each one is kept and freed
+    // after the reverse pass instead.
+    if (EnzymeFreeInternalAllocations) {
+      bool onlyInternal = true;
+      unsigned allocations = 0;
+      for (auto obj : getBaseObjects(call.getArgOperand(0))) {
+        if (isa<ConstantPointerNull>(obj) || isa<UndefValue>(obj))
+          continue;
+        auto CI = dyn_cast<CallInst>(obj);
+        if (!CI || CI->getFunction() != call.getFunction() ||
+            !isAllocationFunction(getFuncNameFromCall(CI), gutils->TLI)) {
+          onlyInternal = false;
+          break;
+        }
+        allocations++;
+      }
+      if (onlyInternal && allocations > 1) {
+        eraseIfUnused(call, /*erase*/ true, /*check*/ false);
+        return true;
+      }
+    }
+
     // TODO HANDLE FREE
     llvm::errs() << "freeing without malloc " << *val << " in " << call << "\n";
     eraseIfUnused(call, /*erase*/ true, /*check*/ false);
