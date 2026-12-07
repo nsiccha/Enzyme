@@ -135,6 +135,9 @@ public:
 
   // Physical tape fields whose loop-cache storage lives in the caller.
   std::set<unsigned> callerOwnedSlots;
+  // Physical tape fields that hold the table of a packed cache group, and the
+  // field of the group their cache is (GradientUtils::packedTapeLayout).
+  std::map<unsigned, PackedTapeField> packedTapeFields;
   // The augmented function can also pass the arena on without owning a slot.
   bool usesCallerTapeArena = false;
 

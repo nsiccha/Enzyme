@@ -4561,6 +4561,8 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
   }
   augmentation.usesCallerTapeArena =
       !ownedSlots.empty() || gutils->callerTapeArena;
+  if (!noTape)
+    augmentation.packedTapeFields = gutils->packedTapeLayout();
   if (augmentation.usesCallerTapeArena)
     ArgTypes.push_back(getUnqual(getCallerTapeArenaType(nf->getContext())));
 
@@ -6313,6 +6315,8 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
   gutils->FreeMemory = key.freeMemory;
   if (key.callerStorageLayout)
     gutils->callerOwnedSlots = &key.callerStorageLayout->callerOwnedSlots;
+  if (augmenteddata)
+    gutils->packedTapeFields = &augmenteddata->packedTapeFields;
   insert_or_assign2<ReverseCacheKey, Function *>(ReverseCachedFunctions, key,
                                                  gutils->newFunc);
 
@@ -7052,6 +7056,8 @@ Function *EnzymeLogic::CreateForwardDiff(
     llvm_unreachable("attempting to differentiate function without definition");
   }
   gutils->FreeMemory = freeMemory;
+  if (mode == DerivativeMode::ForwardModeSplit && augmenteddata)
+    gutils->packedTapeFields = &augmenteddata->packedTapeFields;
 
   const SmallPtrSet<BasicBlock *, 4> guaranteedUnreachable =
       getGuaranteedUnreachable(gutils->oldFunc);

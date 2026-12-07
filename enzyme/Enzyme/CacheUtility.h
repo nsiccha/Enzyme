@@ -60,6 +60,9 @@ extern llvm::cl::opt<bool> EnzymeZeroCache;
 
 /// Let packed ragged caches of one element type and loop nest share storage
 extern llvm::cl::opt<bool> EnzymeGroupPackedCaches;
+/// Let the augmented pass of a split derivative group its packed caches too,
+/// telling the passes that read its tape how
+extern llvm::cl::opt<bool> EnzymeGroupSplitCaches;
 /// Let a loop whose trip count is only known at its exit append its caches to
 /// the packed buffers of its loop nest
 extern llvm::cl::opt<bool> EnzymePackDynamicCaches;
@@ -443,15 +446,45 @@ protected:
   void createPackedCache(llvm::AllocaInst *alloc, const SubLimitType &sublimits,
                          llvm::ArrayRef<llvm::Type *> types, llvm::Type *rawPtr,
                          llvm::StringRef name, bool shouldFree,
-                         bool allocateInternal, llvm::Value *extraSize);
+                         bool allocateInternal, llvm::Value *extraSize,
+                         const PackedTapeField *tapeField);
   void recordCacheInstructions(llvm::AllocaInst *owner, llvm::IRBuilder<> &B,
                                llvm::Instruction *before);
   /// A cache that is slot `index` of the records of a packed cache group.
+  /// `width` is the group's entry alloca, or a constant in a pass that reads
+  /// the group from a tape. `key` names the group's table for
+  /// packedReverseStart. `table`, where set, is the group's own copy of the
+  /// table, through which every field is read, so that erasing a field leaves
+  /// the others intact. `group` is the group that filled the cache, in the
+  /// pass that fills it.
   struct PackedCacheField {
-    llvm::AllocaInst *width;
+    llvm::Value *width;
     unsigned index;
+    llvm::Value *key;
+    llvm::AllocaInst *table = nullptr;
+    const PackedCacheGroup *group = nullptr;
   };
   std::map<llvm::AllocaInst *, PackedCacheField> packedCacheFields;
+
+  /// A packed cache that a pass reading a grouped tape fills itself. The tape
+  /// may supply the value later instead (cacheForReverse replaces the cache),
+  /// as a field of a packed cache group, and then the reads this pass emitted
+  /// before must index the group's records. So they index the cache's records
+  /// as `index * width + field`, through these stack slots, whose initial
+  /// stores hold 1 and 0 until the cache takes a tape field's place.
+  struct PackedLateField {
+    llvm::AllocaInst *width;
+    llvm::AllocaInst *field;
+    llvm::StoreInst *widthStore;
+    llvm::StoreInst *fieldStore;
+  };
+  std::map<llvm::AllocaInst *, PackedLateField> packedLateFields;
+
+  /// The groups of a pass that reads a tape, by PackedTapeField::group. Each
+  /// has its own copy of the table, which its first field read from the tape
+  /// stores (packedTapeTablesStored), and frees the table and its buffers once.
+  std::map<unsigned, PackedCacheGroup> packedTapeGroups;
+  llvm::SmallPtrSet<llvm::AllocaInst *, 4> packedTapeTablesStored;
 
   /// The start and buffer of a packed cache this function fills (see
   /// PackedCacheGroup): a store of the forward pass uses them in place of
@@ -463,9 +496,13 @@ protected:
   };
   std::map<llvm::AllocaInst *, PackedForwardValues> packedForwardValues;
 
-  /// Whether this function's packed ragged caches may be grouped: only when
-  /// they never reach a tape, whose readers index each cache on its own.
+  /// Whether this function's packed ragged caches may be grouped: when they
+  /// never reach a tape, or when the passes that read the tape learn the
+  /// groups from this one (PackedTapeField).
   virtual bool groupPackedCaches() const { return false; }
+  /// Whether this pass reads a tape some of whose slots are fields of packed
+  /// cache groups (PackedLateField).
+  virtual bool readsPackedTapeGroups() const { return false; }
 
   /// Read from a packed cache's table where the current entry of its innermost
   /// chunk starts in the value buffer, and that buffer's address (as the
@@ -498,11 +535,14 @@ protected:
 public:
   /// Create a cache of Type T at the given LimitContext. If allocateInternal is
   /// set this will allocate the requesite memory. If extraSize is set,
-  /// allocations will be a factor of extraSize larger
-  llvm::AllocaInst *createCacheForScope(LimitContext ctx, llvm::Type *T,
-                                        llvm::StringRef name, bool shouldFree,
-                                        bool allocateInternal = true,
-                                        llvm::Value *extraSize = nullptr);
+  /// allocations will be a factor of extraSize larger. A pass that fills the
+  /// cache from a tape passes tapeField if the augmented pass stored it as a
+  /// field of a packed cache group (see PackedTapeField).
+  llvm::AllocaInst *
+  createCacheForScope(LimitContext ctx, llvm::Type *T, llvm::StringRef name,
+                      bool shouldFree, bool allocateInternal = true,
+                      llvm::Value *extraSize = nullptr,
+                      const PackedTapeField *tapeField = nullptr);
 
   /// High-level utility to "unwrap" an instruction at a new location specified
   /// by BuilderM. Depending on the mode, it will either just unwrap this

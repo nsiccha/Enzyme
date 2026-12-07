@@ -145,9 +145,16 @@ public:
   llvm::ValueMap<const llvm::Value *, InvertedPointerVH> invertedPointers;
 
   /// A combined forward and reverse function keeps its caches to itself, so
-  /// their layout needs no agreement with a separate reverse function.
+  /// their layout needs no agreement with a separate reverse function. The
+  /// augmented pass of a split derivative tells the passes that read its tape
+  /// which of its slots are fields of which group (packedTapeLayout).
+  bool readsPackedTapeGroups() const override {
+    return packedTapeFields && !packedTapeFields->empty();
+  }
   bool groupPackedCaches() const override {
-    return mode == DerivativeMode::ReverseModeCombined;
+    return mode == DerivativeMode::ReverseModeCombined ||
+           (mode == DerivativeMode::ReverseModePrimal &&
+            EnzymeGroupSplitCaches);
   }
 
   /// The reverse of the outermost loop of a packed cache's innermost chunk is
@@ -553,6 +560,17 @@ public:
   bool collectCallerBuffers = false;
   std::map<unsigned, llvm::WeakTrackingVH> callerBufferAllocations;
   const std::set<unsigned> *callerOwnedSlots = nullptr;
+
+  /// The augmented pass: the tape slots that hold the table of a packed cache
+  /// group, with the group and the cache's field in it.
+  std::map<unsigned, std::pair<const PackedCacheGroup *, unsigned>>
+      packedTapeCandidates;
+  /// The layout of those slots, for the passes that read the tape: groups are
+  /// numbered in the order of their first slot, and a group's width is its
+  /// final number of fields.
+  std::map<unsigned, PackedTapeField> packedTapeLayout() const;
+  /// A pass that reads a tape: that layout, from the augmented pass.
+  const std::map<unsigned, PackedTapeField> *packedTapeFields = nullptr;
   llvm::AllocaInst *callerTapeArena = nullptr;
   llvm::AllocaInst *getOrCreateCallerTapeArena();
 

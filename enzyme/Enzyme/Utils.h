@@ -604,6 +604,17 @@ enum class DerivativeMode {
   ForwardModeError = 5,
 };
 
+/// A tape slot of a split derivative that holds the table of a packed cache
+/// group of several caches: the cache is record field `field` of `width` in
+/// group `group`. The augmented pass decides the layout; the passes that read
+/// its tape follow it. A group of one cache has no such slot: its table is laid
+/// out as the cache's own would be.
+struct PackedTapeField {
+  unsigned group;
+  unsigned field;
+  unsigned width;
+};
+
 enum class ProbProgMode {
   Likelihood = 0,
   Trace = 1,

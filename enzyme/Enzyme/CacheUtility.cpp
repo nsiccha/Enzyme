@@ -79,6 +79,12 @@ llvm::cl::opt<bool> EnzymeGroupPackedCaches(
              "nest of a combined derivative as records of one buffer, with "
              "one offset table, instead of one table and buffer per cache"));
 
+llvm::cl::opt<bool> EnzymeGroupSplitCaches(
+    "enzyme-group-split-caches", cl::init(true), cl::Hidden,
+    cl::desc("Group the packed ragged caches of the augmented pass of a split "
+             "derivative as enzyme-group-packed-caches does those of a "
+             "combined one; the passes that read its tape follow its layout"));
+
 llvm::cl::opt<bool> EnzymePackDynamicCaches(
     "enzyme-pack-dynamic-caches", cl::init(true), cl::Hidden,
     cl::desc("In a loop nest, append the caches of a loop whose trip count is "
@@ -589,6 +595,7 @@ void CacheUtility::erase(Instruction *I) {
     scopeAllocs.erase(AI);
     scopeInstructions.erase(AI);
     packedCacheFields.erase(AI);
+    packedLateFields.erase(AI);
     packedForwardValues.erase(AI);
   }
   scopeMap.erase(I);
@@ -1822,7 +1829,8 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
                                      const SubLimitType &sublimits,
                                      ArrayRef<Type *> types, Type *rawPtr,
                                      StringRef name, bool shouldFree,
-                                     bool allocateInternal, Value *extraSize) {
+                                     bool allocateInternal, Value *extraSize,
+                                     const PackedTapeField *tapeField) {
   bool dynamicRoot = isDynamicChunk(sublimits.back());
   unsigned buffers = sublimits.size() - 1 + dynamicRoot;
   Type *slotType = types[sublimits.size() - 1];
@@ -1834,6 +1842,9 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
   auto outer = sublimits.back().second.back().first.preheader;
   bool shared = allocateInternal && !extraSize && EnzymeGroupPackedCaches &&
                 groupPackedCaches();
+  // A pass that reads the cache from a tape lays it out as the augmented pass
+  // that wrote the tape did: as a field of that pass's group, if it was one.
+  assert(!tapeField || !allocateInternal);
   PackedCacheGroup single;
   PackedCacheGroup *group = &single;
   if (shared) {
@@ -1845,13 +1856,19 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
     }
     group =
         &packedCacheGroups[std::make_tuple(types.front(), nest, shouldFree)];
+  } else if (tapeField) {
+    assert(!extraSize);
+    group = &packedTapeGroups[tapeField->group];
   }
 
-  // In split reverse alloc is filled from the tape. Emit only its cleanup.
+  // In split reverse alloc is filled from the tape. Emit only its cleanup; a
+  // group's, once, from its own copy of the table, which cacheForReverse
+  // stores.
   if (!group->table) {
-    AllocaInst *owner = shared ? nullptr : alloc;
-    auto root =
-        shared ? entry.CreateAlloca(rootType, nullptr, name + "_group") : alloc;
+    bool grouped = shared || tapeField;
+    AllocaInst *owner = grouped ? nullptr : alloc;
+    auto root = grouped ? entry.CreateAlloca(rootType, nullptr, name + "_group")
+                        : alloc;
     group->table = root;
     auto invariant = MDNode::getDistinct(alloc->getContext(), {});
     CachePointerInvariantGroups[std::make_pair((Value *)root, buffers)] =
@@ -2056,8 +2073,22 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
     packedForwardValues[alloc] = PackedForwardValues{
         WeakTrackingVH(group->start), WeakTrackingVH(group->values),
         WeakTrackingVH(group->reserved)};
+  if (tapeField) {
+    assert(tapeField->field < tapeField->width);
+    packedCacheFields[alloc] =
+        PackedCacheField{entry.getInt64(tapeField->width), tapeField->field,
+                         group->table, cast<AllocaInst>(group->table)};
+  }
+  if (!shared && !tapeField && allocateInternal && readsPackedTapeGroups()) {
+    auto width = entry.CreateAlloca(i64, nullptr, name + "_latewidth");
+    auto field = entry.CreateAlloca(i64, nullptr, name + "_latefield");
+    packedLateFields[alloc] = PackedLateField{
+        width, field, entry.CreateStore(entry.getInt64(1), width),
+        entry.CreateStore(entry.getInt64(0), field)};
+  }
   if (shared) {
-    packedCacheFields[alloc] = PackedCacheField{group->width, group->fields++};
+    packedCacheFields[alloc] = PackedCacheField{group->width, group->fields++,
+                                                group->width, nullptr, group};
     group->widthStore->setOperand(0, entry.getInt64(group->fields));
     IRBuilder<> B(outer->getTerminator());
     auto before = previousInstruction(B);
@@ -2068,10 +2099,9 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
 
 /// Caching mechanism: creates a cache of type T in a scope given by ctx
 /// (where if ctx is in a loop there will be a corresponding number of slots)
-AllocaInst *CacheUtility::createCacheForScope(LimitContext ctx, Type *T,
-                                              StringRef name, bool shouldFree,
-                                              bool allocateInternal,
-                                              Value *extraSize) {
+AllocaInst *CacheUtility::createCacheForScope(
+    LimitContext ctx, Type *T, StringRef name, bool shouldFree,
+    bool allocateInternal, Value *extraSize, const PackedTapeField *tapeField) {
   assert(ctx.Block);
   assert(T);
 
@@ -2108,7 +2138,7 @@ AllocaInst *CacheUtility::createCacheForScope(LimitContext ctx, Type *T,
            << " chunks, " << (layout.packed ? "packed" : "unpacked") << "\n";
   if (layout.packed) {
     createPackedCache(alloc, sublimits, types, layout.mallocTypes[0], name,
-                      shouldFree, allocateInternal, extraSize);
+                      shouldFree, allocateInternal, extraSize, tapeField);
     return alloc;
   }
 
@@ -2961,13 +2991,16 @@ Value *CacheUtility::getCachePointer(llvm::Type *T, bool inForwardPass,
     // received the cache on a tape, from the table.
     Value *offset = nullptr;
     Value *buffer = nullptr;
-    if (!inForwardPass) {
-      Value *key = field != packedCacheFields.end()
-                       ? (Value *)field->second.width
+    // A field of a group read from a tape is read through the group's own
+    // copy of the table.
+    Value *table = field != packedCacheFields.end() && field->second.table
+                       ? (Value *)field->second.table
                        : cache;
+    if (!inForwardPass) {
+      Value *key = field != packedCacheFields.end() ? field->second.key : cache;
       std::tie(offset, buffer) =
-          packedReverseStart(BuilderM, T, ctx, cache, extraSize, key,
-                             sublimits, slotType, available);
+          packedReverseStart(BuilderM, T, ctx, table, extraSize, key, sublimits,
+                             slotType, available);
       if (offset)
         buffer = BuilderM.CreatePointerCast(buffer, types[1]);
     }
@@ -2994,14 +3027,23 @@ Value *CacheUtility::getCachePointer(llvm::Type *T, bool inForwardPass,
     }
     if (!offset) {
       std::tie(offset, buffer) = packedTableStart(
-          BuilderM, types.back(), slotType, buffers, cache, indices);
+          BuilderM, types.back(), slotType, buffers, table, indices);
       buffer = BuilderM.CreatePointerCast(buffer, types[1]);
     }
     auto index = BuilderM.CreateNUWAdd(offset, inner);
     if (field != packedCacheFields.end()) {
-      auto width = BuilderM.CreateLoad(i64, field->second.width);
+      Value *width = field->second.width;
+      if (isa<AllocaInst>(width))
+        width = BuilderM.CreateLoad(i64, width);
       index = BuilderM.CreateNUWAdd(BuilderM.CreateNUWMul(index, width),
                                     BuilderM.getInt64(field->second.index));
+    } else if (AI) {
+      auto late = packedLateFields.find(AI);
+      if (late != packedLateFields.end())
+        index = BuilderM.CreateNUWAdd(
+            BuilderM.CreateNUWMul(index,
+                                  BuilderM.CreateLoad(i64, late->second.width)),
+            BuilderM.CreateLoad(i64, late->second.field));
     }
     auto result = BuilderM.CreateInBoundsGEP(types.front(), buffer, index);
     recordCacheInstructions(storeInInstructionsMap ? AI : nullptr, BuilderM,

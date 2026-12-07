@@ -3636,6 +3636,15 @@ Value *GradientUtils::cacheForReverse(IRBuilder<> &BuilderQ, Value *malloc,
       inLoop = getContext(ctx.Block, lc);
     }
 
+    // The augmented pass may have stored this cache as a field of a packed
+    // cache group: read it as one.
+    const PackedTapeField *tapeField = nullptr;
+    if (inLoop && packedTapeFields) {
+      auto found = packedTapeFields->find(idx < 0 ? 0 : (unsigned)idx);
+      if (found != packedTapeFields->end())
+        tapeField = &found->second;
+    }
+
     if (!inLoop) {
       ret->setName(malloc->getName() + "_fromtape");
       if (omp) {
@@ -3741,7 +3750,28 @@ Value *GradientUtils::cacheForReverse(IRBuilder<> &BuilderQ, Value *malloc,
                       callerOwnedSlots->count(idx < 0 ? 0 : (unsigned)idx);
       AllocaInst *cache = createCacheForScope(
           lctx, malloc->getType(), "mdyncache_fromtape",
-          ((DiffeGradientUtils *)this)->FreeMemory && !borrowed, false);
+          ((DiffeGradientUtils *)this)->FreeMemory && !borrowed, false,
+          /*extraSize*/ nullptr, tapeField);
+      auto packedField = packedCacheFields.find(cache);
+      if (tapeField && (packedField == packedCacheFields.end() ||
+                        !packedField->second.table)) {
+        std::string str;
+        raw_string_ostream ss(str);
+        ss << "A packed cache group's field read from the tape is not packed "
+              "in this pass:\n";
+        ss << "malloc: " << *malloc << " idx: " << idx << "\n";
+        if (CustomErrorHandler) {
+          CustomErrorHandler(str.c_str(), wrap(malloc),
+                             ErrorType::InternalError, nullptr, nullptr,
+                             nullptr);
+        } else {
+          if (auto I = dyn_cast<Instruction>(malloc))
+            EmitFailure("LoopCache", I->getDebugLoc(), I, ss.str());
+          else
+            EmitFailure("LoopCache", DebugLoc(), newFunc, ss.str());
+        }
+        return UndefValue::get(malloc->getType());
+      }
       assert(malloc);
       bool isi1 = malloc->getType()->isIntegerTy() &&
                   cast<IntegerType>(malloc->getType())->getBitWidth() == 1;
@@ -3756,6 +3786,11 @@ Value *GradientUtils::cacheForReverse(IRBuilder<> &BuilderQ, Value *malloc,
 #endif
 #endif
       entryBuilder.CreateStore(ret, cache);
+      // Every field of a group holds the group's table; its first one to be
+      // read stores it in the group's own copy.
+      if (packedField != packedCacheFields.end() && packedField->second.table &&
+          packedTapeTablesStored.insert(packedField->second.table).second)
+        entryBuilder.CreateStore(ret, packedField->second.table);
 
       auto v = lookupValueFromCache(malloc->getType(), /*forwardPass*/ true,
                                     BuilderQ, lctx, cache, isi1,
@@ -3859,6 +3894,34 @@ Value *GradientUtils::cacheForReverse(IRBuilder<> &BuilderQ, Value *malloc,
             erase(preerase);
           }
         } else {
+          // The reads of the cache this pass made, emitted so far, index the
+          // records of the tape's group from here on: the loads of the cache
+          // below become the group's table.
+          if (tapeField) {
+            auto late = packedLateFields.find(found->first);
+            if (late == packedLateFields.end()) {
+              std::string str;
+              raw_string_ostream ss(str);
+              ss << "A cache this pass made is replaced by a packed cache "
+                    "group's field from the tape, but cannot read it as one:\n";
+              ss << "malloc: " << *malloc << " idx: " << idx << "\n";
+              if (CustomErrorHandler) {
+                CustomErrorHandler(str.c_str(), wrap(malloc),
+                                   ErrorType::InternalError, nullptr, nullptr,
+                                   nullptr);
+              } else if (auto I = dyn_cast<Instruction>(malloc)) {
+                EmitFailure("LoopCache", I->getDebugLoc(), I, ss.str());
+              } else {
+                EmitFailure("LoopCache", DebugLoc(), newFunc, ss.str());
+              }
+            } else {
+              auto i64 = Type::getInt64Ty(malloc->getContext());
+              late->second.widthStore->setOperand(
+                  0, ConstantInt::get(i64, tapeField->width));
+              late->second.fieldStore->setOperand(
+                  0, ConstantInt::get(i64, tapeField->field));
+            }
+          }
           // Remove allocations for scopealloc since it is already allocated
           // by the augmented forward pass
           // Remove stores into
@@ -4032,6 +4095,13 @@ Value *GradientUtils::cacheForReverse(IRBuilder<> &BuilderQ, Value *malloc,
     assert(found2 != scopeMap.end());
     assert(found2->second.first);
 
+    // A field of a packed cache group puts the group's table on the tape.
+    // Note where it sits, for the passes that read the tape (packedTapeLayout).
+    auto packedField = packedCacheFields.find(found2->second.first);
+    if (packedField != packedCacheFields.end() && packedField->second.group)
+      packedTapeCandidates[idx] =
+          std::make_pair(packedField->second.group, packedField->second.index);
+
     const auto &allocations = scopeAllocs[found2->second.first];
     CallInst *allocation = allocations.front();
     // A single bounded cache of pointer-free values (integers, floating-point
@@ -4099,6 +4169,28 @@ Value *GradientUtils::cacheForReverse(IRBuilder<> &BuilderQ, Value *malloc,
   llvm::errs()
       << "Fell through on cacheForReverse. This should never happen.\n";
   assert(false);
+}
+
+std::map<unsigned, PackedTapeField> GradientUtils::packedTapeLayout() const {
+  std::map<unsigned, PackedTapeField> layout;
+  std::map<const PackedCacheGroup *, unsigned> groups;
+  for (const auto &candidate : packedTapeCandidates) {
+    const PackedCacheGroup *group = candidate.second.first;
+    assert(group->table && !group->allocations.empty());
+    assert(candidate.first < addedTapeVals.size());
+    assert(!addedTapeVals[candidate.first] ||
+           addedTapeVals[candidate.first]->stripPointerCasts() ==
+               group->allocations.front());
+    // A group of one cache has records of one value and one table to free,
+    // as the cache would have alone: the passes reading the tape read it as
+    // an ungrouped cache.
+    if (group->fields == 1)
+      continue;
+    auto number = groups.emplace(group, groups.size()).first->second;
+    layout[candidate.first] =
+        PackedTapeField{number, candidate.second.second, group->fields};
+  }
+  return layout;
 }
 
 BasicBlock *GradientUtils::prepRematerializedLoopEntry(LoopContext &lc) {
