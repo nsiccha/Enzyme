@@ -41,6 +41,8 @@ entry:
 }
 
 ; CHECK-LABEL: define internal void @diffenested(
-; CHECK: %[[ADD:.+]] = add nsw i64 %inner_lim_minus_2, 1
+; CHECK: %[[FROZEN:.+]] = freeze i1 %guard
+; CHECK-NEXT: %[[GUARDED:.+]] = select i1 %[[FROZEN]], i64 %inner_lim_minus_2, i64 -1
+; CHECK-NEXT: %[[ADD:.+]] = add nsw i64 %[[GUARDED]], 1
 ; CHECK-NEXT: %[[CMP:.+]] = icmp slt i64 %[[ADD]], 0
 ; CHECK-NEXT: %[[LIM:.+]] = select i1 %[[CMP]], i64 0, i64 %[[ADD]]

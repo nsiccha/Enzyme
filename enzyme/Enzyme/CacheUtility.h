@@ -342,6 +342,13 @@ private:
   llvm::ValueMap<llvm::Value *,
                  std::map<llvm::BasicBlock *, llvm::WeakTrackingVH>>
       LimitCache;
+  /// Internal data structure used by getSubLimits: the limitMinus1 of a loop
+  /// whose limit is computed outside the conditions guarding it, made -1
+  /// where one of those conditions fails, keyed by the original limitMinus1,
+  /// the block it is computed in and the loop's header.
+  std::map<std::tuple<llvm::Value *, llvm::BasicBlock *, llvm::BasicBlock *>,
+           llvm::WeakTrackingVH>
+      GuardedLimitCache;
   /// Internal data structure used by getSubLimit to avoid computing the
   /// cumulative loop limit multiple times if possible. Map's a desired pair of
   /// operands to be multiplied (see getSubLimits) and the block the cumulative

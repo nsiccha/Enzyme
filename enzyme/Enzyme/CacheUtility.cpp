@@ -34,6 +34,7 @@
 
 #include "FunctionUtils.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include <utility>
 
 using namespace llvm;
@@ -2511,6 +2512,29 @@ Value *CacheUtility::computeIndexOfChunk(
   return idx;
 }
 
+/// Whether \p V has one value in every iteration of loop \p L and can be
+/// computed at the end of \p Preheader, the block before \p L, without reading
+/// memory or trapping: it is not an instruction of \p L and its block
+/// dominates \p Preheader, or it is a pure, speculatable instruction of \p L
+/// whose operands are such values.
+static bool isInvariantBeforeLoop(Value *V, const Loop *L,
+                                  const BasicBlock *Preheader,
+                                  const DominatorTree &DT,
+                                  unsigned depth = 0) {
+  auto I = dyn_cast<Instruction>(V);
+  if (!I)
+    return isa<Constant>(V) || isa<Argument>(V);
+  if (!L->contains(I))
+    return DT.dominates(I->getParent(), Preheader);
+  if (depth >= 8 || isa<PHINode>(I) || I->mayReadOrWriteMemory() ||
+      !isSafeToSpeculativelyExecute(I))
+    return false;
+  for (auto &op : I->operands())
+    if (!isInvariantBeforeLoop(op, L, Preheader, DT, depth + 1))
+      return false;
+  return true;
+}
+
 /// Given a LimitContext ctx, representing a location inside a loop nest,
 /// break each of the loops up into chunks of loops where each chunk's number
 /// of iterations can be computed at the chunk preheader. Every dynamic loop
@@ -2729,6 +2753,85 @@ CacheUtility::getSubLimits(bool inForwardPass, IRBuilder<> *RB,
           }
           if (canSkipLoop)
             break;
+        }
+      }
+
+      // The limit of a loop computed before the conditions that guard it is
+      // the trip count the loop would have if it were entered. Where a guard
+      // fails, that count is meaningless: negative, or, from the unsigned
+      // division in the trip count of an unrolled or vectorized loop, so
+      // large that the size of the cache overflows. Each condition on an edge
+      // that every path from the header of the chunk's outermost loop to this
+      // loop takes must hold for the loop to run, and one that keeps its value
+      // across the outermost loop can be computed here: where one fails, the
+      // loop never runs in this chunk and its limit is zero.
+      if (canSkipLoop) {
+        auto key = std::make_tuple(limitMinus1, allocationPreheaders[i],
+                                   contexts[i].header);
+        auto found = GuardedLimitCache.find(key);
+        if (found != GuardedLimitCache.end() && found->second) {
+          limitMinus1 = found->second;
+        } else {
+          int outermost = i;
+          while ((unsigned)(outermost + 1) < contexts.size() &&
+                 allocationPreheaders[outermost] !=
+                     contexts[outermost].preheader)
+            ++outermost;
+          // Conditions from the innermost edge outwards, with whether the
+          // edge is the branch's true successor.
+          SmallVector<std::pair<Value *, bool>, 4> conditions;
+          for (int k = i; k < outermost; ++k) {
+            BasicBlock *cur = contexts[k].preheader;
+            while (cur != contexts[k + 1].header) {
+              BasicBlock *pred = cur->getSinglePredecessor();
+              bool direct = pred != nullptr;
+              if (!direct) {
+                auto node = DT.getNode(cur);
+                if (!node || !node->getIDom())
+                  break;
+                pred = node->getIDom()->getBlock();
+              }
+              auto BI = dyn_cast<BranchInst>(pred->getTerminator());
+              if (BI && BI->isConditional() &&
+                  BI->getSuccessor(0) != BI->getSuccessor(1)) {
+                for (unsigned s = 0; s < 2; ++s) {
+                  BasicBlock *succ = BI->getSuccessor(s);
+                  if (direct ? succ == cur
+                             : DT.dominates(BasicBlockEdge(pred, succ), cur)) {
+                    conditions.emplace_back(BI->getCondition(), s == 0);
+                    break;
+                  }
+                }
+              }
+              cur = pred;
+            }
+          }
+          Value *guard = nullptr;
+          if (Loop *chunkLoop = LI.getLoopFor(contexts[outermost].header)) {
+            for (auto &cond : llvm::reverse(conditions)) {
+              if (!isInvariantBeforeLoop(cond.first, chunkLoop,
+                                         allocationPreheaders[i], DT))
+                continue;
+              Value *c = unwrapM(cond.first, allocationBuilder, prevMap,
+                                 UnwrapMode::AttemptFullUnwrap);
+              if (!c)
+                continue;
+              // Where an outer condition fails, an inner one may be poison.
+              c = allocationBuilder.CreateFreeze(c);
+              if (!cond.second)
+                c = allocationBuilder.CreateNot(c);
+              guard = guard ? allocationBuilder.CreateSelect(
+                                  guard, c,
+                                  ConstantInt::getFalse(c->getContext()))
+                            : c;
+            }
+          }
+          if (guard)
+            limitMinus1 = allocationBuilder.CreateSelect(
+                guard, limitMinus1,
+                ConstantInt::getSigned(
+                    cast<IntegerType>(limitMinus1->getType()), -1));
+          GuardedLimitCache[key] = limitMinus1;
         }
       }
 
