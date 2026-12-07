@@ -574,7 +574,12 @@ def symv: CallBlasPattern<(Op $layout, $uplo, $n, $alpha, $A, $lda, $x, $incx, $
                           (BlasCall<"dot"> $n, (Shadow $y), use<"Ax">, ConstantInt<1>)
                           ),
                         /*A*/ (Seq<["tmp", "vector", "n"], [], 1>
-                            // Save the diagonal as we shouldn't add syr2 into it
+                            // Only the uplo triangle of A is stored and read, so a stored
+                            // off-diagonal entry A[i,j] stands for both A[i,j] and A[j,i]:
+                            // its adjoint is alpha (x_i dy_j + dy_i x_j), which syr2 adds.
+                            // A diagonal entry's adjoint is alpha x_i dy_i, half of what syr2
+                            // adds there. Save the diagonal, then take back half of syr2's
+                            // addition to it, as the symm rule does (tmp = -2t, then dA_ii += tmp/2).
                             (BlasCall<"copy"> $n, (First (Shadow $A)), (Add $lda, ConstantInt<1>), use<"tmp">, ConstantInt<1>),
 
                             (BlasCall<"syr2">
@@ -586,7 +591,8 @@ def symv: CallBlasPattern<(Op $layout, $uplo, $n, $alpha, $A, $lda, $x, $incx, $
                               (Shadow $y),
                               (Shadow $A)
                             ),
-                            (BlasCall<"copy"> $n, use<"tmp">, ConstantInt<1>, (First (Shadow $A)), (Add $lda, ConstantInt<1>))
+                            (BlasCall<"axpy"> $n, Constant<"-1">, (First (Shadow $A)), (Add $lda, ConstantInt<1>), use<"tmp">, ConstantInt<1>),
+                            (BlasCall<"axpy"> $n, Constant<"0.5">, use<"tmp">, ConstantInt<1>, (First (Shadow $A)), (Add $lda, ConstantInt<1>))
                         ),
                         /*x*/ (BlasCall<"symv"> $layout, $uplo, $n, $alpha, $A, (ld $A, Char<"N">, $lda, $n, $n), (Shadow $y), Constant<"1.0">, (Shadow $x)),
                         /*beta*/ (BlasCall<"dot"> $n, (Shadow $y), input<"y">),
