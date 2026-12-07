@@ -570,7 +570,8 @@ def symv: CallBlasPattern<(Op $layout, $uplo, $n, $alpha, $A, $lda, $x, $incx, $
                           [cblas_layout, uplo, len, fp, mld<["uplo", "n", "n"]>, vinc<["n"]>, fp, vinc<["n"]>],
                    [
                         /*alpha*/ (Seq<["Ax", "vector", "n"], [], 1>
-                          (BlasCall<"symv"> $layout, $n, Constant<"1.0">, $A, (ld $A, Char<"N">, $lda, $n, $n), $x, Constant<"0.0">, use<"Ax">, ConstantInt<1>),
+                          // Ax := A x, reading the same uplo triangle of A as the primal call.
+                          (BlasCall<"symv"> $layout, $uplo, $n, Constant<"1.0">, $A, (ld $A, Char<"N">, $lda, $n, $n), $x, Constant<"0.0">, use<"Ax">, ConstantInt<1>),
                           (BlasCall<"dot"> $n, (Shadow $y), use<"Ax">, ConstantInt<1>)
                           ),
                         /*A*/ (Seq<["tmp", "vector", "n"], [], 1>
