@@ -3583,6 +3583,23 @@ public:
 
   void visitMemSetInst(llvm::MemSetInst &MS) { visitMemSetCommon(MS); }
 
+  /// The types of the size bytes at ptr as the value ptr is a constant offset
+  /// into describes them, or an empty tree when ptr is no such offset. LLVM
+  /// zeroes or copies a run of adjacent fields of a record with one call, and
+  /// may address that call from an earlier field's pointer (field 0 plus 8
+  /// bytes). Type analysis gives a field's pointer only the field's own bytes,
+  /// so such an address has no type past the pointer, while the record's tree
+  /// types every byte of the run.
+  TypeTree typeFromPointerBase(llvm::Value *ptr, size_t size) {
+    using namespace llvm;
+    auto &DL = gutils->oldFunc->getParent()->getDataLayout();
+    int64_t offset = 0;
+    Value *base = GetPointerBaseWithConstantOffset(ptr, offset, DL);
+    if (!base || base == ptr || offset < 0 || offset > INT_MAX)
+      return TypeTree();
+    return TR.query(base).Data0().ShiftIndices(DL, (int)offset, size, 0);
+  }
+
   void visitMemSetCommon(llvm::CallInst &MS) {
     using namespace llvm;
 
@@ -3835,6 +3852,11 @@ public:
           }
           vd = vd2;
         }
+      }
+      if (!vd.isKnownPastPointer()) {
+        auto baseTT = typeFromPointerBase(MS.getOperand(0), size);
+        if (baseTT.isKnownPastPointer())
+          vd = std::move(baseTT);
       }
       if (!vd.isKnownPastPointer()) {
         if (looseTypeAnalysis) {
@@ -4185,6 +4207,14 @@ public:
            Mode == DerivativeMode::ForwardModeError) &&
           (!gutils->isConstantValue(orig_src) && !gutils->runtimeActivity)) {
         errorIfNoType = false;
+      }
+
+      if (!vd.isKnownPastPointer()) {
+        auto baseTT = typeFromPointerBase(orig_dst, size);
+        if (!baseTT.isKnownPastPointer())
+          baseTT = typeFromPointerBase(orig_src, size).PurgeAnything();
+        if (baseTT.isKnownPastPointer())
+          vd = std::move(baseTT);
       }
 
       if (!vd.isKnownPastPointer()) {
