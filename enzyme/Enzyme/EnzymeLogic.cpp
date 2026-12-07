@@ -505,6 +505,35 @@ struct CacheAnalysis {
     return false;
   }
 
+  // For a block, the blocks a path of one or more edges leads from to it.
+  std::map<BasicBlock *, SmallPtrSet<BasicBlock *, 32>> blocksReaching;
+
+  // Whether I can run before J in one call of the function: I comes before
+  // J in their block, I is J, or a path of one or more edges leads from I's
+  // block to J's (around a loop, too). This is what
+  // llvm::isPotentiallyReachable answers, except that it answers true
+  // whenever it has explored 32 blocks without an answer: in a large
+  // function, a use far after a call would count as one that can run
+  // before it. The proofs below would then fail for every write in such a
+  // function. The blocks that reach J's block are found once per block.
+  bool mayRunBefore(Instruction *I, Instruction *J) {
+    auto IB = I->getParent(), JB = J->getParent();
+    if (IB == JB && (I == J || I->comesBefore(J)))
+      return true;
+    auto found = blocksReaching.find(JB);
+    if (found == blocksReaching.end()) {
+      auto &reaching = blocksReaching[JB];
+      SmallVector<BasicBlock *, 16> todo(pred_begin(JB), pred_end(JB));
+      while (!todo.empty()) {
+        auto B = todo.pop_back_val();
+        if (reaching.insert(B).second)
+          todo.append(pred_begin(B), pred_end(B));
+      }
+      return reaching.count(IB);
+    }
+    return found->second.count(IB);
+  }
+
   std::map<std::pair<Instruction *, CallInst *>, bool> unexposedAllocations;
 
   // Whether V is an object this function creates: a stack slot, or the
@@ -552,7 +581,7 @@ struct CacheAnalysis {
         auto I = dyn_cast<Instruction>(U);
         if (!I)
           return unexposedAllocations[key] = false;
-        if (!isPotentiallyReachable(I, callsite, nullptr, &OrigDT, &OrigLI))
+        if (!mayRunBefore(I, callsite))
           continue;
         if (isa<CmpInst>(I) || isAnyBranch(I) || isa<SwitchInst>(I))
           continue;
@@ -628,7 +657,7 @@ struct CacheAnalysis {
     if (!slot)
       return false;
     if (auto VI = dyn_cast<Instruction>(S->getValueOperand()))
-      if (isPotentiallyReachable(S, VI, nullptr, &OrigDT, &OrigLI))
+      if (mayRunBefore(S, VI))
         return false;
     SmallVector<Value *, 8> todo{slot};
     SmallPtrSet<Value *, 16> seen;
@@ -649,14 +678,12 @@ struct CacheAnalysis {
         if (auto SI = dyn_cast<StoreInst>(J)) {
           if (SI->getValueOperand() == V)
             return false;
-          if (SI != S &&
-              isPotentiallyReachable(S, SI, nullptr, &OrigDT, &OrigLI))
+          if (SI != S && mayRunBefore(S, SI))
             return false;
           continue;
         }
         if (auto MI = dyn_cast<MemIntrinsic>(J)) {
-          if (MI->getRawDest() == V &&
-              isPotentiallyReachable(S, MI, nullptr, &OrigDT, &OrigLI))
+          if (MI->getRawDest() == V && mayRunBefore(S, MI))
             return false;
           continue;
         }
@@ -796,7 +823,7 @@ struct CacheAnalysis {
         auto I = dyn_cast<Instruction>(U.getUser());
         if (!I)
           return true;
-        if (!isPotentiallyReachable(I, J, nullptr, &OrigDT, &OrigLI))
+        if (!mayRunBefore(I, J))
           continue;
         if (isa<LoadInst>(I) || isa<CmpInst>(I) || isa<MemIntrinsic>(I))
           continue;
