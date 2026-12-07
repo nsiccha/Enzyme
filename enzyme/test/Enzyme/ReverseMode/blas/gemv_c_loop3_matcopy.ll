@@ -200,13 +200,21 @@ entry:
 ; CHECK-DAG:   %[[r40:.+]] = select i1 true, double* %x0, double* %"v0'"
 ; CHECK-NEXT:   call void @cblas_dger(i32 101, i32 %N, i32 %N, double 1.000000e-03, double* %[[r39]], i32 1, double* %[[r40]], i32 1, double* %"K'", i32 %N)
 ; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %K, i32 %N, double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[isz1:.+]] = icmp eq i32 %N, 0
+; CHECK-NEXT:   %[[isz2:.+]] = icmp eq i32 %N, 0
 ; CHECK-NEXT:   %[[i47:.+]] = select i1 true, i32 %N, i32 %N
 ; CHECK-DAG:   %[[r42:.+]] = select i1 true, double* %"v0'", double* %cache.x
 ; CHECK-DAG:   %[[r43:.+]] = select i1 true, double* %cache.x, double* %"v0'"
 ; CHECK-NEXT:   call void @cblas_dger(i32 101, i32 %N, i32 %N, double 1.000000e-03, double* %[[r42]], i32 1, double* %[[r43]], i32 1, double* %"K'", i32 %N)
-; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A, i32 %N, double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[empty1:.+]] = icmp slt i32 %N, 1
+; CHECK-NEXT:   %[[ld2:.+]] = select i1 %[[empty1]], i32 1, i32 %N
+; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A, i32 %[[ld2]], double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[isz3:.+]] = icmp eq i32 %N, 0
+; CHECK-NEXT:   %[[isz4:.+]] = icmp eq i32 %N, 0
 ; CHECK-NEXT:   %[[i49:.+]] = select i1 true, i32 %N, i32 %N
-; CHECK-NEXT:   %[[soz1:.+]] = icmp sle i32 %[[i49]], 0
+; CHECK-NEXT:   %[[ld5:.+]] = select i1 %[[isz4]], i32 0, i32 %[[i49]]
+; CHECK-NEXT:   %[[ld7:.+]] = select i1 %[[isz3]], i32 0, i32 %[[ld5]]
+; CHECK-NEXT:   %[[soz1:.+]] = icmp sle i32 %[[ld7]], 0
 ; CHECK-NEXT:   %[[i50:.+]] = bitcast double* %cache.A to i8*
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %[[i50]])
 ; CHECK-NEXT:   %[[i51:.+]] = bitcast double* %cache.x to i8*
@@ -214,9 +222,15 @@ entry:
 ; CHECK-DAG:   %[[r48:.+]] = select i1 true, double* %"v0'", double* %cache.x8
 ; CHECK-DAG:   %[[r49:.+]] = select i1 true, double* %cache.x8, double* %"v0'"
 ; CHECK-NEXT:   call void @cblas_dger(i32 101, i32 %N, i32 %N, double 1.000000e-03, double* %[[r48]], i32 1, double* %[[r49]], i32 1, double* %"K'", i32 %N)
-; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A5, i32 %N, double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[empty3:.+]] = icmp slt i32 %N, 1
+; CHECK-NEXT:   %[[ld4:.+]] = select i1 %[[empty3]], i32 1, i32 %N
+; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A5, i32 %[[ld4]], double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[isz8:.+]] = icmp eq i32 %N, 0
+; CHECK-NEXT:   %[[isz9:.+]] = icmp eq i32 %N, 0
 ; CHECK-NEXT:   %[[i53:.+]] = select i1 true, i32 %N, i32 %N
-; CHECK-NEXT:   %[[soz2:.+]] = icmp sle i32 %[[i53]], 0
+; CHECK-NEXT:   %[[ld10:.+]] = select i1 %[[isz9]], i32 0, i32 %[[i53]]
+; CHECK-NEXT:   %[[ld11:.+]] = select i1 %[[isz8]], i32 0, i32 %[[ld10]]
+; CHECK-NEXT:   %[[soz2:.+]] = icmp sle i32 %[[ld11]], 0
 ; CHECK-NEXT:   %[[i54:.+]] = bitcast double* %cache.A5 to i8*
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %[[i54]])
 ; CHECK-NEXT:   %[[i55:.+]] = bitcast double* %cache.x8 to i8*
@@ -224,9 +238,15 @@ entry:
 ; CHECK-DAG:   %[[r54:.+]] = select i1 true, double* %"v0'", double* %cache.x16
 ; CHECK-DAG:   %[[r55:.+]] = select i1 true, double* %cache.x16, double* %"v0'"
 ; CHECK-NEXT:   call void @cblas_dger(i32 101, i32 %N, i32 %N, double 1.000000e-03, double* %[[r54]], i32 1, double* %[[r55]], i32 1, double* %"K'", i32 %N)
-; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A13, i32 %N, double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[empty5:.+]] = icmp slt i32 %N, 1
+; CHECK-NEXT:   %[[ld6:.+]] = select i1 %[[empty5]], i32 1, i32 %N
+; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A13, i32 %[[ld6]], double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[isz12:.+]] = icmp eq i32 %N, 0
+; CHECK-NEXT:   %[[isz13:.+]] = icmp eq i32 %N, 0
 ; CHECK-NEXT:   %[[i57:.+]] = select i1 true, i32 %N, i32 %N
-; CHECK-NEXT:   %[[soz3:.+]] = icmp sle i32 %[[i57]], 0
+; CHECK-NEXT:   %[[ld14:.+]] = select i1 %[[isz13]], i32 0, i32 %[[i57]]
+; CHECK-NEXT:   %[[ld15:.+]] = select i1 %[[isz12]], i32 0, i32 %[[ld14]]
+; CHECK-NEXT:   %[[soz3:.+]] = icmp sle i32 %[[ld15]], 0
 ; CHECK-NEXT:   %[[i58:.+]] = bitcast double* %cache.A13 to i8*
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %[[i58]])
 ; CHECK-NEXT:   %[[i59:.+]] = bitcast double* %cache.x16 to i8*
@@ -234,9 +254,15 @@ entry:
 ; CHECK-DAG:   %[[r60:.+]] = select i1 true, double* %"v0'", double* %cache.x24
 ; CHECK-DAG:   %[[r61:.+]] = select i1 true, double* %cache.x24, double* %"v0'"
 ; CHECK-NEXT:   call void @cblas_dger(i32 101, i32 %N, i32 %N, double 1.000000e-03, double* %[[r60]], i32 1, double* %[[r61]], i32 1, double* %"K'", i32 %N)
-; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A21, i32 %N, double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[empty7:.+]] = icmp slt i32 %N, 1
+; CHECK-NEXT:   %[[ld8:.+]] = select i1 %[[empty7]], i32 1, i32 %N
+; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A21, i32 %[[ld8]], double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[isz16:.+]] = icmp eq i32 %N, 0
+; CHECK-NEXT:   %[[isz17:.+]] = icmp eq i32 %N, 0
 ; CHECK-NEXT:   %[[i61:.+]] = select i1 true, i32 %N, i32 %N
-; CHECK-NEXT:   %[[soz4:.+]] = icmp sle i32 %[[i61]], 0
+; CHECK-NEXT:   %[[ld18:.+]] = select i1 %[[isz17]], i32 0, i32 %[[i61]]
+; CHECK-NEXT:   %[[ld19:.+]] = select i1 %[[isz16]], i32 0, i32 %[[ld18]]
+; CHECK-NEXT:   %[[soz4:.+]] = icmp sle i32 %[[ld19]], 0
 ; CHECK-NEXT:   %[[i62:.+]] = bitcast double* %cache.A21 to i8*
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %[[i62]])
 ; CHECK-NEXT:   %[[i63:.+]] = bitcast double* %cache.x24 to i8*

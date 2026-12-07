@@ -972,7 +972,23 @@ void rev_call_arg(bool forward, const DagInit *ruleDag,
         os << "{get_cached_mat_width(Builder2, ";
         rev_call_arg(forward, Dag, pattern, 1, os, vars);
         os << ", arg_" << ldName << ", arg_" << dim1Name << ", arg_" << dim2Name
-           << ", cache_" << matName << ", byRef, cublas)}";
+           << ", cache_" << matName << ", byRef, cublas, intType, const_one)}";
+        return;
+      }
+      if (Def->getName() == "DenseLd") {
+        // (DenseLd $m): the leading dimension max(1, $m) of a dense $m-row
+        // buffer the rule allocates (see get_blas_dense_ld).
+        if (Dag->getNumArgs() != 1)
+          PrintFatalError(pattern.getLoc(),
+                          "only 1-arg DenseLd operands supported");
+        os << "({ SmallVector<Value *, 1> dense_ld_rows;\n";
+        os << "    for (auto tmp : ";
+        rev_call_arg(forward, Dag, pattern, 0, os, vars);
+        os << ") dense_ld_rows.push_back(tmp);\n";
+        os << "    assert(dense_ld_rows.size() == 1);\n";
+        os << "    SmallVector<Value *, 1> vs = {get_blas_dense_ld(Builder2, "
+              "dense_ld_rows[0], byRef, intType, const_one)};\n";
+        os << "    vs; })";
         return;
       }
       if (Def->getName() == "is_zero") {
@@ -2278,7 +2294,10 @@ void emit_dag(bool forward, Twine resultVarName, const DagInit *ruleDag,
        << "current->getName() + \"_loop\");\n"
        << "      auto endBlock = gutils->addReverseBlock(loopBlock,"
        << "current->getName() + \"_end\", /*fork*/true, /*push*/false);\n";
-    os << "      Builder2.CreateCondBr(Builder2.CreateICmpEQ(lim, "
+    // A count below 1 runs no iteration. An empty dimension makes a bound
+    // such as (Sub $n, 1) negative, and the loop's exit test (lim == i + 1)
+    // would then never hold.
+    os << "      Builder2.CreateCondBr(Builder2.CreateICmpSLE(lim, "
           "ConstantInt::get(lim->getType(), 0)), endBlock, loopBlock);\n";
     os << "      Builder2.SetInsertPoint(loopBlock);\n";
     os << "      auto phi_" << idx

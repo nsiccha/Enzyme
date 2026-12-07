@@ -120,6 +120,12 @@ class FAdd<string _tmp=""> {
 // if $transa = 'N', then use $m.
 // else use $n
 def ld : MagicInst; // (ld $A, $transa $lda, $m, $n): 
+// (DenseLd $m): max(1, $m), the leading dimension of a dense $m-row buffer the
+// rule allocates itself (a use<"..."> scratch matrix or an input<"..."> copy).
+// BLAS and LAPACK refuse a leading dimension below 1 even for an empty matrix,
+// so passing $m itself would make every call on the buffer an illegal-argument
+// error when $m is 0. (ld ...) applies the same bound to a cached argument.
+def DenseLd : MagicInst;
 
 // placeholder name
 class BlasCall<string _s> {
@@ -336,12 +342,18 @@ def asum : CallBlasPattern<(Op $n, $x, $incx),
 // y = alpha Ax + beta y
 // FWD: dy = dalpha Ax + alpha dA x + alpha A dx + dbeta y + beta dy
 // currently assumes for vector dimensions that transa = 'N' and gets dimensions wrong otherwise
+// gemv returns at once when m or n is 0 (reference BLAS and OpenBLAS), leaving
+// y as it was even when y itself is not empty, so beta does not scale it. The
+// reverse rules for alpha, beta and y therefore work on length
+// (ISelect (is_zero $m), 0, (ISelect (is_zero $n), 0, len(y))): with an empty
+// dimension they leave dy as it is and add nothing to dalpha and dbeta (the
+// scratch Ax, which gemv does not write then, is not read).
 def gemv : CallBlasPattern<(Op $layout, $transa, $m, $n, $alpha, $A, $lda, $x, $incx, $beta, $y, $incy),
                   ["y"], [cblas_layout, trans,  len, len,  fp,   mld<["m", "n"]>,      vinc<["transa", "n", "m"]>,      fp,    vinc<["transa", "m", "n"]>],
                   [
                   /* alpha  */  (Seq<["Ax", "is_normal", "transa", "m", "n"], [], 1>
                       (BlasCall<"gemv"> $layout, $transa, $m, $n, Constant<"1.0">, $A, (ld $A, Char<"N">, $lda, $m, $m), $x, Constant<"0.0">, use<"Ax">, ConstantInt<1>),
-                      (BlasCall<"dot"> (Rows $transa, $m, $n), (Shadow $y), use<"Ax">, ConstantInt<1>)),
+                      (BlasCall<"dot"> (ISelect (is_zero $m), ConstantInt<0>, (ISelect (is_zero $n), ConstantInt<0>, (Rows $transa, $m, $n))), (Shadow $y), use<"Ax">, ConstantInt<1>)),
 
                       //if (is_normal $transa) {
                       //  call sger(m, n, alpha, ya, incy, x, incx, Aa, lda)
@@ -350,9 +362,9 @@ def gemv : CallBlasPattern<(Op $layout, $transa, $m, $n, $alpha, $A, $lda, $x, $
                       //}
                   /* A      */  (BlasCall<"ger">  $layout, $m, $n, $alpha, (Rows $transa, (Concat (Shadow $y), $x), (Concat $x, (Shadow $y))), (Shadow $A)),
                   /* x      */  (BlasCall<"gemv"> $layout, transpose<"transa">, $m, $n, $alpha, $A, (ld $A, Char<"N">, $lda, $m, $m), (Shadow $y), Constant<"1.0">, (Shadow $x)),
-                  /* beta   */  (BlasCall<"dot"> (Rows $transa, $m, $n), (Shadow $y), input<"y">),
+                  /* beta   */  (BlasCall<"dot"> (ISelect (is_zero $m), ConstantInt<0>, (ISelect (is_zero $n), ConstantInt<0>, (Rows $transa, $m, $n))), (Shadow $y), input<"y">),
                   // beta dy, with BLAS semantics: beta == 0 overwrites dy instead of scaling it
-                  /* y      */  (ScaleOrZero<""> (BlasCall<"scal"> (Rows $transa, $m, $n), $beta, (Shadow $y)))
+                  /* y      */  (ScaleOrZero<""> (BlasCall<"scal"> (ISelect (is_zero $m), ConstantInt<0>, (ISelect (is_zero $n), ConstantInt<0>, (Rows $transa, $m, $n))), $beta, (Shadow $y)))
                   ],
                   (Seq<[], ["beta1"], 1>
                     (BlasCall<"axpy"> (Rows $transa, $m, $n), (Shadow $beta), $y, (Shadow $y)),
@@ -408,7 +420,7 @@ def gemm : CallBlasPattern<(Op $layout, $transa, $transb, $m, $n, $k, $alpha, $A
                   [
                   
                   /* alpha */ (Seq<["AB", "product", "m", "n"], [], 1> 
-                      (BlasCall<"gemm"> $layout, $transa, $transb, $m, $n, $k, Constant<"1.0">, $A, (ld $A, $transa, $lda, $k, $m), $B, (ld $B, $transb, $ldb, $k, $n), Constant<"0.0">, use<"AB">, $m),// TODO: check if last arg should be $m or $n
+                      (BlasCall<"gemm"> $layout, $transa, $transb, $m, $n, $k, Constant<"1.0">, $A, (ld $A, $transa, $lda, $k, $m), $B, (ld $B, $transb, $ldb, $k, $n), Constant<"0.0">, use<"AB">, (DenseLd $m)),// TODO: check if last arg should be $m or $n
                       (FrobInnerProd<""> $m, $n, (Shadow $C), use<"AB">)),
                   /* A     */ (BlasCall<"gemm"> $layout, (Rows $transa, 
                                                     (Concat $transa, transpose<"transb">, $m, $k), 
@@ -464,13 +476,13 @@ def trmm : CallBlasPattern<(Op $layout, $side, $uplo, $transa, $diag, $m, $n, $a
                         )
                     ),
                     $alpha,
-                    (Lookup $layout, (ISelect (BXor (is_left $side), (Not (Rows $transa))), (Shadow $B), (Concat input<"B">, $m)),
+                    (Lookup $layout, (ISelect (BXor (is_left $side), (Not (Rows $transa))), (Shadow $B), (Concat input<"B">, (DenseLd $m))),
                         (ISelect (BAnd (is_left $side), (is_lower $uplo)), (Sub (Add $i, (is_diag_int $diag)), ConstantInt<1>), ConstantInt<0>),
                         (ISelect (BAnd (Not (is_left $side)), (is_lower $uplo)), (Sub (Add $i, (is_diag_int $diag)), ConstantInt<1>), ConstantInt<0>)),
-                    (First (Lookup $layout, (ISelect (BXor (is_left $side), (Not (Rows $transa))), (Concat input<"B">, $m), (Shadow $B)),
+                    (First (Lookup $layout, (ISelect (BXor (is_left $side), (Not (Rows $transa))), (Concat input<"B">, (DenseLd $m)), (Shadow $B)),
                         (ISelect (is_left $side), (Sub $i, ConstantInt<1>), ConstantInt<0>),
                         (ISelect (is_left $side), ConstantInt<0>, (Sub $i, ConstantInt<1>)))),
-                    (ISelect (is_left $side), (ISelect (BXor (is_left $side), (Not (Rows $transa))), $m, $ldb), ConstantInt<1>),
+                    (ISelect (is_left $side), (ISelect (BXor (is_left $side), (Not (Rows $transa))), (DenseLd $m), $ldb), ConstantInt<1>),
                     Constant<"1">,
                     (First (Lookup $layout, (Shadow $A),
                         (ISelect (is_lower $uplo), (Sub (Add $i, (is_diag_int $diag)), ConstantInt<1>), ConstantInt<0>),
@@ -700,7 +712,7 @@ def trtrs : CallBlasPattern<(Op $layout, $uplo, $trans, $diag, $n, $nrhs, $A, $l
                   [
                   /* a     */ 
                     (Seq<["tri", "triangular", "n"], [], 1>
-                      (BlasCall<"lacpy"> $layout, $uplo, $n, $n, (Shadow $A), use<"tri">, $n),
+                      (BlasCall<"lacpy"> $layout, $uplo, $n, $n, (Shadow $A), use<"tri">, (DenseLd $n)),
                       (BlasCall<"gemm">
                         $layout,
                         Char<"N">,
@@ -716,14 +728,14 @@ def trtrs : CallBlasPattern<(Op $layout, $uplo, $trans, $diag, $n, $nrhs, $A, $l
                           (Concat $B, (ld $B, Char<"N">, $ldb, $n, $n)),
                           (Shadow $B)),
                         Constant<"1">,
-                        use<"tri">, $n),
+                        use<"tri">, (DenseLd $n)),
 
                       (BlasCall<"copy"> 
                           (ISelect (is_nonunit $diag), ConstantInt<0>, $n),
                           (First (Shadow $A)), (Add $lda, ConstantInt<1>),
                           use<"tri">, (Add $n, ConstantInt<1>)),
 
-                      (BlasCall<"lacpy"> $layout, $uplo, $n, $n, use<"tri">, $n, (Shadow $A))
+                      (BlasCall<"lacpy"> $layout, $uplo, $n, $n, use<"tri">, (DenseLd $n), (Shadow $A))
                       ),
                   /* b     */ (BlasCall<"trtrs"> $layout, $uplo, transpose<"trans">, $diag, $n, $nrhs, $A, (ld $A, Char<"N">, $lda, $n, $n), (Shadow $B), Alloca<1>),
                   ]
@@ -820,9 +832,9 @@ def potrf: CallBlasPattern<(Op $layout, $uplo, $n, $A, $lda, $info),
                   [
                     /* A     */ 
                   (Seq<["ztri", "zerotriangular", "n"], [], 1>
-                      (BlasCall<"lacpy"> $layout, $uplo, $n, $n, (Shadow $A), use<"ztri">, $n),
+                      (BlasCall<"lacpy"> $layout, $uplo, $n, $n, (Shadow $A), use<"ztri">, (DenseLd $n)),
                       
-                      (BlasCall<"trmm"> $layout, (uplo_to_side $uplo), $uplo, Char<"T">, Char<"N">, $n, $n, Constant<"1.0">, $A, (ld $A, Char<"N">, $lda, $n, $n), use<"ztri">, $n),
+                      (BlasCall<"trmm"> $layout, (uplo_to_side $uplo), $uplo, Char<"T">, Char<"N">, $n, $n, Constant<"1.0">, $A, (ld $A, Char<"N">, $lda, $n, $n), use<"ztri">, (DenseLd $n)),
 
                       (Seq<["tmp", "vector", "n"], [], 1>
                         
@@ -830,13 +842,13 @@ def potrf: CallBlasPattern<(Op $layout, $uplo, $n, $A, $lda, $info),
                         (BlasCall<"copy"> $n, use<"ztri">, (Add $n, ConstantInt<1>), use<"tmp">, ConstantInt<1>),
                         (BlasCall<"scal"> $n, Constant<"0.5">, use<"tmp">, ConstantInt<1>),
 
-                        (BlasCall<"lascl"> $layout, (flip_uplo $uplo), ConstantInt<0>, ConstantInt<0>, Constant<"1.0">, Constant<"0.0">, $n, $n, use<"ztri">, $n, Alloca<1>),
+                        (BlasCall<"lascl"> $layout, (flip_uplo $uplo), ConstantInt<0>, ConstantInt<0>, Constant<"1.0">, Constant<"0.0">, $n, $n, use<"ztri">, (DenseLd $n), Alloca<1>),
                         (BlasCall<"copy"> $n, use<"tmp">, ConstantInt<1>, use<"ztri">, (Add $n, ConstantInt<1>))
                       ),
                       
-                      (BlasCall<"trsm"> $layout, (uplo_to_rside $uplo), $uplo, Char<"N">, Char<"N">, $n, $n, Constant<"1.0">, $A, (ld $A, Char<"N">, $lda, $n, $n), use<"ztri">, $n),
+                      (BlasCall<"trsm"> $layout, (uplo_to_rside $uplo), $uplo, Char<"N">, Char<"N">, $n, $n, Constant<"1.0">, $A, (ld $A, Char<"N">, $lda, $n, $n), use<"ztri">, (DenseLd $n)),
                       
-                      (BlasCall<"trsm"> $layout, (uplo_to_side $uplo), $uplo, Char<"T">, Char<"N">, $n, $n, Constant<"1.0">, $A, (ld $A, Char<"N">, $lda, $n, $n), use<"ztri">, $n) ,
+                      (BlasCall<"trsm"> $layout, (uplo_to_side $uplo), $uplo, Char<"T">, Char<"N">, $n, $n, Constant<"1.0">, $A, (ld $A, Char<"N">, $lda, $n, $n), use<"ztri">, (DenseLd $n)) ,
 
                       (For<"i", 0> (ISelect (is_zero $n), ConstantInt<0>, (Sub $n, ConstantInt<1>)),
                         (BlasCall<"axpy">
@@ -872,11 +884,11 @@ def potrf: CallBlasPattern<(Op $layout, $uplo, $n, $A, $lda, $info),
                             )
                         )
                       ),
-                     (BlasCall<"lacpy"> $layout, $uplo, $n, $n, use<"ztri">, $n, (Shadow $A))
+                     (BlasCall<"lacpy"> $layout, $uplo, $n, $n, use<"ztri">, (DenseLd $n), (Shadow $A))
                   )
                   ],
                   (Seq<["tri", "triangular", "n"], [], 0>
-                      (BlasCall<"lacpy"> $layout, (flip_uplo $uplo), $n, $n, (Shadow $A), use<"tri">, $n),
+                      (BlasCall<"lacpy"> $layout, (flip_uplo $uplo), $n, $n, (Shadow $A), use<"tri">, (DenseLd $n)),
                       
                       // The full Hermitian (real: symmetric) tangent of A from its
                       // stored triangle: the other triangle is conjugated and, for a
@@ -901,7 +913,7 @@ def potrf: CallBlasPattern<(Op $layout, $uplo, $n, $A, $lda, $info),
                         (BlasCall<"trmm"> $layout, (uplo_to_side $uplo), $uplo, Char<"N">, Char<"N">, $n, $n, Constant<"1.0">, $A, $lda, (Shadow $A)),    
                         // Restore the flipped side, but saving our computed diagonal
                         (BlasCall<"copy"> $n, (First (Shadow $A)), (Add $lda, ConstantInt<1>), use<"tmp">, ConstantInt<1>),
-                        (BlasCall<"lacpy"> $layout, (flip_uplo $uplo), $n, $n, use<"tri">, $n, (Shadow $A)),
+                        (BlasCall<"lacpy"> $layout, (flip_uplo $uplo), $n, $n, use<"tri">, (DenseLd $n), (Shadow $A)),
                         (BlasCall<"copy"> $n, use<"tmp">, ConstantInt<1>, (First (Shadow $A)), (Add $lda, ConstantInt<1>))
                     )
                   )
@@ -914,14 +926,14 @@ def potrs: CallBlasPattern<(Op $layout, $uplo, $n, $nrhs, $A, $lda, $B, $ldb, $i
                   [
                     (Seq<["tri", "triangular", "n"], [], 1>
 
-                      (BlasCall<"syr2k"> $layout, Char<"U">, Char<"N">, $n, $nrhs, Constant<"1.0">, input<"B">, $n, (Shadow $B), Constant<"0.0">, use<"tri">, $n),
+                      (BlasCall<"syr2k"> $layout, Char<"U">, Char<"N">, $n, $nrhs, Constant<"1.0">, input<"B">, (DenseLd $n), (Shadow $B), Constant<"0.0">, use<"tri">, (DenseLd $n)),
                       (CopyLowerToUpper<""> $layout, Char<"U">, (Concat use<"tri">, $n), $n),
 
-                      (BlasCall<"trsm"> $layout, (uplo_to_rside $uplo), $uplo, Char<"T">, Char<"N">, $n, $n, Constant<"1.0">, $A, (ld $A, Char<"N">, $lda, $n, $n), use<"tri">, $n),
+                      (BlasCall<"trsm"> $layout, (uplo_to_rside $uplo), $uplo, Char<"T">, Char<"N">, $n, $n, Constant<"1.0">, $A, (ld $A, Char<"N">, $lda, $n, $n), use<"tri">, (DenseLd $n)),
                       
-                      (BlasCall<"trsm"> $layout, (uplo_to_side $uplo), $uplo, Char<"N">, Char<"N">, $n, $n, Constant<"1.0">, $A, (ld $A, Char<"N">, $lda, $n, $n), use<"tri">, $n),
+                      (BlasCall<"trsm"> $layout, (uplo_to_side $uplo), $uplo, Char<"N">, Char<"N">, $n, $n, Constant<"1.0">, $A, (ld $A, Char<"N">, $lda, $n, $n), use<"tri">, (DenseLd $n)),
                       
-                      (BlasCall<"trsm"> $layout, (uplo_to_side $uplo), $uplo, Char<"T">, Char<"N">, $n, $n, Constant<"1.0">, $A, (ld $A, Char<"N">, $lda, $n, $n), use<"tri">, $n),
+                      (BlasCall<"trsm"> $layout, (uplo_to_side $uplo), $uplo, Char<"T">, Char<"N">, $n, $n, Constant<"1.0">, $A, (ld $A, Char<"N">, $lda, $n, $n), use<"tri">, (DenseLd $n)),
 
 
                       (For<"i", 0> $n,

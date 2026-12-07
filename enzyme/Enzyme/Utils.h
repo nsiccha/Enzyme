@@ -2818,11 +2818,26 @@ llvm::Value *to_blas_fp_callconv(llvm::IRBuilder<> &B, llvm::Value *V,
 /// `val + val*im`. Here the real lane holds `val` and the imaginary lane zero.
 llvm::Constant *getBlasFPConstant(llvm::Type *fpType, double val);
 
+/// The leading dimension of a dense buffer with `rows` rows that Enzyme
+/// allocates itself (a scratch matrix of a rule, or a cached copy of a matrix
+/// argument): max(1, rows). BLAS and LAPACK refuse a leading dimension below 1
+/// even for an empty matrix: the reference `xerbla` reports the argument and
+/// the call returns without computing.
+/// `rows` is in the BLAS calling convention (the value, or a pointer to it when
+/// `byRef`), and so is the result: by reference it selects between `rows` and
+/// `one`, the integer 1 in that convention (as `to_blas_callconv` makes it).
+llvm::Value *get_blas_dense_ld(llvm::IRBuilder<> &B, llvm::Value *rows,
+                               bool byRef, llvm::IntegerType *intType,
+                               llvm::Value *one);
+
+/// The leading dimension of a matrix argument: `arg_ld` if it is not cached,
+/// else that of its dense cached copy (see get_blas_dense_ld).
 llvm::Value *get_cached_mat_width(llvm::IRBuilder<> &B,
                                   llvm::ArrayRef<llvm::Value *> trans,
                                   llvm::Value *arg_ld, llvm::Value *dim_1,
                                   llvm::Value *dim_2, bool cacheMat, bool byRef,
-                                  bool cublas);
+                                  bool cublas, llvm::IntegerType *intType,
+                                  llvm::Value *one);
 
 template <typename T>
 static inline void append(llvm::SmallVectorImpl<T> &vec) {}

@@ -54,7 +54,9 @@ entry:
 ; CHECK-NEXT:   %mallocsize = mul nuw nsw i32 %0, 8
 ; CHECK-NEXT:   %malloccall = tail call noalias nonnull i8* @malloc(i32 %mallocsize), !enzyme_cache_alloc ![[alloc1:[0-9]+]]
 ; CHECK-NEXT:   %cache.A = bitcast i8* %malloccall to double*
-; CHECK-NEXT:   call void @cblas_dlacpy(i32 101, i8 0, i32 %N, i32 %N, double* %K, i32 %N, double* %cache.A, i32 %N)
+; CHECK-NEXT:   %[[empty1:.+]] = icmp slt i32 %N, 1
+; CHECK-NEXT:   %[[ld2:.+]] = select i1 %[[empty1]], i32 1, i32 %N
+; CHECK-NEXT:   call void @cblas_dlacpy(i32 101, i8 0, i32 %N, i32 %N, double* %K, i32 %N, double* %cache.A, i32 %[[ld2]])
 ; CHECK-NEXT:   %mallocsize1 = mul nuw nsw i32 %N, 8
 ; CHECK-NEXT:   %malloccall2 = tail call noalias nonnull i8* @malloc(i32 %mallocsize1), !enzyme_cache_alloc ![[alloc2:[0-9]+]]
 ; CHECK-NEXT:   %[[i2:.+]] = load i8**, i8*** %malloccall2_cache, align 8, !dereferenceable ![[deref1:[0-9]+]], !invariant.group !2
@@ -106,9 +108,15 @@ entry:
 ; CHECK-DAG:   %[[r20:.+]] = select i1 true, double* %"v0'", double* %cache.x_unwrap
 ; CHECK-DAG:   %[[r21:.+]] = select i1 true, double* %cache.x_unwrap, double* %"v0'"
 ; CHECK-NEXT:   call void @cblas_dger(i32 101, i32 %N, i32 %N, double 1.000000e-03, double* %[[r20]], i32 1, double* %[[r21]], i32 1, double* %"K'", i32 %N)
-; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A_unwrap, i32 %N, double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[empty3:.+]] = icmp slt i32 %N, 1
+; CHECK-NEXT:   %[[ld4:.+]] = select i1 %[[empty3]], i32 1, i32 %N
+; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A_unwrap, i32 %[[ld4]], double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[isz1:.+]] = icmp eq i32 %N, 0
+; CHECK-NEXT:   %[[isz2:.+]] = icmp eq i32 %N, 0
 ; CHECK-NEXT:   %[[i23:.+]] = select i1 true, i32 %N, i32 %N
-; CHECK-NEXT:   %[[soz1:.+]] = icmp sle i32 %[[i23]], 0
+; CHECK-NEXT:   %[[ld3:.+]] = select i1 %[[isz2]], i32 0, i32 %[[i23]]
+; CHECK-NEXT:   %[[ld5:.+]] = select i1 %[[isz1]], i32 0, i32 %[[ld3]]
+; CHECK-NEXT:   %[[soz1:.+]] = icmp sle i32 %[[ld5]], 0
 ; CHECK-NEXT:   %[[i24:.+]] = bitcast double* %cache.A_unwrap to i8*
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %[[i24]])
 ; CHECK-NEXT:   %[[i25:.+]] = bitcast double* %cache.x_unwrap to i8*

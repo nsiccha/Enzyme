@@ -5576,9 +5576,26 @@ llvm::Value *transpose(std::string floatType, IRBuilder<> &B, llvm::Value *V,
   }
 }
 
+llvm::Value *get_blas_dense_ld(llvm::IRBuilder<> &B, llvm::Value *rows,
+                               bool byRef, llvm::IntegerType *intType,
+                               llvm::Value *one) {
+  if (!byRef) {
+    auto c1 = ConstantInt::get(rows->getType(), 1);
+    return B.CreateSelect(B.CreateICmpSLT(rows, c1), c1, rows);
+  }
+  assert(one && one->getType()->isPointerTy());
+  Value *V = load_if_ref(B, intType, rows, byRef);
+  Value *isEmpty = B.CreateICmpSLT(V, ConstantInt::get(V->getType(), 1));
+  if (rows->getType()->isIntegerTy())
+    one = B.CreatePtrToInt(one, rows->getType());
+  else if (one->getType() != rows->getType())
+    one = B.CreatePointerCast(one, rows->getType());
+  return B.CreateSelect(isEmpty, one, rows);
+}
+
 // Implement the following logic to get the width of a matrix
 // if (cache_A) {
-//   ld_A = (arg_transa == 'N') ? arg_k : arg_m;
+//   ld_A = max(1, (arg_transa == 'N') ? arg_k : arg_m);
 // } else {
 //   ld_A = arg_lda;
 // }
@@ -5586,7 +5603,8 @@ llvm::Value *get_cached_mat_width(llvm::IRBuilder<> &B,
                                   llvm::ArrayRef<llvm::Value *> trans,
                                   llvm::Value *arg_ld, llvm::Value *dim1,
                                   llvm::Value *dim2, bool cacheMat, bool byRef,
-                                  bool cublas) {
+                                  bool cublas, llvm::IntegerType *intType,
+                                  llvm::Value *one) {
   if (!cacheMat)
     return arg_ld;
 
@@ -5595,7 +5613,7 @@ llvm::Value *get_cached_mat_width(llvm::IRBuilder<> &B,
   llvm::Value *width =
       CreateSelect(B, is_normal(B, trans[0], byRef, cublas), dim2, dim1);
 
-  return width;
+  return get_blas_dense_ld(B, width, byRef, intType, one);
 }
 
 llvm::Value *transpose(std::string floatType, llvm::IRBuilder<> &B,

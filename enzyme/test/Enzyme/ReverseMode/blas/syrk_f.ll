@@ -101,7 +101,7 @@ entry:
 ; CHECK-NEXT:   %fpcast.constant.fp.1 = bitcast double* %byref.constant.fp.1 to i8*
 ; CHECK-NEXT:   call void @dsymm_64_(i8* %[[v4]], i8* %uplo, i64* %[[v8]], i64* %[[v9]], i8* %alpha_p, i8* %"C'", i64* %ldc, i8* %A, i64* %lda, i8* %fpcast.constant.fp.1, i8* %"A'", i64* %lda, i64 1, i64 1)
 ; CHECK-NEXT:   %[[v10:.+]] = load i64, i64* %n, align 4
-; CHECK-NEXT:   %[[v11:.+]] = icmp eq i64 %[[v10]], 0
+; CHECK-NEXT:   %[[v11:.+]] = icmp sle i64 %[[v10]], 0
 ; CHECK-NEXT:   br i1 %[[v11]], label %invertentry_end, label %invertentry_loop
 ; CHECK: invertentry_loop:                                 ; preds = %invertentry_loop, %invertentry
 ; CHECK-NEXT:   %[[v12:.+]] = phi i64 [ 0, %invertentry ], [ %[[v13:[0-9]+]], %invertentry_loop ]
