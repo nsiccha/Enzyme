@@ -3972,6 +3972,12 @@ bool ActivityAnalyzer::isMemorySearchCandidate(Instruction *I) {
 
   // If this is a malloc or free, this doesn't impact the activity
   if (auto CI = dyn_cast<CallInst>(I)) {
+    // A memset is an inactive instruction, since it moves no derivative, but
+    // it still overwrites the memory it sets, and with it that memory's
+    // adjoint. It stays a candidate, so that zeroing memory of an active
+    // origin makes the pointer active and its shadow is set too.
+    if (isa<MemSetInst>(CI))
+      return true;
     if (isInactiveCallInst(*CI, TLI))
       return false;
 
