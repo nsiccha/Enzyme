@@ -25,6 +25,7 @@
 #include "Utils.h"
 #include "CApi.h"
 #include "GradientUtils.h"
+#include "PoolAllocations.h"
 #include "TypeAnalysis/TypeAnalysis.h"
 
 #if LLVM_VERSION_MAJOR >= 16
@@ -818,7 +819,9 @@ Function *getOrInsertExponentialAllocator(Module &M, Function *newFunc,
         M.getOrInsertFunction("realloc", allocType, allocType, SizeTy);
 
     Value *args[] = {B.CreatePointerCast(ptr, allocType), reallocSize};
-    gVal = B.CreateCall(reallocF, args);
+    auto reallocCall = B.CreateCall(reallocF, args);
+    markPoolAllocation(reallocCall);
+    gVal = reallocCall;
   } else {
     Value *tsize = ConstantInt::get(
         next->getType(),
@@ -993,6 +996,7 @@ Value *CreateAllocation(IRBuilder<> &Builder, llvm::Type *T, Value *Count,
     if (malloccall == nullptr) {
       malloccall = cast<CallInst>(cast<Instruction>(res)->getOperand(0));
     }
+    markPoolAllocation(malloccall);
 
     // Assert computation of size of array doesn't wrap.  Match against the
     // (possibly-cast) size operand `AllocCount` that CreateMalloc actually
@@ -1107,6 +1111,7 @@ CallInst *CreateDealloc(llvm::IRBuilder<> &Builder, llvm::Value *ToFree) {
 #else
     res->addAttribute(AttributeList::FirstArgIndex, Attribute::NonNull);
 #endif
+    markPoolAllocation(res);
   }
   return res;
 }

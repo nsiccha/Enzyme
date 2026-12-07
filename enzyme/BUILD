@@ -139,6 +139,7 @@ cc_library(
     srcs = [
         "Enzyme/CacheUtility.cpp",
         "Enzyme/MustExitScalarEvolution.cpp",
+        "Enzyme/PoolAllocations.cpp",
     ],
     hdrs = glob(
         [
@@ -292,6 +293,7 @@ cc_library(
             "Enzyme/TypeAnalysis/TypeTree.cpp",
             "Enzyme/CacheUtility.cpp",
             "Enzyme/MustExitScalarEvolution.cpp",
+            "Enzyme/PoolAllocations.cpp",
             "Enzyme/ActivityAnalysis.cpp",
             "Enzyme/EnzymeLogic.cpp",
             "Enzyme/Utils.cpp",

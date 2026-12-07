@@ -80,6 +80,7 @@
 #include "EnzymeLogic.h"
 #include "GradientUtils.h"
 #include "PassUtils.h"
+#include "PoolAllocations.h"
 #include "TraceInterface.h"
 #include "TraceUtils.h"
 #include "Utils.h"
@@ -3251,6 +3252,10 @@ public:
     Logic.clear();
 
     eraseConstantPlaceLeftovers();
+
+    // Only now that every derivative of the module exists: a derivative that
+    // another one in this module differentiates was seen with malloc and free.
+    changed |= lowerPoolAllocations(M);
 
     if (changed && Logic.PostOpt) {
       TimeTraceScope timeScope("Enzyme PostOpt", M.getName());

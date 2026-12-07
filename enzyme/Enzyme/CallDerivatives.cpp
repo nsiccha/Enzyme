@@ -27,6 +27,7 @@
 #include "AdjointGenerator.h"
 #include "CApi.h"
 #include "FlangRuntime.h"
+#include "PoolAllocations.h"
 
 using namespace llvm;
 
@@ -3746,6 +3747,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
                   bb.CreateCall(call.getFunctionType(), call.getCalledOperand(),
                                 args, Defs, call.getName() + "'mi");
               cast<CallInst>(anti)->setAttributes(call.getAttributes());
+              markPoolAllocation(cast<CallInst>(anti));
               if (zeroWithBundle)
                 GradientUtils::markAllocationZeroed(cast<CallInst>(anti));
               cast<CallInst>(anti)->setCallingConv(call.getCallingConv());
@@ -3941,6 +3943,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
 
             auto CI = freeKnownAllocation(Builder2, tofree_i, funcName, dbgLoc,
                                           gutils->TLI, &call, gutils);
+            markPoolAllocation(CI);
             if (CI) {
               CI->addAttributeAtIndex(AttributeList::FirstArgIndex,
                                       Attribute::NonNull);
@@ -4190,6 +4193,11 @@ bool AdjointGenerator::handleKnownCallDerivatives(
             auto freecall = freeKnownAllocation(
                 Builder2, lookup(newCall, Builder2), funcName, dbgLoc,
                 gutils->TLI, &call, gutils);
+            // An allocation Enzyme made for the program (an alloca it moved
+            // to the heap) came from the pool: return it there. The program's
+            // own allocations keep malloc and free.
+            if (hasPoolMark(&call))
+              markPoolAllocation(freecall);
             if (freecall) {
               auto ident = MDNode::getDistinct(
                   freecall->getContext(),
@@ -4302,6 +4310,8 @@ bool AdjointGenerator::handleKnownCallDerivatives(
         auto freecall =
             freeKnownAllocation(Builder2, lookup(nop, Builder2), funcName,
                                 dbgLoc, gutils->TLI, &call, gutils);
+        if (hasPoolMark(&call))
+          markPoolAllocation(freecall);
         if (freecall) {
           bool combined = Mode == DerivativeMode::ReverseModeCombined;
           auto ident = MDNode::getDistinct(

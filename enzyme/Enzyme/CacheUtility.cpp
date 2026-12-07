@@ -25,6 +25,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "CacheUtility.h"
+#include "PoolAllocations.h"
 
 #include <algorithm>
 #include <limits>
@@ -240,6 +241,7 @@ Function *getCallerTapeReserve(Module &M) {
   B.SetInsertPoint(large);
   auto own = B.CreateCall(alloc, {B.CreateAdd(need, B.getInt64(alignment))});
   own->addRetAttr(Attribute::NoAlias);
+  markPoolAllocation(own);
   B.CreateCondBr(B.CreateIsNull(own), fail, largeLink);
 
   B.SetInsertPoint(largeLink);
@@ -262,6 +264,7 @@ Function *getCallerTapeReserve(Module &M) {
   auto newHead =
       B.CreateCall(alloc, {B.CreateAdd(newCapacity, B.getInt64(alignment))});
   newHead->addRetAttr(Attribute::NoAlias);
+  markPoolAllocation(newHead);
   B.CreateCondBr(B.CreateIsNull(newHead), fail, link);
 
   B.SetInsertPoint(link);
@@ -316,7 +319,7 @@ Function *getCallerTapeRelease(Module &M) {
   B.SetInsertPoint(loop);
   auto prev = B.CreateLoad(ptrTy, B.CreatePointerCast(chunk, getUnqual(ptrTy)));
   auto free = M.getOrInsertFunction("free", B.getVoidTy(), ptrTy);
-  B.CreateCall(free, {chunk});
+  markPoolAllocation(B.CreateCall(free, {chunk}));
   chunk->addIncoming(prev, loop);
   B.CreateBr(check);
   B.SetInsertPoint(done);
@@ -467,6 +470,7 @@ static Function *getRaggedCacheGrower(Module &M, Type *PtrTy, Type *T,
   auto mallocF = M.getOrInsertFunction("malloc", PtrTy, i64);
   auto buffer = B.CreateCall(mallocF, {newBytes});
   buffer->addRetAttr(Attribute::NoAlias);
+  markPoolAllocation(buffer);
   B.CreateCondBr(B.CreateIsNull(buffer), fail, allocated);
   B.SetInsertPoint(allocated);
   if (T->isAggregateType()) {
@@ -499,6 +503,7 @@ static Function *getRaggedCacheGrower(Module &M, Type *PtrTy, Type *T,
   }
   auto freeF = M.getOrInsertFunction("free", B.getVoidTy(), PtrTy);
   auto freeCall = B.CreateCall(freeF, {ptr});
+  markPoolAllocation(freeCall);
   auto ident = MDNode::getDistinct(M.getContext(),
                                    {ConstantAsMetadata::get(B.getFalse())});
   buffer->setMetadata("enzyme_cache_alloc",

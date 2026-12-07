@@ -34,6 +34,7 @@
 
 #include "GradientUtils.h"
 #include "MustExitScalarEvolution.h"
+#include "PoolAllocations.h"
 #include "Utils.h"
 
 #include "DifferentialUseAnalysis.h"
@@ -4646,6 +4647,7 @@ BasicBlock *GradientUtils::prepRematerializedLoopEntry(LoopContext &lc) {
                                             orig->getCalledOperand(), args,
                                             Defs, orig->getName() + "'mi");
                 cast<CallInst>(anti)->setAttributes(orig->getAttributes());
+                markPoolAllocation(cast<CallInst>(anti));
                 if (zeroWithBundle)
                   markAllocationZeroed(cast<CallInst>(anti));
                 cast<CallInst>(anti)->setCallingConv(orig->getCallingConv());
