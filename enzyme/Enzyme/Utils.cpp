@@ -139,6 +139,12 @@ llvm::cl::opt<int> EnzymeMaxTapeFields(
     cl::desc("Keep a subcall tape with more scalar fields than this in heap "
              "memory and pass it by pointer, instead of returning it by value "
              "(-1: never)"));
+llvm::cl::opt<unsigned> EnzymeWasmMaxParams(
+    "enzyme-wasm-max-params", cl::init(1000), cl::Hidden,
+    cl::desc("On WebAssembly targets, keep a subcall tape in heap memory and "
+             "pass it by pointer when taking it by value would give the "
+             "reverse pass more parameters than this, the limit of the "
+             "WebAssembly JavaScript API (0: no limit)"));
 }
 
 #define addAttribute addAttributeAtIndex
@@ -701,6 +707,22 @@ bool isLargeTapeType(Type *T) {
     return false;
   uint64_t Max = EnzymeMaxTapeFields;
   return countScalarFields(T, Max + 1) > Max;
+}
+
+bool exceedsTargetParamLimit(const Module &M, ArrayRef<Type *> Others,
+                             Type *Tape) {
+  if (EnzymeWasmMaxParams == 0 || !llvm::Triple(M.getTargetTriple()).isWasm())
+    return false;
+  uint64_t Max = EnzymeWasmMaxParams;
+  // Each count saturates at Max + 1, so the sum cannot overflow.
+  uint64_t N = countScalarFields(Tape, Max + 1);
+  for (auto T : Others) {
+    if (N > Max)
+      break;
+    if (!T->isVoidTy())
+      N += countScalarFields(T, Max + 1);
+  }
+  return N > Max;
 }
 
 Function *getOrInsertExponentialAllocator(Module &M, Function *newFunc,

@@ -213,6 +213,7 @@ extern llvm::cl::opt<bool> EnzymeNonPower2Cache;
 /// argument for which static activity analysis has no derivative storage
 extern llvm::cl::opt<bool> EnzymeMixedActivityError;
 extern llvm::cl::opt<int> EnzymeMaxTapeFields;
+extern llvm::cl::opt<unsigned> EnzymeWasmMaxParams;
 extern llvm::cl::opt<bool> EnzymeBlasCopy;
 extern llvm::cl::opt<bool> EnzymeLapackCopy;
 extern llvm::cl::opt<bool> EnzymeJuliaAddrLoad;
@@ -256,6 +257,17 @@ llvm::PointerType *getDefaultAnonymousTapeType(llvm::LLVMContext &C);
 /// in heap memory and passed around by pointer, since code generation cannot
 /// lower aggregates with very many fields. Disabled by default.
 bool isLargeTapeType(llvm::Type *T);
+
+/// Whether a reverse pass that takes a tape of type \p Tape by value, beside
+/// parameters of the types \p Others, would have more parameters than the
+/// target of \p M accepts. Only WebAssembly has such a limit here: its
+/// JavaScript API, so every browser and Node, refuses a module with a function
+/// of more than 1000 parameters (-enzyme-wasm-max-params), and the WebAssembly
+/// backend passes every scalar field of an aggregate as a parameter of its own.
+/// Such a tape is kept in heap memory and passed by pointer, like a large one.
+bool exceedsTargetParamLimit(const llvm::Module &M,
+                             llvm::ArrayRef<llvm::Type *> Others,
+                             llvm::Type *Tape);
 
 class GradientUtils;
 extern llvm::StringMap<std::function<llvm::Value *(

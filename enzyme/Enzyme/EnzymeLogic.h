@@ -141,6 +141,11 @@ public:
   // The augmented function can also pass the arena on without owning a slot.
   bool usesCallerTapeArena = false;
 
+  // The tape is kept in heap memory for its size (isLargeTapeType, or the
+  // target's parameter limit, exceedsTargetParamLimit), so a caller passes it
+  // to the reverse pass by pointer.
+  bool largeTape = false;
+
   // The function was compiled outside of this module and is only declared in
   // it (see EnzymeExternalAugmented in CApi.h). Its reverse pass has to come
   // from the same provider: nothing here describes its tape.

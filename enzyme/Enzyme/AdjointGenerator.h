@@ -6965,12 +6965,13 @@ public:
         // Loading a large tape here turns it into one SSA value per field,
         // each of which must be cached and merged with a phi on every path to
         // the reverse call. Instead let the reverse pass load and free it.
-        // A tape that -enzyme-max-tape-fields keeps in heap memory is passed
-        // the same way.
+        // A tape that -enzyme-max-tape-fields or the target's parameter limit
+        // keeps in heap memory is passed the same way.
         tapeByRef = Mode != DerivativeMode::ForwardModeSplit &&
                     (countScalarFields(fnandtapetype->tapeType) >
                          EnzymeMaxTapeFieldsByValue ||
-                     isLargeTapeType(fnandtapetype->tapeType));
+                     isLargeTapeType(fnandtapetype->tapeType) ||
+                     fnandtapetype->largeTape);
       }
       if (fnandtapetype && fnandtapetype->tapeType &&
           (Mode == DerivativeMode::ReverseModeCombined ||

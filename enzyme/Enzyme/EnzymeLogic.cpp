@@ -4493,10 +4493,25 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
   }
 
   // A large tape is kept in heap memory like the tape of a recursive function,
-  // so that the augmented function returns only a pointer to it.
+  // so that the augmented function returns only a pointer to it. On
+  // WebAssembly so is a tape that, taken by value beside the arguments and the
+  // differential return, would give the reverse pass more parameters than the
+  // target accepts.
+  bool largeTape = false;
+  if (!omp) {
+    largeTape = isLargeTapeType(tapeType);
+    if (!largeTape) {
+      SmallVector<Type *, 8> others;
+      for (auto &arg : nf->args())
+        others.push_back(arg.getType());
+      others.push_back(todiff->getReturnType());
+      largeTape = exceedsTargetParamLimit(*nf->getParent(), others, tapeType);
+    }
+  }
+  AugmentedCachedFunctions.find(tup)->second.largeTape = largeTape;
   bool recursive =
       AugmentedCachedFunctions.find(tup)->second.fn->getNumUses() > 0 ||
-      forceAnonymousTape || (!omp && isLargeTapeType(tapeType));
+      forceAnonymousTape || largeTape;
   bool noTape = MallocTypes.size() == 0 && !forceAnonymousTape;
 
   StructType *sty = cast<StructType>(gutils->newFunc->getReturnType());
