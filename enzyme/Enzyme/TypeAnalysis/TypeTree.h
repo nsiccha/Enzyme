@@ -1336,6 +1336,17 @@ public:
     return Result;
   }
 
+  /// What this tree says about the bytes themselves (whether each holds a
+  /// float, an integer or a pointer), without what a pointer among them
+  /// points to
+  GenericTypeTree KindsOnly() const {
+    GenericTypeTree Result = emptyWithOffsetLimit();
+    for (const auto &pair : mapping)
+      if (pair.first.size() <= 1)
+        Result.insert(pair.first, pair.second);
+    return Result;
+  }
+
   /// Replace -1 with 0
   GenericTypeTree ReplaceMinus() const {
     GenericTypeTree dat = emptyWithOffsetLimit();

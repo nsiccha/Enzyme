@@ -101,6 +101,12 @@ llvm::cl::opt<bool> EnzymeDeclaredPointeeTypes(
     "enzyme-declared-pointee-types", cl::init(true), cl::Hidden,
     cl::desc("Type a memory copy that nothing else types from the pointee "
              "type its pointers were declared with (pointer TBAA)"));
+
+llvm::cl::opt<bool> EnzymeTypeAnalysisRetry(
+    "enzyme-type-analysis-retry", cl::init(true), cl::Hidden,
+    cl::desc("After a type conflict, analyze again keeping in memory only "
+             "the kind of each stored byte, not what a pointer stored there "
+             "points to (and then also for loads)"));
 }
 
 const llvm::StringMap<llvm::Intrinsic::ID> LIBM_FUNCTIONS = {
@@ -1232,6 +1238,9 @@ void TypeAnalyzer::addToWorkList(Value *Val) {
 void TypeAnalyzer::updateAnalysis(Value *Val, TypeTree Data, Value *Origin) {
   if (Val->getType()->isVoidTy())
     return;
+  // The query under way starts again at a later step (deferConflict)
+  if (interprocedural.retryPending)
+    return;
   // ConstantData's and Functions don't have analysis updated
   // We don't do "Constant" as globals are "Constant" types
   if (isa<ConstantData>(Val) || isa<Function>(Val)) {
@@ -1385,6 +1394,8 @@ void TypeAnalyzer::updateAnalysis(Value *Val, TypeTree Data, Value *Origin) {
       Invalid = true;
       return;
     }
+    if (deferConflict())
+      return;
     std::string str;
     raw_string_ostream ss(str);
     if (!CustomErrorHandler) {
@@ -2092,6 +2103,8 @@ void TypeAnalyzer::runPHIHypotheses() {
     Changed = false;
     for (BasicBlock &BB : *fntypeinfo.Function) {
       for (Instruction &inst : BB) {
+        if (interprocedural.retryPending)
+          return;
         if (PHINode *phi = dyn_cast<PHINode>(&inst)) {
           if (direction & DOWN && phi->getType()->isIntOrIntVectorTy() &&
               !getAnalysis(phi).isKnown()) {
@@ -2182,7 +2195,7 @@ void TypeAnalyzer::run() {
   std::deque<CallBase *> pendingCalls;
 
   do {
-    while (!Invalid && workList.size()) {
+    while (!Invalid && !interprocedural.retryPending && workList.size()) {
       auto todo = *workList.begin();
       workList.erase(workList.begin());
       if (auto call = dyn_cast<CallBase>(todo)) {
@@ -2199,7 +2212,7 @@ void TypeAnalyzer::run() {
       visitValue(*todo);
     }
 
-    if (pendingCalls.size() > 0) {
+    if (pendingCalls.size() > 0 && !interprocedural.retryPending) {
       auto todo = pendingCalls.front();
       pendingCalls.pop_front();
       visitValue(*todo);
@@ -2209,11 +2222,14 @@ void TypeAnalyzer::run() {
 
   } while (1);
 
+  if (interprocedural.retryPending)
+    return;
+
   runPHIHypotheses();
 
   do {
 
-    while (!Invalid && workList.size()) {
+    while (!Invalid && !interprocedural.retryPending && workList.size()) {
       auto todo = *workList.begin();
       workList.erase(workList.begin());
       if (auto ci = dyn_cast<CallBase>(todo)) {
@@ -2223,7 +2239,7 @@ void TypeAnalyzer::run() {
       visitValue(*todo);
     }
 
-    if (pendingCalls.size() > 0) {
+    if (pendingCalls.size() > 0 && !interprocedural.retryPending) {
       auto todo = pendingCalls.front();
       pendingCalls.pop_front();
       visitValue(*todo);
@@ -2236,7 +2252,7 @@ void TypeAnalyzer::run() {
   // Like the hypotheses above, declared pointee types only fill in what every
   // other source of types left unknown, so they come last. They are
   // considered once: the second run propagates what they added.
-  if (considerDeclaredPointees())
+  if (!interprocedural.retryPending && considerDeclaredPointees())
     run();
 }
 
@@ -2421,6 +2437,21 @@ bool TypeAnalysis::namesPointeesInTBAA(const Module &M) {
   return pointeeNamingTBAA[&M] = Names;
 }
 
+bool TypeAnalyzer::deferConflict() {
+  // Only a query under way starts again. An update made after its analysis
+  // finished (a later query of a constant expression) reports as before.
+  if (!EnzymeTypeAnalysisRetry || interprocedural.queryDepth == 0 ||
+      interprocedural.memoryRetry >= 2)
+    return false;
+  if (EnzymePrintType)
+    llvm::errs() << "type conflict at memory retry step "
+                 << interprocedural.memoryRetry << " in "
+                 << fntypeinfo.Function->getName()
+                 << ": the query starts again at the next step\n";
+  interprocedural.retryPending = true;
+  return true;
+}
+
 bool TypeAnalyzer::typeErasedPointerSlot(Instruction &I, Value *V) {
   // Without names for pointees every pointer is an `any pointer`, so the tag
   // says nothing about what the pointer may point to. With them, `any
@@ -2449,15 +2480,25 @@ void TypeAnalyzer::visitLoadInst(LoadInst &I) {
   auto &DL = I.getParent()->getParent()->getParent()->getDataLayout();
   auto LoadSize = (DL.getTypeSizeInBits(I.getType()) + 7) / 8;
 
+  // At memoryRetry step 2 a load and the place exchange only what kind each
+  // loaded byte is (TypeTree::KindsOnly): one place read back as pointers to
+  // objects of different layouts does not merge them.
+  bool kindsOnly = interprocedural.memoryRetry >= 2;
   if (direction & UP) {
     // Only propagate mappings in range that aren't "Anything" into the pointer
     auto ptr = getAnalysis(&I).PurgeAnything().ShiftIndices(
         DL, /*start*/ 0, LoadSize, /*addOffset*/ 0);
+    if (kindsOnly)
+      ptr = ptr.KindsOnly();
     ptr |= TypeTree(BaseType::Pointer);
     updateAnalysis(I.getOperand(0), ptr.Only(-1, &I), &I);
   }
-  if (direction & DOWN)
-    updateAnalysis(&I, getAnalysis(I.getOperand(0)).Lookup(LoadSize, DL), &I);
+  if (direction & DOWN) {
+    auto loaded = getAnalysis(I.getOperand(0)).Lookup(LoadSize, DL);
+    if (kindsOnly)
+      loaded = loaded.KindsOnly();
+    updateAnalysis(&I, loaded, &I);
+  }
 }
 
 void TypeAnalyzer::visitStoreInst(StoreInst &I) {
@@ -2515,6 +2556,12 @@ void TypeAnalyzer::visitStoreInst(StoreInst &I) {
                     .PurgeAnything()
                     .ShiftIndices(DL, /*start*/ 0, StoreSize, /*addOffset*/ 0)
                     .ReplaceMinus();
+  // From memoryRetry step 1 a store tells the place only what kind each
+  // stored byte is (TypeTree::KindsOnly), as the type-erased rule above does:
+  // one place that holds pointers to objects of different layouts over time
+  // does not merge them. The value still takes the place's type below.
+  if (interprocedural.memoryRetry >= 1)
+    purged = purged.KindsOnly();
   ptr |= purged;
 
   if (direction & UP) {
@@ -2762,11 +2809,13 @@ void TypeAnalyzer::visitGEPOperator(GEPOperator &gep) {
     bool legal = true;
     auto keepMinus = pointerAnalysis.KeepMinusOne(legal);
     if (!legal) {
-      if (CustomErrorHandler)
+      if (CustomErrorHandler) {
+        if (deferConflict())
+          return;
         CustomErrorHandler("Could not keep minus one", wrap(&gep),
                            ErrorType::IllegalTypeAnalysis, this, nullptr,
                            nullptr);
-      else {
+      } else {
         dump();
         llvm::errs() << " could not perform minus one for gep'd: " << gep
                      << "\n";
@@ -2983,6 +3032,8 @@ void TypeAnalyzer::visitPHINode(PHINode &phi) {
               PhiTypes.binopIn(Legal, getAnalysis(BO->getOperand(1)),
                                BO->getOpcode());
               if (!Legal) {
+                if (deferConflict())
+                  return;
                 std::string str;
                 raw_string_ostream ss(str);
                 if (!CustomErrorHandler) {
@@ -3010,6 +3061,8 @@ void TypeAnalyzer::visitPHINode(PHINode &phi) {
               bool Legal = true;
               PhiTypes.binopIn(Legal, otherData, BO->getOpcode());
               if (!Legal) {
+                if (deferConflict())
+                  return;
                 std::string str;
                 raw_string_ostream ss(str);
                 if (!CustomErrorHandler) {
@@ -3080,6 +3133,8 @@ void TypeAnalyzer::visitPHINode(PHINode &phi) {
       bool Legal = true;
       vd1.binopIn(Legal, vd2, bo->getOpcode());
       if (!Legal) {
+        if (deferConflict())
+          return;
         std::string str;
         raw_string_ostream ss(str);
         if (!CustomErrorHandler) {
@@ -3912,6 +3967,8 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
       auto Data = TypeTree(dt).Only(-1, nullptr);
       LHS.checkedOrIn(Data, /*PointerIntSame*/ false, LegalOr);
       if (CustomErrorHandler && !LegalOr) {
+        if (deferConflict())
+          return;
         std::string str;
         raw_string_ostream ss(str);
         ss << "Illegal updateAnalysis prev:" << LHS.str()
@@ -3925,6 +3982,8 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
       }
       RHS.checkedOrIn(Data, /*PointerIntSame*/ false, LegalOr);
       if (CustomErrorHandler && !LegalOr) {
+        if (deferConflict())
+          return;
         std::string str;
         raw_string_ostream ss(str);
         ss << "Illegal updateAnalysis prev:" << RHS.str()
@@ -3991,6 +4050,8 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
                              /*pointerintsame*/ false, Legal);
 
             if (!Legal) {
+              if (deferConflict())
+                return;
               std::string str;
               raw_string_ostream ss(str);
               if (!CustomErrorHandler) {
@@ -4159,6 +4220,8 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
       bool Legal = true;
       Result.binopIn(Legal, AnalysisRHS, Opcode);
       if (!Legal) {
+        if (deferConflict())
+          return;
         std::string str;
         raw_string_ostream ss(str);
         if (!CustomErrorHandler) {
@@ -4458,6 +4521,8 @@ void TypeAnalyzer::visitMemTransferCommon(llvm::CallBase &MTI) {
   bool Legal = true;
   res.checkedOrIn(res2, /*PointerIntSame*/ false, Legal);
   if (!Legal) {
+    if (deferConflict())
+      return;
     std::string str;
     raw_string_ostream ss(str);
     if (!CustomErrorHandler) {
@@ -5145,6 +5210,8 @@ void TypeAnalyzer::visitIntrinsicInst(llvm::IntrinsicInst &I) {
     bool Legal = true;
     vd.binopIn(Legal, getAnalysis(I.getOperand(1)).Data0(), opcode);
     if (!Legal) {
+      if (deferConflict())
+        return;
       std::string str;
       raw_string_ostream ss(str);
       if (!CustomErrorHandler) {
@@ -5699,6 +5766,9 @@ void TypeAnalyzer::visitCallBase(CallBase &call) {
           }
 
           TypeResults STR = interprocedural.analyzeFunction(typeInfo);
+          // The query under way starts again at a later step
+          if (interprocedural.retryPending)
+            return;
 
           if (EnzymePrintType) {
             llvm::errs() << " ending IPO of ";
@@ -5856,6 +5926,9 @@ void TypeAnalyzer::visitCallBase(CallBase &call) {
           ++a;
           ++a;
           TypeResults STR = interprocedural.analyzeFunction(typeInfo);
+          // The query under way starts again at a later step
+          if (interprocedural.retryPending)
+            return;
 #if LLVM_VERSION_MAJOR >= 14
           for (unsigned i = 3; i < call.arg_size(); ++i)
 #else
@@ -7698,6 +7771,9 @@ void TypeAnalyzer::visitIPOCall(CallBase &call, Function &fn) {
   }
 
   TypeResults STR = interprocedural.analyzeFunction(typeInfo);
+  // The query under way starts again at a later step
+  if (interprocedural.retryPending)
+    return;
 
   if (EnzymePrintType) {
     llvm::errs() << " ending IPO of ";
@@ -7744,6 +7820,52 @@ void TypeAnalyzer::visitIPOCall(CallBase &call, Function &fn) {
 }
 
 TypeResults TypeAnalysis::analyzeFunction(const FnTypeInfo &fn) {
+  // A query made while another is analysed belongs to that query and its step
+  if (queryDepth != 0)
+    return analyzeFunctionAtStep(fn);
+
+  // Each step is analysed from the start under a rule fixed before it begins,
+  // so its result does not depend on the order in which values are visited.
+  // A query answered at a later step before is answered there again.
+  unsigned step = retryStepOf(fn);
+  while (true) {
+    memoryRetry = step;
+    if (step != 0)
+      std::swap(analyzedFunctions, retriedFunctions[step - 1]);
+    TypeResults result = analyzeFunctionAtStep(fn);
+    bool retry = retryPending;
+    // The analyses the conflict stopped are incomplete; those that finished
+    // before it are answers to their own queries and stay.
+    if (retry)
+      for (const auto &query : abandonedQueries)
+        analyzedFunctions.erase(query);
+    abandonedQueries.clear();
+    if (step != 0)
+      std::swap(analyzedFunctions, retriedFunctions[step - 1]);
+    memoryRetry = 0;
+    retryPending = false;
+    if (!retry) {
+      if (step != 0)
+        retriedQueries[fn] = step;
+      return result;
+    }
+    // deferConflict defers nothing at the last step, so this ends there
+    ++step;
+  }
+}
+
+unsigned TypeAnalysis::retryStepOf(const FnTypeInfo &fn) const {
+  auto found = retriedQueries.find(fn);
+  return found == retriedQueries.end() ? 0 : found->second;
+}
+
+const std::map<FnTypeInfo, std::shared_ptr<TypeAnalyzer>> &
+TypeAnalysis::analysesOf(const FnTypeInfo &fn) const {
+  unsigned step = retryStepOf(fn);
+  return step == 0 ? analyzedFunctions : retriedFunctions[step - 1];
+}
+
+TypeResults TypeAnalysis::analyzeFunctionAtStep(const FnTypeInfo &fn) {
   assert(fn.KnownValues.size() ==
          fn.Function->getFunctionType()->getNumParams());
   assert(fn.Function);
@@ -7767,7 +7889,10 @@ TypeResults TypeAnalysis::analyzeFunction(const FnTypeInfo &fn) {
   auto &analysis = *res.first->second;
 
   if (EnzymePrintType) {
-    llvm::errs() << "analyzing function " << fn.Function->getName() << "\n";
+    llvm::errs() << "analyzing function " << fn.Function->getName();
+    if (memoryRetry != 0)
+      llvm::errs() << " at memory retry step " << memoryRetry;
+    llvm::errs() << "\n";
     for (auto &pair : fn.Arguments) {
       llvm::errs() << " + knowndata: ";
       pair.first->print(llvm::errs(), *analysis.MST);
@@ -7781,9 +7906,18 @@ TypeResults TypeAnalysis::analyzeFunction(const FnTypeInfo &fn) {
     llvm::errs() << " + retdata: " << fn.Return.str() << "\n";
   }
 
+  ++queryDepth;
   analysis.prepareArgs();
   analysis.considerTBAA();
   analysis.run();
+  --queryDepth;
+
+  // A conflict stopped this analysis before it finished: the query that
+  // started it begins again at the next step (analyzeFunction).
+  if (retryPending) {
+    abandonedQueries.push_back(fn);
+    return TypeResults(analysis);
+  }
 
   if (analysis.fntypeinfo.Function != fn.Function) {
     llvm::errs() << " queryFunc: " << *fn.Function << "\n";
@@ -8134,6 +8268,12 @@ std::set<int64_t> TypeAnalyzer::knownIntegralValues(Value *val) {
 
 void TypeAnalysis::clear() {
   analyzedFunctions.clear();
+  for (auto &analyses : retriedFunctions)
+    analyses.clear();
+  retriedQueries.clear();
+  abandonedQueries.clear();
+  memoryRetry = 0;
+  retryPending = false;
   pointeeNamingTBAA.clear();
 }
 

@@ -137,9 +137,12 @@ bool printTypeAnalyses(llvm::Function &F) {
   EnzymeLogic Logic(false);
   TypeAnalysis TA(Logic);
   TA.analyzeFunction(type_args);
+  // A query that raised a type conflict is answered at a later step
+  if (unsigned step = TA.retryStepOf(type_args))
+    llvm::outs() << F.getName() << ": memory retry step " << step << "\n";
   for (Function &f : *F.getParent()) {
 
-    for (auto &analysis : TA.analyzedFunctions) {
+    for (auto &analysis : TA.analysesOf(type_args)) {
       if (analysis.first.Function != &f)
         continue;
       auto &ta = *analysis.second;

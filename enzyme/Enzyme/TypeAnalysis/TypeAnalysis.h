@@ -376,6 +376,11 @@ public:
   /// of different layouts can be held through it.
   bool typeErasedPointerSlot(llvm::Instruction &I, llvm::Value *V);
 
+  /// Whether a conflict just found, which would otherwise stop the analysis,
+  /// is left to a later memoryRetry step of the query under way instead (see
+  /// TypeAnalysis::analyzeFunction). The caller then returns at once.
+  bool deferConflict();
+
   void visitValue(llvm::Value &val);
 
   void visitConstantExpr(llvm::ConstantExpr &CE);
@@ -490,11 +495,55 @@ public:
   /// or a pointer to a record without a name.
   bool namesPointeesInTBAA(const llvm::Module &M);
 
-  /// Analyze a particular function, returning the results
+  /// Analyze a particular function, returning the results.
+  ///
+  /// Type analysis keeps one summary of the memory a pointer reaches, so a
+  /// place that holds pointers to objects of different layouts over time
+  /// (a `void *` field of a list's nodes) merges their layouts and raises a
+  /// conflict. When a query that no other analysis started raises one, it is
+  /// answered again from the start at the next memoryRetry step, up to step
+  /// 2, and the conflict is reported only if the last step raises one too. A
+  /// query the analysis accepts never retries, so its result is the ordinary
+  /// one.
   TypeResults analyzeFunction(const FnTypeInfo &fn);
+
+  /// How far memory is summarised for the query under way: 0 is the ordinary
+  /// analysis; from step 1, storing a value records in memory only what kind
+  /// each stored byte holds (a float, an integer, a pointer) and not what a
+  /// pointer stored there points to; at step 2, loading a value exchanges
+  /// only that with memory too.
+  unsigned memoryRetry = 0;
+
+  /// Whether an analysis under way raised a conflict that a later step may
+  /// answer: every analyzer then stops, and the query that started them is
+  /// answered again (see analyzeFunction).
+  bool retryPending = false;
+
+  /// The analyses of steps 1 and 2, kept apart from the ordinary ones
+  std::map<FnTypeInfo, std::shared_ptr<TypeAnalyzer>> retriedFunctions[2];
+
+  /// The step at which each query that needed a retry was answered
+  std::map<FnTypeInfo, unsigned> retriedQueries;
+
+  /// The analyses that retryPending stopped before they finished
+  std::vector<FnTypeInfo> abandonedQueries;
+
+  /// How many analyzeFunction calls are under way
+  unsigned queryDepth = 0;
+
+  /// The analyses that answered \p fn, a query analyzeFunction answered
+  const std::map<FnTypeInfo, std::shared_ptr<TypeAnalyzer>> &
+  analysesOf(const FnTypeInfo &fn) const;
+
+  /// The step at which \p fn, a query analyzeFunction answered, was answered
+  unsigned retryStepOf(const FnTypeInfo &fn) const;
 
   /// Clear existing analyses
   void clear();
+
+private:
+  /// Analyze a particular function at the current memoryRetry step
+  TypeResults analyzeFunctionAtStep(const FnTypeInfo &fn);
 };
 
 TypeTree defaultTypeTreeForLLVM(llvm::Type *ET, llvm::Instruction *I,
