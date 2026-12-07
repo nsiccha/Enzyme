@@ -125,7 +125,8 @@ cl::opt<bool> EnzymeJuliaAddrLoad(
 
 cl::opt<bool> EnzymeConstOriginWrites(
     "enzyme-const-origin-writes", cl::init(true), cl::Hidden,
-    cl::desc("Under static activity, do not count a later write of "
+    cl::desc("Under static activity, in a module flagged "
+             "enzyme_const_args_disjoint, do not count a later write of "
              "differentiable data alone as overwriting memory reached from a "
              "constant argument"));
 
@@ -221,11 +222,14 @@ writesOnlyUncapturedLocalOrNoaliasArgMemory(Instruction *I,
 // floating-point data through differentiable pointers, as activity analysis
 // classifies them under static activity (writesOnlyDifferentiableData). Such a
 // write cannot overwrite memory reached from a constant argument
-// (isConstantOrigin): activity analysis holds every pointer derived from a
-// constant argument, or loaded through one, inactive without searching for
-// stores into it, which is Enzyme's documented contract that a Const argument's
-// memory holds no differentiable values (FAQ, "Activity of temporary
-// storage"). It may overwrite any other memory, as Any does.
+// (isConstantOrigin) when the module carries the flag
+// enzyme_const_args_disjoint: its caller then checks, before each call, that
+// no memory reachable from a constant argument is reachable from the other
+// arguments. A differentiable pointer derives from those other arguments or
+// from memory the function creates, so it cannot reach memory of constant
+// origin. Without that check the write may reach it: a constant argument can
+// hold a reference to a buffer that another argument passes as differentiable.
+// It may overwrite any other memory, as Any does.
 enum : uint8_t {
   SubsequentWriteAny = 1,
   SubsequentWritePointers = 2,
@@ -310,9 +314,17 @@ struct CacheAnalysis {
         overwritten_args(overwritten_args), mode(mode), omp(omp),
         gutils(gutils) {}
 
-  // Whether this function's activity is decided when it is compiled, so that
-  // a constant argument's memory holds no differentiable values. With runtime
-  // activity a pointer may be active statically and constant when it runs.
+  // Whether writes of differentiable data alone may be taken not to overwrite
+  // memory of constant origin (SubsequentWriteDifferentiable). It needs the
+  // module flag enzyme_const_args_disjoint, set by a caller that checks before
+  // each call that memory reachable from the constant arguments shares no
+  // bytes with memory reachable from the other arguments. A constant argument
+  // can otherwise hold a reference to a buffer that another argument passes as
+  // differentiable and the function writes.
+  //
+  // It also needs activity decided when the function is compiled: with
+  // runtime activity a pointer may be active statically and constant when it
+  // runs.
   //
   // A derivative that another derivative differentiates again (a module with
   // the flag enzyme_no_tape_arena, which Enzyme.jl sets on the inner derivative
@@ -322,8 +334,23 @@ struct CacheAnalysis {
   // a pointer to constant memory beside active ones: Forward over Reverse of a
   // BLAS product with nothing written after it fails that way already.
   bool staticActivity() const {
+    const Module *M = oldFunc->getParent();
     return EnzymeConstOriginWrites && gutils && !gutils->runtimeActivity &&
-           !oldFunc->getParent()->getModuleFlag("enzyme_no_tape_arena");
+           M->getModuleFlag("enzyme_const_args_disjoint") &&
+           !M->getModuleFlag("enzyme_no_tape_arena");
+  }
+
+  // Records in the module that a caching decision took a write of
+  // differentiable data not to overwrite memory of constant origin. The
+  // derivative is then right only for calls whose constant arguments share no
+  // memory with the other arguments, which the caller that set
+  // enzyme_const_args_disjoint has to check before each call; without this
+  // flag the derivative is the one it would be without
+  // enzyme_const_args_disjoint, and no check is needed.
+  void reliesOnDisjointConstantArguments() const {
+    Module *M = oldFunc->getParent();
+    if (!M->getModuleFlag("enzyme_const_origin_relied"))
+      M->addModuleFlag(Module::Warning, "enzyme_const_origin_relied", 1);
   }
 
   // Whether V, a pointer, is reached from a constant argument of this function
@@ -406,34 +433,27 @@ struct CacheAnalysis {
   // writes only differentiable data, like finish!(z, y) storing exp.(y) into
   // z: a pointer the callee's activity analysis holds active derives from an
   // operand this function's activity analysis holds active.
+  //
+  // The callee's type and activity analyses run only for the stores left
+  // after its code has been checked for every other way to fail, and only
+  // for a callee whose derivative is made from its code. Nothing else
+  // analyzes the code of another callee, and its type analysis can fail:
+  // Julia 1.10's x^y, which has a custom derivative, reinterprets its
+  // operands, an illegal type analysis.
   bool calleeStoresOnlyDifferentiableData(CallBase *call) {
     auto F = call->getCalledFunction();
     if (!F || F->empty() || F->isVarArg() ||
         F->getCallingConv() != call->getCallingConv() ||
         F->arg_size() != call->arg_size() || hasSretLikeArgument(call))
       return false;
-
-    SmallPtrSet<Value *, 4> constants;
-    SmallPtrSet<Value *, 4> actives;
-    for (auto &arg : F->args()) {
+    for (auto &arg : F->args())
       if (arg.hasByValAttr())
         return false;
-      if (gutils->isConstantValue(call->getArgOperand(arg.getArgNo())))
-        constants.insert(&arg);
-      else
-        actives.insert(&arg);
-    }
-    DIFFE_TYPE returnActivity = DIFFE_TYPE::CONSTANT;
-    if (!F->getReturnType()->isVoidTy() && !gutils->isConstantValue(call))
-      returnActivity = gutils->TR.anyPointer(call) ? DIFFE_TYPE::DUP_ARG
-                                                   : DIFFE_TYPE::OUT_DIFF;
-    const auto unreachable = getGuaranteedUnreachable(F);
-    TypeResults calleeTR =
-        gutils->TA.analyzeFunction(gutils->TR.getCallInfo(*call, *F));
-    ActivityAnalyzer calleeActivity(
-        gutils->Logic.PPC, gutils->Logic.PPC.getAAResultsFromFunction(F),
-        unreachable, TLI, constants, actives, returnActivity);
 
+    const auto unreachable = getGuaranteedUnreachable(F);
+    // Stores of floating-point data into memory the callee did not create,
+    // whose activity is checked below.
+    SmallVector<StoreInst *, 4> stores;
     for (auto &BB : *F) {
       if (unreachable.count(&BB))
         continue;
@@ -451,12 +471,9 @@ struct CacheAnalysis {
             if (isNoAlias(CB))
               continue;
           if (SI->isVolatile() ||
-              !SI->getValueOperand()->getType()->isFPOrFPVectorTy() ||
-              calleeActivity.isConstantValue(calleeTR,
-                                             SI->getValueOperand()) ||
-              calleeActivity.isConstantValue(calleeTR,
-                                             SI->getPointerOperand()))
+              !SI->getValueOperand()->getType()->isFPOrFPVectorTy())
             return false;
+          stores.push_back(SI);
           continue;
         }
         if (auto CB = dyn_cast<CallBase>(&I)) {
@@ -486,6 +503,39 @@ struct CacheAnalysis {
         return false;
       }
     }
+    if (stores.empty())
+      return true;
+    // A callee whose derivative is not made from its code (an inactive call
+    // or function, a custom derivative or math handler, or custom types) is
+    // not analyzed here either: its stores may overwrite memory of constant
+    // origin, as they may without enzyme_const_args_disjoint.
+    if (call->hasFnAttr("enzyme_inactive") ||
+        F->hasFnAttribute("enzyme_inactive") ||
+        call->hasFnAttr("enzyme_math") || F->hasFnAttribute("enzyme_math") ||
+        gutils->TA.CustomRules.count(getFuncNameFromCall(call)))
+      return false;
+
+    SmallPtrSet<Value *, 4> constants;
+    SmallPtrSet<Value *, 4> actives;
+    for (auto &arg : F->args()) {
+      if (gutils->isConstantValue(call->getArgOperand(arg.getArgNo())))
+        constants.insert(&arg);
+      else
+        actives.insert(&arg);
+    }
+    DIFFE_TYPE returnActivity = DIFFE_TYPE::CONSTANT;
+    if (!F->getReturnType()->isVoidTy() && !gutils->isConstantValue(call))
+      returnActivity = gutils->TR.anyPointer(call) ? DIFFE_TYPE::DUP_ARG
+                                                   : DIFFE_TYPE::OUT_DIFF;
+    TypeResults calleeTR =
+        gutils->TA.analyzeFunction(gutils->TR.getCallInfo(*call, *F));
+    ActivityAnalyzer calleeActivity(
+        gutils->Logic.PPC, gutils->Logic.PPC.getAAResultsFromFunction(F),
+        unreachable, TLI, constants, actives, returnActivity);
+    for (auto SI : stores)
+      if (calleeActivity.isConstantValue(calleeTR, SI->getValueOperand()) ||
+          calleeActivity.isConstantValue(calleeTR, SI->getPointerOperand()))
+        return false;
     return true;
   }
 
@@ -1291,6 +1341,9 @@ struct CacheAnalysis {
     if (subsequentWritesMayOverwrite(subsequent_calls_may_write, read,
                                      constOrigin))
       return is_value_mustcache_from_origin(obj);
+    if (constOrigin &&
+        subsequentWritesMayOverwrite(subsequent_calls_may_write, read, false))
+      reliesOnDisjointConstantArguments();
     return is_overwritten_argument(obj);
   }
 
@@ -1517,8 +1570,10 @@ struct CacheAnalysis {
           return false;
         }
 
-        if (constOrigin && writesOnlyDifferentiableData(inst2))
+        if (constOrigin && writesOnlyDifferentiableData(inst2)) {
+          reliesOnDisjointConstantArguments();
           return false;
+        }
         if (auto CI = dyn_cast<CallInst>(inst2)) {
           if (auto F = CI->getCalledFunction()) {
             if (F->getName() == "__kmpc_for_static_fini") {
@@ -1855,8 +1910,10 @@ struct CacheAnalysis {
 
         // A write of differentiable data alone does not overwrite memory
         // reached from a constant argument (see SubsequentWriteDifferentiable).
-        if (kind == SubsequentWriteDifferentiable && args_const_origin[i])
+        if (kind == SubsequentWriteDifferentiable && args_const_origin[i]) {
+          reliesOnDisjointConstantArguments();
           continue;
+        }
 
         if (!callsite_op->getArgOperand(i)->getType()->isPointerTy() ||
             ((!writesCreatedObject || !isReceivedPointer(objs[i])) &&

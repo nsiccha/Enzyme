@@ -2,8 +2,6 @@
 ; RUN: %opt < %s %newLoadEnzyme -enzyme-preopt=false -enzyme-detect-readthrow=0 -passes="enzyme,function(mem2reg,instsimplify,adce,loop(loop-deletion),correlated-propagation,%simplifycfg)" -S | FileCheck %s
 
 ; This requires the memcpy optimization to run
-; The stores into %z store differentiable values, so they cannot overwrite the
-; constant argument %rows: the reverse pass reloads it instead of caching it.
 
 ; Function Attrs: inlinehint nounwind uwtable
 define linkonce_odr dso_local void @f(double* %x, double* %z, i64* %rows) {
@@ -51,6 +49,8 @@ declare double @__enzyme_autodiff(void (double*, double*, i64*)*, ...)
 
 ; CHECK: define internal void @diffef(double* %x, double* %"x'", double* %z, double* %"z'", i64* %rows)
 ; CHECK-NEXT: entry:
+; CHECK-NEXT:   %[[malloccall3:.+]] = tail call noalias nonnull dereferenceable(32) dereferenceable_or_null(32) i8* @malloc(i64 32)
+; CHECK-NEXT:   %.pre_malloccache = bitcast i8* %[[malloccall3]] to i64*
 ; CHECK-NEXT:   %[[malloccall4:.+]] = tail call noalias nonnull dereferenceable(128) dereferenceable_or_null(128) i8* @malloc(i64 128)
 ; CHECK-NEXT:   %L2_malloccache = bitcast i8* %[[malloccall4]] to double*
 ; CHECK-NEXT:   %[[malloccall:.+]] = tail call noalias nonnull dereferenceable(32) dereferenceable_or_null(32) i8* @malloc(i64 32)
@@ -83,10 +83,13 @@ declare double @__enzyme_autodiff(void (double*, double*, i64*)*, ...)
 
 ; CHECK: cleanup:                                          ; preds = %loop2
 ; CHECK-NEXT:   %.pre = load i64, i64* %rows
+; CHECK-NEXT:   %[[gepiv:.+]] = getelementptr inbounds i64, i64* %.pre_malloccache, i64 %iv
+; CHECK-NEXT:   store i64 %.pre, i64* %[[gepiv]], align 8, !invariant.group ![[g2:[0-9]+]]
 ; CHECK-NEXT:   %exit1 = icmp eq i64 %iv.next, 4
 ; CHECK-NEXT:   br i1 %exit1, label %invertcleanup, label %loop1
 
 ; CHECK: invertentry:                                      ; preds = %invertloop1
+; CHECK-NEXT:   tail call void @free(i8* nonnull %[[malloccall3]])
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %[[malloccall4]])
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %[[malloccall]])
 ; CHECK-NEXT:   ret void
@@ -100,7 +103,7 @@ declare double @__enzyme_autodiff(void (double*, double*, i64*)*, ...)
 ; CHECK-NEXT:   br i1 %[[i7]], label %invertentry, label %incinvertloop1
 
 ; CHECK: incinvertloop1:                                   ; preds = %invertloop1
-; CHECK-NEXT:   %[[ivm1:.+]] = add nsw i64 %"iv'ac.0", -1
+; CHECK-NEXT:   %8 = add nsw i64 %"iv'ac.0", -1
 ; CHECK-NEXT:   br label %invertcleanup
 
 ; CHECK: invertloop2:                                      ; preds = %invertcleanup, %incinvertloop2
@@ -110,7 +113,9 @@ declare double @__enzyme_autodiff(void (double*, double*, i64*)*, ...)
 ; CHECK-NEXT:   br i1 %[[i9]], label %invertloop2_phirc, label %invertloop2_phimerge
 
 ; CHECK: invertloop2_phirc:                                ; preds = %invertloop2
-; CHECK-NEXT:   %[[i12:.+]] = load i64, i64* %rows
+; CHECK-NEXT:   %[[i10:.+]] = sub nuw i64 %"iv'ac.0", 1
+; CHECK-NEXT:   %[[i11:.+]] = getelementptr inbounds i64, i64* %.pre_malloccache, i64 %[[i10]]
+; CHECK-NEXT:   %[[i12:.+]] = load i64, i64* %[[i11]], align 8, !invariant.group ![[g2]]
 ; CHECK-NEXT:   br label %invertloop2_phimerge
 
 ; CHECK: invertloop2_phimerge:                             ; preds = %invertloop2, %invertloop2_phirc
@@ -139,6 +144,6 @@ declare double @__enzyme_autodiff(void (double*, double*, i64*)*, ...)
 ; CHECK-NEXT:   br label %invertloop2
 
 ; CHECK: invertcleanup:                                    ; preds = %cleanup, %incinvertloop1
-; CHECK-NEXT:   %"iv'ac.0" = phi i64 [ %[[ivm1]], %incinvertloop1 ], [ 3, %cleanup ]
+; CHECK-NEXT:   %"iv'ac.0" = phi i64 [ %8, %incinvertloop1 ], [ 3, %cleanup ]
 ; CHECK-NEXT:   br label %invertloop2
 ; CHECK-NEXT: }

@@ -1,6 +1,9 @@
 ; RUN: if [ %llvmver -lt 16 ]; then %opt < %s %loadEnzyme -enzyme-preopt=false -enzyme -mem2reg -instsimplify -simplifycfg -S | FileCheck %s; fi
 ; RUN: %opt < %s %newLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s
 
+; The module flag enzyme_const_args_disjoint says that the caller checks,
+; before each call, that memory reachable from the constant arguments shares no
+; bytes with memory reachable from the other arguments (Enzyme.jl does so).
 ; A write after a call may overwrite memory the call read, so the call's
 ; augmented pass caches what its reverse pass reads from such memory. Under
 ; static activity, memory reached from a constant argument holds no
@@ -161,6 +164,8 @@ declare double @__enzyme_autodiff(...)
 
 @poll = global i8* null
 
+!llvm.module.flags = !{!0}
+!0 = !{i32 2, !"enzyme_const_args_disjoint", i32 1}
 !2 = !{!3, !3, i64 0}
 !3 = !{!"any pointer", !4, i64 0}
 !4 = !{!"omnipotent char", !5, i64 0}
@@ -215,3 +220,7 @@ declare double @__enzyme_autodiff(...)
 ; CHECK:   %r = call fast double @augmented_dot(double** %xp, double %w, i64 %n)
 ; CHECK-LABEL: define internal { double } @diffeactivestorepoll(
 ; CHECK:   %r = call fast double @augmented_dot(double** %xp, double %w, i64 %n)
+
+; The caching decisions above relied on the caller's check, and the module says
+; so, so that the caller knows to make it.
+; CHECK: !{i32 2, !"enzyme_const_origin_relied", i32 1}

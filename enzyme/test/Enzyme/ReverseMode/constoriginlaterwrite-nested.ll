@@ -2,7 +2,7 @@
 ; RUN: %opt < %s %newLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s
 
 ; In a module that another derivative differentiates again (module flag
-; enzyme_no_tape_arena), a later store of a differentiable value still makes
+; enzyme_no_tape_arena), even with enzyme_const_args_disjoint, a later store of a differentiable value still makes
 ; @dotdirect cache the doubles of its constant argument (compare
 ; constoriginlaterwrite.ll, where it reads them again): an outer derivative
 ; cannot yet differentiate a tape that holds a pointer to constant memory.
@@ -44,8 +44,9 @@ entry:
 
 declare double @__enzyme_autodiff(...)
 
-!llvm.module.flags = !{!0}
+!llvm.module.flags = !{!0, !1}
 !0 = !{i32 2, !"enzyme_no_tape_arena", i32 1}
+!1 = !{i32 2, !"enzyme_const_args_disjoint", i32 1}
 !4 = !{!"omnipotent char", !5, i64 0}
 !5 = !{!"Simple C/C++ TBAA"}
 !6 = !{!7, !7, i64 0}
@@ -56,3 +57,4 @@ declare double @__enzyme_autodiff(...)
 ; CHECK-LABEL: define internal { double*, double } @augmented_dotdirect(
 ; CHECK:   %malloccall = tail call noalias nonnull i8* @malloc(
 ; CHECK:   store double %xi, double*
+; CHECK-NOT: enzyme_const_origin_relied
