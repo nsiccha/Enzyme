@@ -112,7 +112,12 @@ define void @test_float(ptr %x, ptr %dx, ptr %lengths, i64 %n, i64 %components) 
 ; CHECK-NEXT: store ptr null, ptr %[[OUTER]]
 ; CHECK: event:
 ; CHECK: component.preheader:
-; CHECK: %[[CLAMP:.+]] = select i1 {{.+}}, i64 0, i64 %len
+; CHECK: %[[ROWS:.+]] = icmp sgt i64 %len, 0
+; CHECK-NEXT: %[[RUNS:.+]] = freeze i1 %[[ROWS]]
+; CHECK-NEXT: %[[GUARDED:.+]] = select i1 %[[RUNS]], i64 %{{.+}}, i64 -1
+; CHECK-NEXT: %[[LIMIT:.+]] = add nsw i64 %[[GUARDED]], 1
+; CHECK-NEXT: %[[NEG:.+]] = icmp slt i64 %[[LIMIT]], 0
+; CHECK-NEXT: %[[CLAMP:.+]] = select i1 %[[NEG]], i64 0, i64 %[[LIMIT]]
 ; CHECK-NEXT: %[[COUNT:.+]] = mul nuw nsw i64 %[[CLAMP]], {{.+}}
 ; CHECK: add nuw i64 {{.+}}, %[[COUNT]]
 ; CHECK: shl i64 {{.+}}, 1
