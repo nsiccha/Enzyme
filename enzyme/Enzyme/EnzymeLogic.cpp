@@ -331,7 +331,11 @@ struct CacheAnalysis {
   // a pointer, or a merge of those. Activity analysis holds every such pointer
   // inactive by definition, without searching for stores into the memory it
   // points to (ActivityAnalyzer::isConstantValue, "arg const from orig" and
-  // "inactive from inactive origin").
+  // "inactive from inactive origin"). A constant byval argument counts when
+  // its copy keeps only what the caller passed and values computed from that:
+  // activity analysis then holds it constant from the start, and the pointers
+  // in the copy derive from the ones the caller passed, as with a constant
+  // pointer to the caller's memory.
   bool isConstantOrigin(Value *V) {
     if (!staticActivity())
       return false;
@@ -345,9 +349,10 @@ struct CacheAnalysis {
     if (!visiting.insert(V).second)
       return true;
     if (auto arg = dyn_cast<Argument>(V))
-      return arg->getParent() == oldFunc && !arg->hasByValAttr() &&
+      return arg->getParent() == oldFunc &&
              arg->getArgNo() < gutils->ArgDiffeTypes.size() &&
-             gutils->ArgDiffeTypes[arg->getArgNo()] == DIFFE_TYPE::CONSTANT;
+             gutils->ArgDiffeTypes[arg->getArgNo()] == DIFFE_TYPE::CONSTANT &&
+             (!arg->hasByValAttr() || byValCopyHoldsOnlyPassedData(arg));
     if (auto LI = dyn_cast<LoadInst>(V))
       return isConstantOrigin(LI->getPointerOperand(), visiting);
     if (auto EVI = dyn_cast<ExtractValueInst>(V))

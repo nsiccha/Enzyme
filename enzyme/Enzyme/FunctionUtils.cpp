@@ -4911,6 +4911,130 @@ FunctionType *getFunctionTypeForClone(llvm::FunctionType *FTy,
   return FunctionType::get(RetType, ArgTypes, FTy->isVarArg());
 }
 
+// Whether P addresses only the copy that the byval argument A holds: it is A,
+// or address arithmetic, a cast or a merge of such addresses. Through a merge
+// with any other address, a load may read memory other than the copy.
+static bool addressesOnlyByValCopy(Value *P, Argument *A,
+                                   SmallPtrSetImpl<Value *> &seen) {
+  if (P == A)
+    return true;
+  // A merge reached again along a cycle adds no address of its own.
+  if (!seen.insert(P).second)
+    return true;
+  if (auto GEP = dyn_cast<GetElementPtrInst>(P))
+    return addressesOnlyByValCopy(GEP->getPointerOperand(), A, seen);
+  if (isa<BitCastInst>(P) || isa<AddrSpaceCastInst>(P))
+    return addressesOnlyByValCopy(cast<Instruction>(P)->getOperand(0), A,
+                                  seen);
+  if (auto SI = dyn_cast<SelectInst>(P))
+    return addressesOnlyByValCopy(SI->getTrueValue(), A, seen) &&
+           addressesOnlyByValCopy(SI->getFalseValue(), A, seen);
+  if (auto PN = dyn_cast<PHINode>(P)) {
+    for (auto &V : PN->incoming_values())
+      if (!addressesOnlyByValCopy(V, A, seen))
+        return false;
+    return true;
+  }
+  return false;
+}
+
+// Whether V is computed only from constant numbers and from what the copy that
+// the byval argument A holds contains: a load through an address of that copy
+// alone, or arithmetic, a comparison, a cast or a merge of such values, as
+// when a function advances a pointer field of the copy by a count it holds.
+static bool computedFromByValCopy(Value *V, Argument *A,
+                                  SmallPtrSetImpl<Value *> &seen) {
+  // Numbers, null, undef and zero aggregates, but no address of a global,
+  // which may hold active data.
+  if (isa<ConstantData>(V))
+    return true;
+  // A merge reached again along a cycle adds no value of its own.
+  if (!seen.insert(V).second)
+    return true;
+  if (auto LI = dyn_cast<LoadInst>(V)) {
+    SmallPtrSet<Value *, 4> addresses;
+    return LI->isUnordered() &&
+           addressesOnlyByValCopy(LI->getPointerOperand(), A, addresses);
+  }
+  auto I = dyn_cast<Instruction>(V);
+  if (!I ||
+      !(isa<GetElementPtrInst>(I) || isa<CastInst>(I) || isa<PHINode>(I) ||
+        isa<SelectInst>(I) || isa<BinaryOperator>(I) || isa<UnaryOperator>(I) ||
+        isa<CmpInst>(I) || isa<FreezeInst>(I) || isa<ExtractValueInst>(I) ||
+        isa<InsertValueInst>(I)))
+    return false;
+  for (auto &op : I->operands())
+    if (!computedFromByValCopy(op, A, seen))
+      return false;
+  return true;
+}
+
+// Whether the copy a function's byval argument A holds keeps, while the
+// function runs, only what its caller passed and values computed from that.
+// Every use of A, through address arithmetic, casts and merges, loads from the
+// copy, compares an address into it, stores into it a value computed only from
+// constant numbers and the copy's own contents (computedFromByValCopy), or
+// passes an address into it to a call that neither writes through it nor
+// captures it, or that takes it byval and so copies it. The address of the copy
+// therefore never escapes, so nothing else writes it. The caller fills the copy
+// before the call, so if the caller passes the argument as constant, the copy
+// holds only constant data while the function runs.
+bool byValCopyHoldsOnlyPassedData(Argument *A) {
+  SmallVector<Value *, 8> todo = {A};
+  SmallPtrSet<Value *, 8> addresses;
+  SmallVector<StoreInst *, 2> stores;
+  while (!todo.empty()) {
+    Value *V = todo.pop_back_val();
+    if (!addresses.insert(V).second)
+      continue;
+    for (Use &U : V->uses()) {
+      auto I = dyn_cast<Instruction>(U.getUser());
+      if (!I)
+        return false;
+      if (isa<GetElementPtrInst>(I) || isa<BitCastInst>(I) ||
+          isa<AddrSpaceCastInst>(I) || isa<PHINode>(I) ||
+          (isa<SelectInst>(I) && U.getOperandNo() != 0)) {
+        todo.push_back(I);
+        continue;
+      }
+      if (isa<ICmpInst>(I))
+        continue;
+      if (auto LI = dyn_cast<LoadInst>(I)) {
+        if (LI->isUnordered())
+          continue;
+        return false;
+      }
+      if (auto SI = dyn_cast<StoreInst>(I)) {
+        if (U.getOperandNo() == SI->getPointerOperandIndex() &&
+            SI->isUnordered()) {
+          stores.push_back(SI);
+          continue;
+        }
+        return false;
+      }
+      if (auto CB = dyn_cast<CallBase>(I)) {
+        if (CB->isLifetimeStartOrEnd() ||
+            isDebugFunction(CB->getCalledFunction()))
+          continue;
+        if (!CB->isArgOperand(&U))
+          return false;
+        unsigned i = CB->getArgOperandNo(&U);
+        if (CB->isByValArgument(i))
+          continue;
+        if (CB->doesNotCapture(i) && CB->onlyReadsMemory(i))
+          continue;
+        return false;
+      }
+      return false;
+    }
+  }
+  SmallPtrSet<Value *, 8> seen;
+  for (auto SI : stores)
+    if (!computedFromByValCopy(SI->getValueOperand(), A, seen))
+      return false;
+  return true;
+}
+
 Function *PreProcessCache::CloneFunctionWithReturns(
     DerivativeMode mode, unsigned width, Function *&F,
     ValueToValueMapTy &ptrInputs, ArrayRef<DIFFE_TYPE> constant_args,
@@ -5028,7 +5152,14 @@ Function *PreProcessCache::CloneFunctionWithReturns(
         NewF->addParamAttr(jj, attr);
       }
     if (constant_args[ii] == DIFFE_TYPE::CONSTANT) {
-      if (!i->hasByValAttr())
+      // A byval argument is a copy the function owns, and it may store active
+      // data into it, so activity analysis derives the copy's activity from
+      // its uses, like that of an alloca. A copy that keeps only the constant
+      // data the caller passed, and values computed from it, holds nothing
+      // active, and everything read from it is inactive, as for a constant
+      // pointer argument. Its shadow would be a zeroed copy, so treating it as
+      // active turned pointers the caller passed into null shadows.
+      if (!i->hasByValAttr() || byValCopyHoldsOnlyPassedData(&*i))
         constants.insert(i);
       if (EnzymePrintActivity)
         llvm::errs() << "in new function " << NewF->getName()

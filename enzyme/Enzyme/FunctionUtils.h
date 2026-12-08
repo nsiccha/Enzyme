@@ -462,6 +462,10 @@ bool isReturnLikeParam(const llvm::Function &F, unsigned argno);
 /// signature.
 bool isReturnLikeParam(const llvm::CallBase &CB, unsigned argno);
 
+/// Whether the copy a function's byval argument A holds keeps, while the
+/// function runs, only what the caller passed and values computed from that.
+bool byValCopyHoldsOnlyPassedData(llvm::Argument *A);
+
 llvm::FunctionType *getFunctionTypeForClone(
     llvm::FunctionType *FTy, DerivativeMode mode, unsigned width,
     llvm::Type *additionalArg, llvm::ArrayRef<DIFFE_TYPE> constant_args,
