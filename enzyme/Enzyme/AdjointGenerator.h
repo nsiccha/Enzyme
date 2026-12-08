@@ -4179,6 +4179,9 @@ public:
     // Offsets of the form Optional<floating type>, segment start, segment size
     std::vector<std::tuple<Type *, size_t, size_t>> toIterate;
     IRBuilder<> BuilderZ(gutils->getNewFromOriginal(&MTI));
+    // The offsets of the pointers a copy ConstantPlaces proved takes from a
+    // constant source; the shadow gets null there.
+    SmallVector<size_t, 2> constPointerOffsets;
 
     // Special handling mechanism to bypass TA limitations by supporting
     // arbitrary sized types.
@@ -4307,6 +4310,44 @@ public:
       }
 
     known:;
+      // Copying pointers out of a constant source gives the destination's
+      // shadow those pointers themselves (shadow_src below is the primal
+      // source), so without runtime activity they are their own derivative
+      // storage, as for a store of a constant pointer. Report it as that
+      // store is, when the pointers come from data of a constant argument;
+      // a copy ConstantPlaces proved only feeds loads it marked inactive.
+      if (!gutils->runtimeActivity && !CustomErrorHandler &&
+          gutils->isConstantValue(orig_src) &&
+          !MTI.getMetadata(ConstantPlaceStoreMD)) {
+        bool copiesPointer = vd[{-1}] == BaseType::Pointer &&
+                             vd[{-1, -1}] != BaseType::Integer;
+        for (size_t i = 0; i < size && !copiesPointer; ++i)
+          copiesPointer = vd[{(int)i}] == BaseType::Pointer &&
+                          vd[{(int)i, -1}] != BaseType::Integer;
+        SmallVector<unsigned, 2> Formals;
+        if (copiesPointer)
+          gutils->constantArgumentsOf(orig_src, Formals);
+        if (!Formals.empty()) {
+          std::string str;
+          raw_string_ostream ss(str);
+          ss << "Mismatched activity for: " << MTI
+             << " const val: " << *orig_src;
+          gutils->mixedActivity(MTI, orig_src, ss.str());
+        }
+      }
+      if (MTI.getMetadata(ConstantPlaceStoreMD) &&
+          gutils->isConstantValue(orig_src) && isa<ConstantInt>(new_size)) {
+        size_t pointerSize = DL.getPointerSize();
+        bool everywhere = vd[{-1}] == BaseType::Pointer;
+        for (size_t i = 0; i + pointerSize <= size;) {
+          if (everywhere || vd[{(int)i}] == BaseType::Pointer) {
+            constPointerOffsets.push_back(i);
+            i += pointerSize;
+          } else
+            ++i;
+        }
+      }
+
       {
 
         unsigned start = 0;
@@ -4645,6 +4686,34 @@ public:
         applyChainRule(BuilderZ, fwd_rule, shadow_dst, shadow_src);
       else
         applyChainRule(BuilderZ, rev_rule, shadow_dst, shadow_src);
+    }
+
+    // Every load of these pointers from the destination is marked inactive,
+    // so nothing reads them from the shadow. A null there, after the copy of
+    // the segments put the primal pointers there, keeps the constant data
+    // from being offered as derivative storage, as for the store of such a
+    // pointer (visitCommonStore).
+    bool shadowCopied =
+        Mode == DerivativeMode::ForwardMode ||
+        Mode == DerivativeMode::ForwardModeError ||
+        (forwardsShadow && (Mode == DerivativeMode::ReverseModePrimal ||
+                            Mode == DerivativeMode::ReverseModeCombined)) ||
+        (backwardsShadow && (Mode == DerivativeMode::ReverseModeGradient ||
+                             Mode == DerivativeMode::ForwardModeSplit));
+    if (shadowCopied && !constPointerOffsets.empty()) {
+      Value *shadow_dst = gutils->invertPointerM(orig_dst, BuilderZ);
+      auto null_rule = [&](Value *ddst) {
+        for (size_t offset : constPointerOffsets) {
+          Value *at = memTransferOffsetPointer(
+              BuilderZ, ddst, ConstantInt::get(new_size->getType(), offset));
+          auto AS = cast<PointerType>(at->getType())->getAddressSpace();
+          auto PT = getInt8PtrTy(MTI.getContext());
+          at = BuilderZ.CreatePointerCast(at, getPointerType(PT, AS));
+          BuilderZ.CreateAlignedStore(ConstantPointerNull::get(PT), at,
+                                      Align(1));
+        }
+      };
+      applyChainRule(BuilderZ, null_rule, shadow_dst);
     }
 
     eraseIfUnused(MTI);

@@ -49,11 +49,13 @@
 /// of those functions that may refer to such data.
 ///
 /// If \p Prove, also find the slots of memory allocated in those functions
-/// that only ever receive pointers derived from constant arguments, and
-/// whose every read and write is visible. If there are any, return a copy of
-/// \p Root, calling copies of the functions concerned, in which loads from
-/// those slots are marked "enzyme_inactive", pointer stores into them are
-/// marked ConstantPlaceStoreMD, and the arguments in \p ConstantData carry
+/// that only ever receive pointers derived from constant arguments, stored
+/// there or copied in with the bytes of constant data, and whose every read
+/// and write is visible. If there are any, return a copy of \p Root, calling
+/// copies of the functions concerned, in which loads from those slots are
+/// marked "enzyme_inactive", pointer stores into them and copies of constant
+/// data whose pointers are only read back from such slots are marked
+/// ConstantPlaceStoreMD, and the arguments in \p ConstantData carry
 /// ConstantArgumentDataAttr. The copies are appended to \p Clones; the
 /// original functions are not changed. Returns nullptr if nothing is proven.
 llvm::Function *specializeConstantPlaces(

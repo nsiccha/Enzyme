@@ -377,8 +377,9 @@ public:
 };
 
 /// Metadata on a store of a pointer into a slot proven to hold only data of
-/// constant arguments (ConstantPlaces.h). Every load from such a slot is
-/// marked "enzyme_inactive", so nothing reads the slot's derivative.
+/// constant arguments (ConstantPlaces.h), or on a copy of constant data whose
+/// pointers are only read back from such slots. Every load from such a slot
+/// is marked "enzyme_inactive", so nothing reads the slot's derivative.
 static constexpr const char *ConstantPlaceStoreMD = "enzyme_constant_place";
 
 /// Attribute on a pointer argument, in the copies ConstantPlaces.h makes, that

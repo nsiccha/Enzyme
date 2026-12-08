@@ -125,6 +125,13 @@ struct Range {
         Length == UnknownLength || Offset < Start + (int64_t)Length;
     return BeforeEnd && AfterStart;
   }
+  /// Whether all of the \p Length bytes at \p Start lie in the range.
+  bool covers(int64_t Start, uint64_t Length) const {
+    return Offset <= Start &&
+           (Size == UnknownLength ||
+            (Length != UnknownLength &&
+             Start + (int64_t)Length <= Offset + (int64_t)Size));
+  }
 };
 
 /// Bytes of one followed allocation copied into another.
@@ -319,6 +326,26 @@ public:
   /// Whether \p Arg may refer to data of a constant argument of Root.
   bool constantData(const Argument &Arg) {
     return Arg.getType()->isPointerTy() && get(&Arg).Const;
+  }
+
+  /// Whether \p MT copies data of a constant argument into followed memory
+  /// whose every pointer read back, there or from a copy of those bytes,
+  /// reads a proven slot. Its shadow then needs none of those pointers.
+  bool provenCopy(const MemTransferInst &MT) {
+    auto *Length = dyn_cast<ConstantInt>(MT.getLength());
+    if (MT.isVolatile() || !Length)
+      return false;
+    const PointsTo &Source = get(MT.getRawSource());
+    const PointsTo &Target = get(MT.getRawDest());
+    if (!Source.Const || Source.Unknown || !Source.Places.empty() ||
+        Target.Const || Target.Unknown || Target.Overflowed ||
+        Target.Places.empty())
+      return false;
+    std::set<std::tuple<unsigned, int64_t, uint64_t>> Seen;
+    for (Place To : Target.Places)
+      if (!readsProven(To.Object, To.Offset, Length->getZExtValue(), Seen))
+        return false;
+    return true;
   }
 
   /// Whether every slot \p Ptr may refer to is proven to hold constant data.
@@ -1003,15 +1030,58 @@ private:
     }
   }
 
+  /// Whether the bytes of the pointer at \p Offset of \p O were copied in
+  /// whole from data of a constant argument.
+  bool constCopied(const Object &O, int64_t Offset) {
+    for (const Range &R : O.ConstCopies)
+      if (R.covers(Offset, DL.getPointerSize()))
+        return true;
+    return false;
+  }
+
+  /// Whether every pointer read back from the \p Length bytes at \p Offset
+  /// of object \p Index, there or from a copy of them, reads a proven slot.
+  bool readsProven(unsigned Index, int64_t Offset, uint64_t Length,
+                   std::set<std::tuple<unsigned, int64_t, uint64_t>> &Seen) {
+    const Object &O = Objects[Index];
+    if (O.Escaped)
+      return false;
+    // A cycle of copies holds what entered it, which is checked where it
+    // entered.
+    if (!Seen.insert({Index, Offset, Length}).second)
+      return true;
+    unsigned PointerSize = DL.getPointerSize();
+    for (int64_t Read : O.PointerReads)
+      if (Range{Read, PointerSize}.overlaps(Offset, Length)) {
+        auto Found = Proven.find({Index, Read});
+        if (Found == Proven.end() || !Found->second)
+          return false;
+      }
+    for (const Copy &C : O.CopiesOut) {
+      if (!Range{C.SourceOffset, C.Length}.overlaps(Offset, Length))
+        continue;
+      int64_t Low = std::max(C.SourceOffset, Offset);
+      int64_t High = C.SourceOffset + (int64_t)C.Length;
+      if (Length != UnknownLength)
+        High = std::min(High, Offset + (int64_t)Length);
+      if (!readsProven(C.Target, C.TargetOffset + (Low - C.SourceOffset),
+                       (uint64_t)(High - Low), Seen))
+        return false;
+    }
+    return true;
+  }
+
   /// Whether the pointer at \p Offset of \p O is only ever read and written
-  /// as that pointer.
-  bool wholeField(const Object &O, int64_t Offset) {
+  /// as that pointer. With \p ConstCopied, bytes copied in from data of a
+  /// constant argument may hold it, if they hold it whole.
+  bool wholeField(const Object &O, int64_t Offset, bool ConstCopied = false) {
     unsigned PointerSize = DL.getPointerSize();
     for (const Range &R : O.OtherWrites)
       if (R.overlaps(Offset, PointerSize))
         return false;
     for (const Range &R : O.ConstCopies)
-      if (R.overlaps(Offset, PointerSize))
+      if (R.overlaps(Offset, PointerSize) &&
+          !(ConstCopied && R.covers(Offset, PointerSize)))
         return false;
     for (const Range &R : O.OtherReads)
       if (R.overlaps(Offset, PointerSize))
@@ -1051,6 +1121,19 @@ private:
                                        !Field.second.Overflowed &&
                                        wholeField(O, Field.first);
     }
+    // A pointer read back from bytes copied in whole from data of a constant
+    // argument is constant data as well. No store puts it there, so the copy
+    // is what is marked (provenCopy).
+    std::vector<Place> ConstFields;
+    for (unsigned Index = 0; Index < Objects.size(); ++Index) {
+      Object &O = Objects[Index];
+      for (int64_t Read : O.PointerReads)
+        if (!O.Pointers.count(Read) && constCopied(O, Read)) {
+          ConstFields.push_back({Index, Read});
+          Proven[{Index, Read}] =
+              !O.Escaped && wholeField(O, Read, /*ConstCopied*/ true);
+        }
+    }
     // A load is marked only if every slot it may read is proven, and a slot
     // whose store asks for no derivative pointer must not be read by a load
     // that is left unmarked. So the slots one load may read stand or fall
@@ -1089,6 +1172,22 @@ private:
             Shrunk = true;
           }
         }
+      }
+      // A copy of such a pointer is read through the copy.
+      for (Place Field : ConstFields) {
+        bool &Holds = Proven[Field];
+        if (!Holds)
+          continue;
+        std::set<std::tuple<unsigned, int64_t, uint64_t>> Seen;
+        for (const Copy &C : Objects[Field.Object].CopiesOut)
+          if (Holds && Range{C.SourceOffset, C.Length}.covers(Field.Offset,
+                                                              PointerSize) &&
+              !readsProven(C.Target,
+                           C.TargetOffset + (Field.Offset - C.SourceOffset),
+                           PointerSize, Seen)) {
+            Holds = false;
+            Shrunk = true;
+          }
       }
       for (unsigned Index = 0; Index < Objects.size(); ++Index) {
         Object &O = Objects[Index];
@@ -1173,6 +1272,11 @@ Function *specializeConstantPlaces(
         if (SI->getValueOperand()->getType()->isPointerTy() &&
             Analysis.provenPlaces(SI->getPointerOperand())) {
           Stores.push_back(SI);
+          Needed.insert(F);
+        }
+      } else if (auto *MT = dyn_cast<MemTransferInst>(&I)) {
+        if (Analysis.provenCopy(*MT)) {
+          Stores.push_back(MT);
           Needed.insert(F);
         }
       }
