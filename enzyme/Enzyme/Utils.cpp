@@ -2554,12 +2554,22 @@ getorInsertInnerProd(llvm::IRBuilder<> &B, llvm::Function *called, BlasInfo blas
 // when the scale is one. An output that is one block of values, a vector with
 // increment one or a full matrix without padding between its columns, is
 // cleared with a memset or scaled in a single loop.
+//
+// A complex routine's BLAS type is <2 x fp>, and its scale and entries are
+// (re, im) pairs in memory: the scale is zero, or one, when both parts are,
+// and every other scale multiplies each entry as a complex number.
 void callScaleOrZero(IRBuilder<> &B, Module &M, IntegerType *IT, Type *fpTy,
                      Value *layout, Value *uplo, Value *m, Value *n,
                      Value *scale, Value *out, Value *ld, bool absLd,
                      ArrayRef<OperandBundleDef> bundles, bool byRef,
                      bool scaleByRef, bool cblas) {
-  assert(fpTy->isFloatingPointTy());
+  auto VT = dyn_cast<FixedVectorType>(fpTy);
+  assert(!VT || VT->getNumElements() == 2);
+  Type *realTy = VT ? VT->getElementType() : fpTy;
+  assert(realTy->isFloatingPointTy());
+  // The type of one entry in memory: a complex entry is two reals, aligned as
+  // one.
+  Type *elTy = VT ? (Type *)ArrayType::get(realTy, 2) : fpTy;
   auto &Ctx = M.getContext();
   IntegerType *CT = IntegerType::get(Ctx, 8);
 
@@ -2567,7 +2577,27 @@ void callScaleOrZero(IRBuilder<> &B, Module &M, IntegerType *IT, Type *fpTy,
   Value *nV = load_if_ref(B, IT, n, byRef);
   Value *mV = m ? load_if_ref(B, IT, m, byRef) : ConstantInt::get(IT, 1);
   Value *ldV = load_if_ref(B, IT, ld, byRef);
-  Value *scaleV = load_if_ref(B, fpTy, scale, scaleByRef);
+  SmallVector<Value *, 2> scaleV;
+  if (!VT) {
+    scaleV.push_back(load_if_ref(B, fpTy, scale, scaleByRef));
+  } else if (scale->getType() == fpTy) {
+    // A scale the rule fixes is a constant pair.
+    scaleV.push_back(B.CreateExtractElement(scale, (uint64_t)0));
+    scaleV.push_back(B.CreateExtractElement(scale, (uint64_t)1));
+  } else {
+    // Every calling convention passes a complex scalar by its address.
+    Value *ptr =
+        scale->getType()->isIntegerTy()
+            ? B.CreateIntToPtr(scale, getUnqual(realTy))
+            : B.CreatePointerCast(
+                  scale,
+                  getPointerType(
+                      realTy,
+                      cast<PointerType>(scale->getType())->getAddressSpace()));
+    scaleV.push_back(B.CreateLoad(realTy, ptr));
+    scaleV.push_back(
+        B.CreateLoad(realTy, B.CreateConstInBoundsGEP1_64(realTy, ptr, 1)));
+  }
   if (absLd) {
     // The elements of a vector with a negative increment lie at the same
     // addresses as with its absolute value.
@@ -2615,16 +2645,21 @@ void callScaleOrZero(IRBuilder<> &B, Module &M, IntegerType *IT, Type *fpTy,
   unsigned AS = 0;
   if (auto OPT = dyn_cast<PointerType>(out->getType()))
     AS = OPT->getAddressSpace();
-  PointerType *PT = getPointerType(fpTy, AS);
+  PointerType *PT = getPointerType(elTy, AS);
   Value *outV = out->getType()->isIntegerTy() ? B.CreateIntToPtr(out, PT)
                                               : B.CreatePointerCast(out, PT);
 
-  std::string name = "__enzyme_scale_or_zero_" + tofltstr(fpTy) + "_" +
+  std::string name = std::string("__enzyme_scale_or_zero_") +
+                     (VT ? "complex_" : "") + tofltstr(realTy) + "_" +
                      std::to_string(IT->getBitWidth());
   if (AS != 0)
     name += "_as" + std::to_string(AS);
-  FunctionType *FT = FunctionType::get(Type::getVoidTy(Ctx),
-                                       {CT, IT, IT, fpTy, PT, IT}, false);
+  SmallVector<Type *, 7> params = {CT, IT, IT};
+  for (auto part : scaleV)
+    params.push_back(part->getType());
+  params.push_back(PT);
+  params.push_back(IT);
+  FunctionType *FT = FunctionType::get(Type::getVoidTy(Ctx), params, false);
   Function *F = cast<Function>(M.getOrInsertFunction(name, FT).getCallee());
 
   if (F->empty()) {
@@ -2636,7 +2671,7 @@ void callScaleOrZero(IRBuilder<> &B, Module &M, IntegerType *IT, Type *fpTy,
 #endif
     F->addFnAttr(Attribute::NoUnwind);
     F->addFnAttr(Attribute::AlwaysInline);
-    addFunctionNoCapture(F, 4);
+    addFunctionNoCapture(F, 3 + scaleV.size());
 
     auto fuplo = F->arg_begin();
     fuplo->setName("uplo");
@@ -2645,11 +2680,36 @@ void callScaleOrZero(IRBuilder<> &B, Module &M, IntegerType *IT, Type *fpTy,
     auto fn = fm + 1;
     fn->setName("n");
     auto fscale = fn + 1;
-    fscale->setName("scale");
-    auto fout = fscale + 1;
+    fscale->setName(VT ? "scale.re" : "scale");
+    auto fscaleIm = VT ? fscale + 1 : nullptr;
+    if (VT)
+      fscaleIm->setName("scale.im");
+    auto fout = fscale + scaleV.size();
     fout->setName("out");
     auto fld = fout + 1;
     fld->setName("ld");
+
+    // out = overwrite ? 0 : scale * out for the complex entry at ptr; a null
+    // overwrite only scales.
+    auto scaleComplex = [&](IRBuilder<> &BB, Value *ptr, Value *overwrite,
+                            const Twine &name) {
+      Value *reP = BB.CreateConstInBoundsGEP2_32(elTy, ptr, 0, 0);
+      Value *imP = BB.CreateConstInBoundsGEP2_32(elTy, ptr, 0, 1);
+      Value *re = BB.CreateLoad(realTy, reP);
+      Value *im = BB.CreateLoad(realTy, imP);
+      Value *reRe = BB.CreateFMul(fscale, re);
+      Value *imIm = BB.CreateFMul(fscaleIm, im);
+      Value *sre = BB.CreateFSub(reRe, imIm, name + ".re");
+      Value *reIm = BB.CreateFMul(fscale, im);
+      Value *imRe = BB.CreateFMul(fscaleIm, re);
+      Value *sim = BB.CreateFAdd(reIm, imRe, name + ".im");
+      if (overwrite) {
+        sre = BB.CreateSelect(overwrite, ConstantFP::get(realTy, 0.0), sre);
+        sim = BB.CreateSelect(overwrite, ConstantFP::get(realTy, 0.0), sim);
+      }
+      BB.CreateStore(sre, reP);
+      BB.CreateStore(sim, imP);
+    };
 
     BasicBlock *entry = BasicBlock::Create(Ctx, "entry", F);
     BasicBlock *init = BasicBlock::Create(Ctx, "init", F);
@@ -2664,18 +2724,37 @@ void callScaleOrZero(IRBuilder<> &B, Module &M, IntegerType *IT, Type *fpTy,
     Value *zero = ConstantInt::get(IT, 0);
     Value *one = ConstantInt::get(IT, 1);
 
+    // Whether a complex scale is the pair (re, im). Each instruction is made
+    // in its own statement, so their order does not depend on the compiler.
+    auto isPair = [&](IRBuilder<> &BB, double re, double im,
+                      const Twine &name) -> Value * {
+      Value *isRe = BB.CreateFCmpOEQ(fscale, ConstantFP::get(realTy, re));
+      Value *isIm = BB.CreateFCmpOEQ(fscaleIm, ConstantFP::get(realTy, im));
+      return BB.CreateAnd(isRe, isIm, name);
+    };
+
     // Nothing to do for an empty output, nor for a scale of one, which BLAS
     // does not apply either.
     IRBuilder<> B1(entry);
-    B1.CreateCondBr(
-        B1.CreateOr(
-            B1.CreateOr(B1.CreateICmpSLE(fm, zero), B1.CreateICmpSLE(fn, zero)),
-            B1.CreateFCmpOEQ(fscale, ConstantFP::get(fpTy, 1.0), "identity")),
-        end, init);
+    if (VT) {
+      Value *emptyM = B1.CreateICmpSLE(fm, zero);
+      Value *emptyN = B1.CreateICmpSLE(fn, zero);
+      Value *empty = B1.CreateOr(emptyM, emptyN);
+      Value *identity = isPair(B1, 1.0, 0.0, "identity");
+      B1.CreateCondBr(B1.CreateOr(empty, identity), end, init);
+    } else {
+      B1.CreateCondBr(
+          B1.CreateOr(
+              B1.CreateOr(B1.CreateICmpSLE(fm, zero),
+                          B1.CreateICmpSLE(fn, zero)),
+              B1.CreateFCmpOEQ(fscale, ConstantFP::get(fpTy, 1.0), "identity")),
+          end, init);
+    }
 
     IRBuilder<> B2(init);
     Value *overwrite =
-        B2.CreateFCmpOEQ(fscale, ConstantFP::get(fpTy, 0.0), "overwrite");
+        VT ? isPair(B2, 0.0, 0.0, "overwrite")
+           : B2.CreateFCmpOEQ(fscale, ConstantFP::get(fpTy, 0.0), "overwrite");
     Value *upper = B2.CreateICmpEQ(fuplo, ConstantInt::get(CT, 'U'), "upper");
     Value *lower = B2.CreateICmpEQ(fuplo, ConstantInt::get(CT, 'L'), "lower");
     // Without a triangle and without padding between the columns the output
@@ -2689,7 +2768,7 @@ void callScaleOrZero(IRBuilder<> &B, Module &M, IntegerType *IT, Type *fpTy,
     BF.CreateCondBr(overwrite, flatzero, flatscale);
 
     IRBuilder<> BZ(flatzero);
-    auto elSize = (M.getDataLayout().getTypeSizeInBits(fpTy) + 7) / 8;
+    auto elSize = (M.getDataLayout().getTypeSizeInBits(elTy) + 7) / 8;
     BZ.CreateMemSet(
         BZ.CreatePointerCast(fout, getPointerType(Type::getInt8Ty(Ctx), AS)),
         BZ.getInt8(0),
@@ -2700,9 +2779,12 @@ void callScaleOrZero(IRBuilder<> &B, Module &M, IntegerType *IT, Type *fpTy,
     IRBuilder<> BS(flatscale);
     PHINode *k = BS.CreatePHI(IT, 2, "k");
     k->addIncoming(zero, flat);
-    Value *kptr = BS.CreateInBoundsGEP(fpTy, fout, k, "out.k");
-    BS.CreateStore(BS.CreateFMul(fscale, BS.CreateLoad(fpTy, kptr), "scaled.k"),
-                   kptr);
+    Value *kptr = BS.CreateInBoundsGEP(elTy, fout, k, "out.k");
+    if (VT)
+      scaleComplex(BS, kptr, nullptr, "scaled.k");
+    else
+      BS.CreateStore(
+          BS.CreateFMul(fscale, BS.CreateLoad(fpTy, kptr), "scaled.k"), kptr);
     Value *knext = BS.CreateAdd(k, one, "k.next", true, true);
     k->addIncoming(knext, flatscale);
     BS.CreateCondBr(BS.CreateICmpEQ(knext, total), end, flatscale);
@@ -2725,10 +2807,14 @@ void callScaleOrZero(IRBuilder<> &B, Module &M, IntegerType *IT, Type *fpTy,
     PHINode *i = B4.CreatePHI(IT, 2, "i");
     i->addIncoming(first, col);
     Value *ptr = B4.CreateInBoundsGEP(
-        fpTy, fout, B4.CreateAdd(i, offset, "", true, true), "out.i");
-    Value *scaled = B4.CreateFMul(fscale, B4.CreateLoad(fpTy, ptr), "scaled");
-    B4.CreateStore(
-        B4.CreateSelect(overwrite, ConstantFP::get(fpTy, 0.0), scaled), ptr);
+        elTy, fout, B4.CreateAdd(i, offset, "", true, true), "out.i");
+    if (VT) {
+      scaleComplex(B4, ptr, overwrite, "scaled");
+    } else {
+      Value *scaled = B4.CreateFMul(fscale, B4.CreateLoad(fpTy, ptr), "scaled");
+      B4.CreateStore(
+          B4.CreateSelect(overwrite, ConstantFP::get(fpTy, 0.0), scaled), ptr);
+    }
     Value *inext = B4.CreateAdd(i, one, "i.next", true, true);
     i->addIncoming(inext, row);
     B4.CreateCondBr(B4.CreateICmpEQ(inext, last), colend, row);
@@ -2741,7 +2827,11 @@ void callScaleOrZero(IRBuilder<> &B, Module &M, IntegerType *IT, Type *fpTy,
     B6.CreateRetVoid();
   }
 
-  B.CreateCall(F, {uploV, mV, nV, scaleV, outV, ldV}, bundles);
+  SmallVector<Value *, 7> args = {uploV, mV, nV};
+  args.append(scaleV.begin(), scaleV.end());
+  args.push_back(outV);
+  args.push_back(ldV);
+  B.CreateCall(F, args, bundles);
 }
 
 Function *getOrInsertMemcpyStrided(Module &M, Type *elementType, PointerType *T,
