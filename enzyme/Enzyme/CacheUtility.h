@@ -345,7 +345,8 @@ private:
   /// Internal data structure used by getSubLimits: the limitMinus1 of a loop
   /// whose limit is computed outside the conditions guarding it, made -1
   /// where one of those conditions fails, keyed by the original limitMinus1,
-  /// the block it is computed in and the loop's header.
+  /// the block it is computed in and the loop's header. Only the forward pass
+  /// uses it, to size allocations.
   std::map<std::tuple<llvm::Value *, llvm::BasicBlock *, llvm::BasicBlock *>,
            llvm::WeakTrackingVH>
       GuardedLimitCache;
@@ -510,6 +511,12 @@ protected:
   /// Whether this pass reads a tape some of whose slots are fields of packed
   /// cache groups (PackedLateField).
   virtual bool readsPackedTapeGroups() const { return false; }
+  /// Whether this function fills its caches in a forward pass that evaluates
+  /// the branch conditions guarding its loops, so that the allocation of a
+  /// hoisted loop's cache may be sized with them (see GuardedLimitCache). A
+  /// pass that reads its caches from a tape allocates none of them and need
+  /// not keep those conditions.
+  virtual bool guardsHoistedLimits() const { return true; }
 
   /// Read from a packed cache's table where the current entry of its innermost
   /// chunk starts in the value buffer, and that buffer's address (as the

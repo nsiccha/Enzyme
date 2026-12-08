@@ -156,6 +156,14 @@ public:
            (mode == DerivativeMode::ReverseModePrimal &&
             EnzymeGroupSplitCaches);
   }
+  /// The reverse function of a split derivative reads its caches from the
+  /// tape, and keeps a branch condition only where its reverse pass needs it
+  /// (DifferentialUseAnalysis): not that of a bounds check, whose failing
+  /// edge ends in unreachable.
+  bool guardsHoistedLimits() const override {
+    return mode == DerivativeMode::ReverseModeCombined ||
+           mode == DerivativeMode::ReverseModePrimal;
+  }
 
   /// The reverse of the outermost loop of a packed cache's innermost chunk is
   /// entered only through the merge blocks of getReverseOrLatchMerge. Each of

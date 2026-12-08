@@ -2765,7 +2765,14 @@ CacheUtility::getSubLimits(bool inForwardPass, IRBuilder<> *RB,
       // loop takes must hold for the loop to run, and one that keeps its value
       // across the outermost loop can be computed here: where one fails, the
       // loop never runs in this chunk and its limit is zero.
-      if (canSkipLoop) {
+      //
+      // Only the allocation needs this. An index into the cache is computed
+      // only in an iteration of the loop, forward or reverse, where every
+      // condition held and the guarded limit equals the unguarded one. The
+      // reverse pass therefore computes the unguarded limit, and reads no
+      // condition it may not have kept; a pass that reads its caches from a
+      // tape builds no guard at all (guardsHoistedLimits).
+      if (canSkipLoop && inForwardPass && guardsHoistedLimits()) {
         auto key = std::make_tuple(limitMinus1, allocationPreheaders[i],
                                    contexts[i].header);
         auto found = GuardedLimitCache.find(key);
