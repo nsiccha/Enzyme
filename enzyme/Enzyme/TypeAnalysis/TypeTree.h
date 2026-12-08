@@ -1393,7 +1393,11 @@ public:
       return false;
     maxOffset = RHS.maxOffset;
     minIndices = RHS.minIndices;
-    mapping = RHS.mapping;
+    // Not `mapping = RHS.mapping`: libc++ copy-assigns a map element by
+    // element and cannot assign its const key type. A range insert of the
+    // sorted entries places each one at the end hint, so the copy stays linear.
+    mapping.clear();
+    mapping.insert(RHS.mapping.begin(), RHS.mapping.end());
     return true;
   }
 

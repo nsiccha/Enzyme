@@ -170,10 +170,28 @@ static void moves() {
   CHECK(Moved == Same);
 }
 
+// Copy assignment rebuilds the const-keyed map (libc++ cannot copy-assign it).
+static void copies() {
+  Tree A;
+  for (int I = 0; I < 64; ++I)
+    A.insert({-1, I * 8}, BaseType::Integer);
+  A.insert({}, BaseType::Pointer);
+  Tree B;
+  B.insert({-1, 4}, BaseType::Pointer);
+  CHECK(B = A);
+  CHECK(B == A && B.getMapping().size() == A.getMapping().size());
+  CHECK(!(B = A));
+  CHECK((B[{-1, 4}] == BaseType::Unknown));
+  const Tree Empty{};
+  CHECK(B = Empty);
+  CHECK(B == Empty && B.getMapping().empty());
+}
+
 int main() {
   ranges();
   containment();
   moves();
+  copies();
   largeRecord();
   wildcardsAndOverrides();
   depthsAndOffsetBoundaries();
