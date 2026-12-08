@@ -32,24 +32,54 @@
 // so a block may leave or join the pool through plain free and malloc: a
 // shadow the program frees itself needs no bookkeeping. The functions are
 // private to each module; the per-thread state is one symbol, so every module
-// of a process that carries the pool shares one pool per thread.
+// of a process that carries the pool shares one pool per thread. That runtime
+// needs glibc, musl or bionic on Linux.
+//
+// With -enzyme-pool-allocations=caller the program owns the pool instead, and
+// the runtime calls nothing but malloc, free, memcpy and memset, so it builds
+// for any target and in C that a backend prints from the module:
+//
+//   void *__enzyme_pool_create(void);
+//   void __enzyme_pool_destroy(void *pool);
+//   __enzyme_autodiff((void *)f, enzyme_pool, pool, ...);
+//
+// The derivative of a call given `enzyme_pool, pool` takes its memory from
+// that pool, and returns freed blocks to it, up to -enzyme-pool-thread-bytes;
+// destroying the pool frees what it keeps. Without a pool the blocks come
+// from malloc and go back to free. Each block carries its size class in a
+// header before it, so a block of this pool must reach only the pool's free:
+// the marks pair every pooled allocation with the frees Enzyme emits for it,
+// and a shadow Enzyme does not free itself keeps malloc and free.
 //
 //===----------------------------------------------------------------------===//
 
 #ifndef ENZYME_POOL_ALLOCATIONS_H
 #define ENZYME_POOL_ALLOCATIONS_H
 
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/CommandLine.h"
-
-extern llvm::cl::opt<bool> EnzymePoolAllocations;
 
 /// Whether the derivatives of this module take the memory they own from the
 /// pool: the option is on, the target is one the pool's runtime supports, and
 /// the module is not one whose derivatives another derivative differentiates
 /// again.
 bool canUsePoolAllocations(const llvm::Module &M);
+
+/// Whether the pool of this module is the caller's
+/// (-enzyme-pool-allocations=caller): its blocks carry a header, so an
+/// allocation is marked only where every free of it is marked too.
+bool poolAllocationsNeedPairing(const llvm::Module &M);
+
+/// Bind the pool given to a derivative call with `enzyme_pool` for the length
+/// of that call: B is placed before the call, and the returned value, the
+/// pool bound before, is what restoreCallerPool takes after it. Returns null,
+/// and emits nothing, where the module's pool is not the caller's.
+llvm::Value *bindCallerPool(llvm::IRBuilder<> &B, llvm::Value *Pool);
+
+/// Restore the pool bindCallerPool replaced, with B placed after the call.
+void restoreCallerPool(llvm::IRBuilder<> &B, llvm::Value *Previous);
 
 /// Mark a call to malloc, calloc, realloc or free that Enzyme emitted for
 /// memory a derivative owns, so that lowerPoolAllocations sends it to the
@@ -60,9 +90,16 @@ void markPoolAllocation(llvm::CallInst *CI);
 /// allocation through the pool too, wherever it frees it.
 bool hasPoolMark(const llvm::Instruction *I);
 
+/// Keep with malloc and free an allocation, or a free, that a pool whose
+/// blocks must reach its own free (poolAllocationsNeedPairing) cannot take:
+/// a block the program may come to free itself.
+void clearPoolMark(llvm::CallInst *CI);
+
 /// Replace every marked call with the pool's function, defining the pool's
-/// runtime in the module where it is not defined yet. Runs once all
-/// derivatives of the module are built. Returns whether it changed the module.
+/// runtime in the module where it is not defined yet, and define
+/// __enzyme_pool_create and __enzyme_pool_destroy where the module declares
+/// them or binds a pool. Runs once all derivatives of the module are built.
+/// Returns whether it changed the module.
 bool lowerPoolAllocations(llvm::Module &M);
 
 #endif // ENZYME_POOL_ALLOCATIONS_H

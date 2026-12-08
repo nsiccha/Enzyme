@@ -113,6 +113,9 @@ inline std::optional<MarkerInfo> lookupEnzymeMarker(llvm::StringRef name) {
       .Case("enzyme_byref", flag(1))
       .Case("enzyme_allocated", flag(1))
       .Case("enzyme_tape", flag(1))
+      // The pool a derivative takes its memory from
+      // (-enzyme-pool-allocations=caller).
+      .Case("enzyme_pool", flag(1))
       .Case("enzyme_width", flag(1))
       .Case("enzyme_interface", flag(1))
       .Case("enzyme_active_rand_var", flag(1))

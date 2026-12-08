@@ -32,6 +32,7 @@
 #include "AdjointGenerator.h"
 #include "CApi.h"
 #include "EnzymeLogic.h"
+#include "PoolAllocations.h"
 #include "TypeAnalysis/TypeAnalysis.h"
 #include "llvm/IR/Constant.h"
 #include "llvm/IR/Constants.h"
@@ -4665,6 +4666,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
   }
   augmentation.usesCallerTapeArena =
       !ownedSlots.empty() || gutils->callerTapeArena;
+  augmentation.programTape = forceAnonymousTape;
   if (!noTape)
     augmentation.packedTapeFields = gutils->packedTapeLayout();
   if (augmentation.usesCallerTapeArena)
@@ -4764,6 +4766,11 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
         tapeMemory = CreateAllocation(
             ib, tapeType, ConstantInt::get(i64, 1), "tapemem", &malloccall,
             EnzymeZeroCache ? &zero : nullptr, /*isDefault*/ true);
+        // The program's tape is not the caller's pool's: the program frees it
+        // where the reverse pass keeps its memory.
+        if (forceAnonymousTape &&
+            poolAllocationsNeedPairing(*NewF->getParent()))
+          clearPoolMark(malloccall);
         memory = malloccall;
       } else {
         memory = ConstantPointerNull::get(
@@ -6543,12 +6550,18 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
                               MDNode::get(truetape->getContext(), {}));
 
         if (!omp && gutils->FreeMemory) {
-          CreateDealloc(BuilderZ, additionalValue);
+          auto freed = CreateDealloc(BuilderZ, additionalValue);
+          if (augmenteddata->programTape &&
+              poolAllocationsNeedPairing(*gutils->newFunc->getParent()))
+            clearPoolMark(freed);
         }
         additionalValue = truetape;
       } else {
         if (gutils->FreeMemory) {
-          CreateDealloc(BuilderZ, additionalValue);
+          auto freed = CreateDealloc(BuilderZ, additionalValue);
+          if (augmenteddata->programTape &&
+              poolAllocationsNeedPairing(*gutils->newFunc->getParent()))
+            clearPoolMark(freed);
         }
         additionalValue = UndefValue::get(augmenteddata->tapeType);
       }
@@ -7250,7 +7263,10 @@ Function *EnzymeLogic::CreateForwardDiff(
                                 MDNode::get(truetape->getContext(), {}));
 
           if (!omp && gutils->FreeMemory) {
-            CreateDealloc(BuilderZ, additionalValue);
+            auto freed = CreateDealloc(BuilderZ, additionalValue);
+            if (augmenteddata->programTape &&
+                poolAllocationsNeedPairing(*gutils->newFunc->getParent()))
+              clearPoolMark(freed);
           }
           additionalValue = truetape;
         } else {
@@ -7259,7 +7275,10 @@ Function *EnzymeLogic::CreateForwardDiff(
                             ->getDataLayout()
                             .getTypeAllocSizeInBits(augmenteddata->tapeType);
             if (size != 0) {
-              CreateDealloc(BuilderZ, additionalValue);
+              auto freed = CreateDealloc(BuilderZ, additionalValue);
+              if (augmenteddata->programTape &&
+                  poolAllocationsNeedPairing(*gutils->newFunc->getParent()))
+                clearPoolMark(freed);
             }
           }
           additionalValue = UndefValue::get(augmenteddata->tapeType);

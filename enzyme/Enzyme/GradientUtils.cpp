@@ -4647,7 +4647,12 @@ BasicBlock *GradientUtils::prepRematerializedLoopEntry(LoopContext &lc) {
                                             orig->getCalledOperand(), args,
                                             Defs, orig->getName() + "'mi");
                 cast<CallInst>(anti)->setAttributes(orig->getAttributes());
-                markPoolAllocation(cast<CallInst>(anti));
+                // As isPoolShadow in CallDerivatives.cpp: the reverse pass
+                // frees this shadow, and asks the same question of it.
+                if (!poolAllocationsNeedPairing(*orig->getModule()) ||
+                    mode == DerivativeMode::ReverseModeCombined ||
+                    allocationsWithGuaranteedFree.count(orig))
+                  markPoolAllocation(cast<CallInst>(anti));
                 if (zeroWithBundle)
                   markAllocationZeroed(cast<CallInst>(anti));
                 cast<CallInst>(anti)->setCallingConv(orig->getCallingConv());

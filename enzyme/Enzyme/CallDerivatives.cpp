@@ -2356,6 +2356,26 @@ classifyAtomicModifyOp(llvm::Function *op, unsigned &opArgNo, llvm::Type *&FT) {
   return AtomicRMWInst::BAD_BINOP;
 }
 
+// Whether the shadow of the program's allocation `call` comes from the pool
+// and goes back to it, where the pool's blocks must reach its own free
+// (-enzyme-pool-allocations=caller). A gradient frees every shadow it makes,
+// as does the reverse pass of a split derivative, unless that is asked to
+// keep its memory (enzyme_nofree): then the program frees a shadow it
+// received, and only the derivative knows which free. So a split derivative
+// takes from the pool only the shadow of an allocation that the program frees
+// on every path, which outlives no call, and a pass that frees a shadow
+// another pass made asks the same question of it.
+static bool isPoolShadow(GradientUtils *gutils, DerivativeMode Mode,
+                         CallInst &call) {
+  if (!poolAllocationsNeedPairing(*call.getModule()))
+    return true;
+  // A shadow a registered handler made is not the pool's.
+  if (shadowHandlers.find(getFuncNameFromCall(&call)) != shadowHandlers.end())
+    return false;
+  return Mode == DerivativeMode::ReverseModeCombined ||
+         gutils->allocationsWithGuaranteedFree.count(&call);
+}
+
 bool AdjointGenerator::handleKnownCallDerivatives(
     CallInst &call, Function *called, StringRef funcName,
     uint8_t subsequent_calls_may_write,
@@ -3742,12 +3762,14 @@ bool AdjointGenerator::handleKnownCallDerivatives(
             auto Defs = gutils->getAllocationZeroingBundles(
                 &call, bb, /*lookup*/ false,
                 zeroWithBundle ? args[1] : nullptr);
+            bool poolShadow = isPoolShadow(gutils, Mode, call);
             auto rule = [&]() {
               Value *anti =
                   bb.CreateCall(call.getFunctionType(), call.getCalledOperand(),
                                 args, Defs, call.getName() + "'mi");
               cast<CallInst>(anti)->setAttributes(call.getAttributes());
-              markPoolAllocation(cast<CallInst>(anti));
+              if (poolShadow)
+                markPoolAllocation(cast<CallInst>(anti));
               if (zeroWithBundle)
                 GradientUtils::markAllocationZeroed(cast<CallInst>(anti));
               cast<CallInst>(anti)->setCallingConv(call.getCallingConv());
@@ -3943,7 +3965,8 @@ bool AdjointGenerator::handleKnownCallDerivatives(
 
             auto CI = freeKnownAllocation(Builder2, tofree_i, funcName, dbgLoc,
                                           gutils->TLI, &call, gutils);
-            markPoolAllocation(CI);
+            if (isPoolShadow(gutils, Mode, call))
+              markPoolAllocation(CI);
             if (CI) {
               CI->addAttributeAtIndex(AttributeList::FirstArgIndex,
                                       Attribute::NonNull);
@@ -4951,6 +4974,11 @@ bool AdjointGenerator::handleKnownCallDerivatives(
             CallInst *CI =
                 Builder2.CreateCall(call.getFunctionType(), callval, args);
             CI->setAttributes(call.getAttributes());
+            // The augmented pass made the shadow it frees here.
+            if (poolAllocationsNeedPairing(*call.getModule()))
+              if (auto alloc = dyn_cast<CallInst>(rmat.first))
+                if (isPoolShadow(gutils, Mode, *alloc))
+                  markPoolAllocation(CI);
           }
         }
         break;

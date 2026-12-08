@@ -34,6 +34,16 @@
 // when it exits, through __cxa_thread_atexit_impl; where the C library does not
 // provide it (it is a weak reference), the thread keeps no blocks.
 //
+// The caller's pool (-enzyme-pool-allocations=caller) keeps the same lists in
+// state the program creates with __enzyme_pool_create, and the pool a
+// derivative call was given is found through one thread-local pointer, set
+// for the length of the call. It asks the C library nothing but malloc and
+// free: every block starts with a 16-byte header, which names the block's
+// class (or, for a block too large for a class, its size) and links it into
+// a free list while the pool keeps it, and the derivative gets the address
+// after the header. A block a pool function finds no header on (none of
+// Enzyme's own frees passes one) goes to free or realloc as it is.
+//
 //===----------------------------------------------------------------------===//
 
 #include "PoolAllocations.h"
@@ -51,15 +61,46 @@
 
 using namespace llvm;
 
+namespace {
+enum class PoolMode {
+  Off,
+  // A per-thread pool the module keeps, on Linux.
+  Linux,
+  // A pool the program creates and gives to each derivative call.
+  Caller,
+};
+} // namespace
+
 // Off by default, as the tape arena is, so that the tests of the allocations
 // it replaces keep them; a frontend that compiles derivatives to be run many
 // times turns it on.
-llvm::cl::opt<bool> EnzymePoolAllocations(
-    "enzyme-pool-allocations", cl::init(false), cl::Hidden,
+static llvm::cl::opt<PoolMode> EnzymePoolAllocations(
+    "enzyme-pool-allocations", cl::init(PoolMode::Off), cl::Hidden,
+    cl::ValueOptional,
     cl::desc("Take the memory a derivative owns (caches, shadows, growing "
-             "buffers, tape arena chunks) from a per-thread pool emitted into "
-             "the module, which keeps freed blocks for the next gradient, "
-             "instead of one malloc and free each"));
+             "buffers, tape arena chunks) from a pool, which keeps freed "
+             "blocks for the next gradient, instead of one malloc and free "
+             "each: a per-thread pool emitted into the module (Linux), or "
+             "with =caller the pool the program gives each derivative call "
+             "(any target)"),
+    cl::values(
+        clEnumValN(PoolMode::Caller, "caller",
+                   "The pool a program creates with __enzyme_pool_create and "
+                   "gives a derivative call with enzyme_pool"),
+        clEnumValN(PoolMode::Linux, "true", "A per-thread pool (Linux)"),
+        clEnumValN(PoolMode::Linux, "1", "A per-thread pool (Linux)"),
+        clEnumValN(PoolMode::Off, "false", "No pool"),
+        clEnumValN(PoolMode::Off, "0", "No pool"),
+        // The option alone.
+        clEnumValN(PoolMode::Linux, "", "")));
+
+// For tests: a block without the caller's pool header that reaches a pool
+// function stops the program instead of going to free or realloc as it is,
+// so that a run shows no such block ever reached the pool.
+static llvm::cl::opt<bool> EnzymePoolTrapForeign(
+    "enzyme-pool-trap-foreign", cl::init(false), cl::Hidden,
+    cl::desc("Trap where a block without the header of the pool of "
+             "-enzyme-pool-allocations=caller reaches the pool"));
 
 static llvm::cl::opt<unsigned long long> EnzymePoolThreadBytes(
     "enzyme-pool-thread-bytes", cl::init(64ull << 20), cl::Hidden,
@@ -84,6 +125,26 @@ constexpr const char *PoolFree = "__enzyme_pool1_free";
 constexpr const char *PoolInit = "__enzyme_pool1_init";
 constexpr const char *PoolRelease = "__enzyme_pool1_release";
 constexpr const char *PoolFamily = "__enzyme_pool1";
+
+// The caller's pool. Its state has the layout of the per-thread pool's.
+constexpr const char *CallerCurrent = "__enzyme_pool2_current";
+constexpr const char *CallerAlloc = "__enzyme_pool2_alloc";
+constexpr const char *CallerCalloc = "__enzyme_pool2_calloc";
+constexpr const char *CallerRealloc = "__enzyme_pool2_realloc";
+constexpr const char *CallerFree = "__enzyme_pool2_free";
+constexpr const char *CallerSwap = "__enzyme_pool2_swap";
+constexpr const char *CallerFamily = "__enzyme_pool2";
+constexpr const char *PoolCreate = "__enzyme_pool_create";
+constexpr const char *PoolDestroy = "__enzyme_pool_destroy";
+// A block's header: its tag, then its link while a free list holds it (a
+// block of a class) or its size (a larger block).
+constexpr uint64_t HeaderBytes = 16;
+// The tag is this word with the class in its low bits ("EnzymePo").
+constexpr uint64_t HeaderTag = 0x456e7a796d65506fULL;
+// The class a tag names for a block of no class.
+constexpr uint64_t LargeClass = 64;
+// The smallest class: the header alone.
+constexpr uint64_t CallerMinClass = 4;
 
 uint64_t poolLimit() { return EnzymePoolThreadBytes; }
 
@@ -143,14 +204,15 @@ Function *poolFunction(Module &M, StringRef Name, FunctionType *FT,
 // the blocks it holds are its own, as malloc's are: only the pool's
 // functions, which stay calls, touch them, so they count as inaccessible
 // memory to the code that calls them.
-void addAllocationAttributes(Function *F, bool Fresh, bool TakesPointer) {
+void addAllocationAttributes(Function *F, bool Fresh, bool TakesPointer,
+                             StringRef Family = PoolFamily) {
   F->addFnAttr(Attribute::WillReturn);
 #if LLVM_VERSION_MAJOR >= 16
   F->setOnlyAccessesInaccessibleMemOrArgMem();
 #else
   F->addFnAttr(Attribute::InaccessibleMemOrArgMemOnly);
 #endif
-  F->addFnAttr("alloc-family", PoolFamily);
+  F->addFnAttr("alloc-family", Family);
   if (TakesPointer)
     F->addParamAttr(0, Attribute::AllocatedPointer);
   if (Fresh)
@@ -572,10 +634,497 @@ std::optional<PoolRuntime> getPoolRuntime(Module &M) {
   return PoolRuntime{Alloc, Calloc, Realloc, Free};
 }
 
+// The caller's pool.
+
+// The pointer to the pool the running derivative call was given, per thread.
+// Only the pool's functions and the code around a derivative call, which sets
+// it for the length of the call, touch it. The modules of a program share it:
+// that is safe, as each call restores the pointer it replaced, and the blocks
+// of every module carry the same header. It is not dso_local, so it links
+// into a shared object from a module compiled for an executable.
+//  - A common symbol on ELF and Mach-O, where it is a weak definition, and a
+//    C backend prints it as a declaration and one weak definition.
+//  - On COFF, where a weak definition of each module would collide, a
+//    linkonce_odr one in a comdat of its own name.
+GlobalVariable *getCallerCurrent(Module &M) {
+  auto ptrTy = getInt8PtrTy(M.getContext());
+  if (auto G = M.getNamedGlobal(CallerCurrent)) {
+    if (G->getValueType() != ptrTy || !G->isThreadLocal())
+      return nullptr;
+    return G;
+  }
+  bool coff = Triple(M.getTargetTriple()).isOSBinFormatCOFF();
+  auto G = new GlobalVariable(
+      M, ptrTy, /*isConstant*/ false,
+      coff ? GlobalValue::LinkOnceODRLinkage : GlobalValue::CommonLinkage,
+      ConstantPointerNull::get(ptrTy), CallerCurrent, nullptr,
+      GlobalValue::GeneralDynamicTLSModel);
+  if (coff)
+    G->setComdat(M.getOrInsertComdat(CallerCurrent));
+  G->setAlignment(Align(8));
+  return G;
+}
+
+// A function of the caller's pool's runtime, private to the module: an
+// existing definition is kept, a missing one is defined by the caller.
+// Returns null when the module has a different function of that name.
+Function *callerPoolFunction(Module &M, StringRef Name, FunctionType *FT,
+                             bool &Define) {
+  if (auto *F = M.getFunction(Name)) {
+    if (F->getFunctionType() != FT)
+      return nullptr;
+    Define = F->empty();
+  } else {
+    Define = true;
+  }
+  auto F = cast<Function>(M.getOrInsertFunction(Name, FT).getCallee());
+  if (Define) {
+    F->setLinkage(GlobalValue::InternalLinkage);
+    F->addFnAttr(Attribute::NoUnwind);
+    F->addFnAttr(Attribute::NoInline);
+  }
+  return F;
+}
+
+// The header of a block: the tag in its first word, and its link or its size
+// in its second.
+Value *headerTagAddress(IRBuilder<> &B, Value *Raw) {
+  return B.CreatePointerCast(Raw, getUnqual(B.getInt64Ty()));
+}
+
+Value *headerLinkAddress(IRBuilder<> &B, Value *Raw) {
+  return B.CreatePointerCast(
+      B.CreateInBoundsGEP(B.getInt8Ty(), Raw, B.getInt64(8)),
+      getUnqual(getInt8PtrTy(B.getContext())));
+}
+
+Value *headerSizeAddress(IRBuilder<> &B, Value *Raw) {
+  return B.CreatePointerCast(
+      B.CreateInBoundsGEP(B.getInt8Ty(), Raw, B.getInt64(8)),
+      getUnqual(B.getInt64Ty()));
+}
+
+// The address the derivative gets for a block, and back.
+Value *userAddress(IRBuilder<> &B, Value *Raw) {
+  return B.CreateInBoundsGEP(B.getInt8Ty(), Raw, B.getInt64(HeaderBytes));
+}
+
+Value *rawAddress(IRBuilder<> &B, Value *P) {
+  return B.CreateGEP(B.getInt8Ty(), P, B.getInt64(-(int64_t)HeaderBytes),
+                     "raw");
+}
+
+// The class a block's header names: CallerMinClass up to 63 for a block of a
+// class, LargeClass for a larger one, anything else where there is no header.
+Value *headerClass(IRBuilder<> &B, Value *Raw) {
+  return B.CreateXor(B.CreateLoad(B.getInt64Ty(), headerTagAddress(B, Raw)),
+                     B.getInt64(HeaderTag), "class");
+}
+
+Value *isForeign(IRBuilder<> &B, Value *K) {
+  return B.CreateICmpUGT(B.CreateSub(K, B.getInt64(CallerMinClass)),
+                         B.getInt64(LargeClass - CallerMinClass));
+}
+
+void emitForeign(IRBuilder<> &B) {
+  auto &M = *B.GetInsertBlock()->getModule();
+  B.CreateCall(getIntrinsicDeclaration(&M, Intrinsic::trap));
+  B.CreateUnreachable();
+}
+
+void defineCallerAlloc(Module &M, Function *F, GlobalVariable *Current,
+                       FunctionCallee Malloc) {
+  auto &C = M.getContext();
+  auto ptrTy = getInt8PtrTy(C);
+  auto entry = BasicBlock::Create(C, "entry", F);
+  auto sized = BasicBlock::Create(C, "class", F);
+  auto look = BasicBlock::Create(C, "look", F);
+  auto pop = BasicBlock::Create(C, "pop", F);
+  auto fresh = BasicBlock::Create(C, "fresh", F);
+  auto tag = BasicBlock::Create(C, "tag", F);
+  auto large = BasicBlock::Create(C, "large", F);
+  auto largeAlloc = BasicBlock::Create(C, "large.alloc", F);
+  auto largeTag = BasicBlock::Create(C, "large.tag", F);
+  auto failed = BasicBlock::Create(C, "failed", F);
+  IRBuilder<> B(entry);
+  auto n = F->getArg(0);
+  B.CreateCondBr(B.CreateICmpUGT(n, B.getInt64(poolMaxBlock() - HeaderBytes)),
+                 large, sized);
+
+  // The smallest power of two that holds the header and the request.
+  B.SetInsertPoint(sized);
+  auto total = B.CreateAdd(n, B.getInt64(HeaderBytes), "total");
+  auto k = B.CreateSub(B.getInt64(64),
+                       ctlz(B, B.CreateSub(total, B.getInt64(1))), "class");
+  auto size = B.CreateShl(B.getInt64(1), k, "size");
+  auto S = B.CreateLoad(ptrTy, Current, "pool");
+  B.CreateCondBr(B.CreateIsNull(S), fresh, look);
+
+  B.SetInsertPoint(look);
+  auto list = listAddress(B, S, k);
+  auto head = B.CreateLoad(ptrTy, list, "head");
+  B.CreateCondBr(B.CreateIsNull(head), fresh, pop);
+
+  B.SetInsertPoint(pop);
+  B.CreateStore(B.CreateLoad(ptrTy, headerLinkAddress(B, head)), list);
+  auto bytes = bytesAddress(B, S);
+  B.CreateStore(B.CreateSub(B.CreateLoad(B.getInt64Ty(), bytes), size), bytes);
+  B.CreateRet(userAddress(B, head));
+
+  B.SetInsertPoint(fresh);
+  auto raw = B.CreateCall(Malloc, {size}, "raw");
+  B.CreateCondBr(B.CreateIsNull(raw), failed, tag);
+
+  B.SetInsertPoint(tag);
+  B.CreateStore(B.CreateXor(k, B.getInt64(HeaderTag)),
+                headerTagAddress(B, raw));
+  B.CreateRet(userAddress(B, raw));
+
+  // A block above the largest class, which no pool keeps, records its size.
+  B.SetInsertPoint(large);
+  B.CreateCondBr(B.CreateICmpUGT(n, B.getInt64(~HeaderBytes)), failed,
+                 largeAlloc);
+
+  B.SetInsertPoint(largeAlloc);
+  auto largeTotal = B.CreateAdd(n, B.getInt64(HeaderBytes), "total");
+  auto largeRaw = B.CreateCall(Malloc, {largeTotal}, "raw");
+  B.CreateCondBr(B.CreateIsNull(largeRaw), failed, largeTag);
+
+  B.SetInsertPoint(largeTag);
+  B.CreateStore(B.getInt64(LargeClass ^ HeaderTag),
+                headerTagAddress(B, largeRaw));
+  B.CreateStore(largeTotal, headerSizeAddress(B, largeRaw));
+  B.CreateRet(userAddress(B, largeRaw));
+
+  B.SetInsertPoint(failed);
+  B.CreateRet(ConstantPointerNull::get(ptrTy));
+}
+
+void defineCallerFree(Module &M, Function *F, GlobalVariable *Current,
+                      FunctionCallee FreeF) {
+  auto &C = M.getContext();
+  auto ptrTy = getInt8PtrTy(C);
+  auto entry = BasicBlock::Create(C, "entry", F);
+  auto header = BasicBlock::Create(C, "header", F);
+  auto known = BasicBlock::Create(C, "known", F);
+  auto state = BasicBlock::Create(C, "state", F);
+  auto room = BasicBlock::Create(C, "room", F);
+  auto push = BasicBlock::Create(C, "push", F);
+  auto release = BasicBlock::Create(C, "release", F);
+  auto foreign = BasicBlock::Create(C, "foreign", F);
+  auto done = BasicBlock::Create(C, "done", F);
+  IRBuilder<> B(entry);
+  auto p = F->getArg(0);
+  B.CreateCondBr(B.CreateIsNull(p), done, header);
+
+  B.SetInsertPoint(header);
+  auto raw = rawAddress(B, p);
+  auto k = headerClass(B, raw);
+  B.CreateCondBr(isForeign(B, k), foreign, known);
+
+  // A larger block, or one of a class this module's pool does not keep.
+  B.SetInsertPoint(known);
+  B.CreateCondBr(B.CreateICmpUGT(k, B.getInt64(poolMaxClass())), release,
+                 state);
+
+  B.SetInsertPoint(state);
+  auto S = B.CreateLoad(ptrTy, Current, "pool");
+  B.CreateCondBr(B.CreateIsNull(S), release, room);
+
+  B.SetInsertPoint(room);
+  auto bytes = bytesAddress(B, S);
+  auto kept = B.CreateAdd(B.CreateLoad(B.getInt64Ty(), bytes),
+                          B.CreateShl(B.getInt64(1), k));
+  B.CreateCondBr(B.CreateICmpUGT(kept, B.getInt64(poolLimit())), release,
+                 push);
+
+  B.SetInsertPoint(push);
+  auto list = listAddress(B, S, k);
+  B.CreateStore(B.CreateLoad(ptrTy, list), headerLinkAddress(B, raw));
+  B.CreateStore(raw, list);
+  B.CreateStore(kept, bytes);
+  B.CreateRetVoid();
+
+  B.SetInsertPoint(release);
+  B.CreateCall(FreeF, {raw});
+  B.CreateRetVoid();
+
+  B.SetInsertPoint(foreign);
+  if (EnzymePoolTrapForeign)
+    emitForeign(B);
+  else {
+    B.CreateCall(FreeF, {p});
+    B.CreateRetVoid();
+  }
+
+  B.SetInsertPoint(done);
+  B.CreateRetVoid();
+}
+
+void defineCallerRealloc(Module &M, Function *F, Function *Alloc,
+                         Function *FreeP, FunctionCallee ReallocF) {
+  auto &C = M.getContext();
+  auto entry = BasicBlock::Create(C, "entry", F);
+  auto fresh = BasicBlock::Create(C, "fresh", F);
+  auto header = BasicBlock::Create(C, "header", F);
+  auto known = BasicBlock::Create(C, "known", F);
+  auto classCap = BasicBlock::Create(C, "class.capacity", F);
+  auto largeCap = BasicBlock::Create(C, "large.capacity", F);
+  auto decide = BasicBlock::Create(C, "decide", F);
+  auto same = BasicBlock::Create(C, "same", F);
+  auto move = BasicBlock::Create(C, "move", F);
+  auto copy = BasicBlock::Create(C, "copy", F);
+  auto failed = BasicBlock::Create(C, "failed", F);
+  auto foreign = BasicBlock::Create(C, "foreign", F);
+  IRBuilder<> B(entry);
+  auto p = F->getArg(0);
+  auto n = F->getArg(1);
+  B.CreateCondBr(B.CreateIsNull(p), fresh, header);
+
+  B.SetInsertPoint(fresh);
+  B.CreateRet(B.CreateCall(Alloc, {n}));
+
+  B.SetInsertPoint(header);
+  auto raw = rawAddress(B, p);
+  auto k = headerClass(B, raw);
+  B.CreateCondBr(isForeign(B, k), foreign, known);
+
+  B.SetInsertPoint(known);
+  B.CreateCondBr(B.CreateICmpEQ(k, B.getInt64(LargeClass)), largeCap,
+                 classCap);
+
+  // What the block holds after its header.
+  B.SetInsertPoint(classCap);
+  auto ofClass = B.CreateSub(B.CreateShl(B.getInt64(1), k),
+                             B.getInt64(HeaderBytes));
+  B.CreateBr(decide);
+
+  B.SetInsertPoint(largeCap);
+  auto ofLarge = B.CreateSub(
+      B.CreateLoad(B.getInt64Ty(), headerSizeAddress(B, raw)),
+      B.getInt64(HeaderBytes));
+  B.CreateBr(decide);
+
+  // A block that already holds the request stays, as realloc may keep it.
+  B.SetInsertPoint(decide);
+  auto capacity = B.CreatePHI(B.getInt64Ty(), 2, "capacity");
+  capacity->addIncoming(ofClass, classCap);
+  capacity->addIncoming(ofLarge, largeCap);
+  B.CreateCondBr(B.CreateICmpULE(n, capacity), same, move);
+
+  B.SetInsertPoint(same);
+  B.CreateRet(p);
+
+  // Like realloc, a failed move leaves the block as it was.
+  B.SetInsertPoint(move);
+  auto q = B.CreateCall(Alloc, {n});
+  B.CreateCondBr(B.CreateIsNull(q), failed, copy);
+
+  B.SetInsertPoint(copy);
+  B.CreateMemCpy(q, MaybeAlign(1), p, MaybeAlign(1), capacity);
+  B.CreateCall(FreeP, {p});
+  B.CreateRet(q);
+
+  B.SetInsertPoint(failed);
+  B.CreateRet(ConstantPointerNull::get(getInt8PtrTy(C)));
+
+  B.SetInsertPoint(foreign);
+  if (EnzymePoolTrapForeign)
+    emitForeign(B);
+  else
+    B.CreateRet(B.CreateCall(ReallocF, {p, n}));
+}
+
+std::optional<PoolRuntime> getCallerPoolRuntime(Module &M) {
+  auto &C = M.getContext();
+  auto ptrTy = getInt8PtrTy(C);
+  auto i64 = Type::getInt64Ty(C);
+  auto voidTy = Type::getVoidTy(C);
+
+  bool defineAlloc_, defineCalloc_, defineRealloc_, defineFree_;
+  auto Alloc = callerPoolFunction(
+      M, CallerAlloc, FunctionType::get(ptrTy, {i64}, false), defineAlloc_);
+  auto Calloc = callerPoolFunction(
+      M, CallerCalloc, FunctionType::get(ptrTy, {i64, i64}, false),
+      defineCalloc_);
+  auto Realloc = callerPoolFunction(
+      M, CallerRealloc, FunctionType::get(ptrTy, {ptrTy, i64}, false),
+      defineRealloc_);
+  auto Free = callerPoolFunction(
+      M, CallerFree, FunctionType::get(voidTy, {ptrTy}, false), defineFree_);
+  auto Current = getCallerCurrent(M);
+  if (!Alloc || !Calloc || !Realloc || !Free || !Current)
+    return std::nullopt;
+
+  auto Malloc = M.getOrInsertFunction("malloc", ptrTy, i64);
+  auto FreeF = M.getOrInsertFunction("free", voidTy, ptrTy);
+
+  if (defineAlloc_) {
+    addAllocationAttributes(Alloc, /*Fresh*/ true, /*TakesPointer*/ false,
+                            CallerFamily);
+#if LLVM_VERSION_MAJOR >= 15
+    addAllocKind(Alloc, AllocFnKind::Alloc | AllocFnKind::Uninitialized);
+#endif
+    defineCallerAlloc(M, Alloc, Current, Malloc);
+  }
+  if (defineCalloc_) {
+    addAllocationAttributes(Calloc, /*Fresh*/ true, /*TakesPointer*/ false,
+                            CallerFamily);
+#if LLVM_VERSION_MAJOR >= 15
+    addAllocKind(Calloc, AllocFnKind::Alloc | AllocFnKind::Zeroed);
+#endif
+    defineCalloc(M, Calloc, Alloc);
+  }
+  if (defineFree_) {
+    addAllocationAttributes(Free, /*Fresh*/ false, /*TakesPointer*/ true,
+                            CallerFamily);
+#if LLVM_VERSION_MAJOR >= 15
+    addAllocKind(Free, AllocFnKind::Free);
+#endif
+    defineCallerFree(M, Free, Current, FreeF);
+  }
+  if (defineRealloc_) {
+    addAllocationAttributes(Realloc, /*Fresh*/ true, /*TakesPointer*/ true,
+                            CallerFamily);
+#if LLVM_VERSION_MAJOR >= 15
+    addAllocKind(Realloc, AllocFnKind::Realloc);
+#endif
+    FunctionCallee ReallocF =
+        EnzymePoolTrapForeign
+            ? FunctionCallee()
+            : M.getOrInsertFunction("realloc", ptrTy, ptrTy, i64);
+    defineCallerRealloc(M, Realloc, Alloc, Free, ReallocF);
+  }
+  return PoolRuntime{Alloc, Calloc, Realloc, Free};
+}
+
+// A function of the program's interface to the caller's pool: defined, where
+// it is only declared, weak and of default visibility, so that a program
+// calls it from any file and several modules may each define it.
+Function *poolInterfaceFunction(Module &M, StringRef Name, FunctionType *FT,
+                                bool Wanted) {
+  auto F = M.getFunction(Name);
+  if (!F && !Wanted)
+    return nullptr;
+  if (F && (!F->empty() || F->getFunctionType() != FT))
+    return nullptr;
+  if (!F)
+    F = cast<Function>(M.getOrInsertFunction(Name, FT).getCallee());
+  F->setLinkage(GlobalValue::WeakODRLinkage);
+  F->setVisibility(GlobalValue::DefaultVisibility);
+  if (Triple(M.getTargetTriple()).supportsCOMDAT())
+    F->setComdat(M.getOrInsertComdat(Name));
+  F->addFnAttr(Attribute::NoUnwind);
+  return F;
+}
+
+// __enzyme_pool_create and __enzyme_pool_destroy, where the module declares
+// them or one of its derivative calls was given a pool. A pool is the state
+// of the per-thread pool: one free list per class, then the bytes they hold.
+bool defineCallerPoolInterface(Module &M) {
+  if (M.getDataLayout().getPointerSizeInBits() != 64)
+    return false;
+  auto &C = M.getContext();
+  auto ptrTy = getInt8PtrTy(C);
+  auto i64 = Type::getInt64Ty(C);
+  auto voidTy = Type::getVoidTy(C);
+  bool bound = M.getNamedGlobal(CallerCurrent) != nullptr;
+  bool changed = false;
+
+  if (auto Create = poolInterfaceFunction(
+          M, PoolCreate, FunctionType::get(ptrTy, {}, false), bound)) {
+    auto CallocF = M.getOrInsertFunction("calloc", ptrTy, i64, i64);
+    IRBuilder<> B(BasicBlock::Create(C, "entry", Create));
+    B.CreateRet(
+        B.CreateCall(CallocF, {B.getInt64(1), B.getInt64(PoolStateBytes)}));
+    changed = true;
+  }
+
+  if (auto Destroy = poolInterfaceFunction(
+          M, PoolDestroy, FunctionType::get(voidTy, {ptrTy}, false), bound)) {
+    auto FreeF = M.getOrInsertFunction("free", voidTy, ptrTy);
+    auto entry = BasicBlock::Create(C, "entry", Destroy);
+    auto list = BasicBlock::Create(C, "list", Destroy);
+    auto walk = BasicBlock::Create(C, "walk", Destroy);
+    auto block = BasicBlock::Create(C, "block", Destroy);
+    auto next = BasicBlock::Create(C, "next", Destroy);
+    auto end = BasicBlock::Create(C, "end", Destroy);
+    auto done = BasicBlock::Create(C, "done", Destroy);
+    IRBuilder<> B(entry);
+    auto S = Destroy->getArg(0);
+    B.CreateCondBr(B.CreateIsNull(S), done, list);
+
+    B.SetInsertPoint(list);
+    auto k = B.CreatePHI(i64, 2, "class");
+    k->addIncoming(B.getInt64(0), entry);
+    auto head = B.CreateLoad(ptrTy, listAddress(B, S, k));
+    B.CreateBr(walk);
+
+    B.SetInsertPoint(walk);
+    auto cur = B.CreatePHI(ptrTy, 2);
+    cur->addIncoming(head, list);
+    B.CreateCondBr(B.CreateIsNull(cur), next, block);
+
+    B.SetInsertPoint(block);
+    auto link = B.CreateLoad(ptrTy, headerLinkAddress(B, cur));
+    B.CreateCall(FreeF, {cur});
+    cur->addIncoming(link, block);
+    B.CreateBr(walk);
+
+    B.SetInsertPoint(next);
+    auto k1 = B.CreateAdd(k, B.getInt64(1));
+    k->addIncoming(k1, next);
+    B.CreateCondBr(B.CreateICmpEQ(k1, B.getInt64(PoolClasses)), end, list);
+
+    B.SetInsertPoint(end);
+    B.CreateCall(FreeF, {S});
+    B.CreateRetVoid();
+
+    B.SetInsertPoint(done);
+    B.CreateRetVoid();
+    changed = true;
+  }
+  return changed;
+}
+
+// Sets the calling thread's pool and returns the one it had: the only
+// function besides the pool's own that touches the pointer. It counts, as
+// they do, as touching only memory of the pool's own, so that no call of
+// theirs moves across it, and no call of it is dead. It stays a call, and
+// out of attribute inference, which would see a global's load and store and
+// drop that.
+Function *getCallerSwap(Module &M, GlobalVariable *Current) {
+  auto ptrTy = getInt8PtrTy(M.getContext());
+  bool define;
+  auto F = callerPoolFunction(M, CallerSwap,
+                              FunctionType::get(ptrTy, {ptrTy}, false), define);
+  if (!F || !define)
+    return F;
+#if LLVM_VERSION_MAJOR >= 16
+  F->setOnlyAccessesInaccessibleMemory();
+#else
+  F->addFnAttr(Attribute::InaccessibleMemOnly);
+#endif
+  F->addFnAttr(Attribute::WillReturn);
+  F->addFnAttr(Attribute::OptimizeNone);
+  // A derivative of the code around a derivative call leaves it alone.
+  F->addFnAttr("enzyme_inactive");
+  IRBuilder<> B(BasicBlock::Create(M.getContext(), "entry", F));
+  auto Previous = B.CreateLoad(ptrTy, Current, "previous");
+  B.CreateStore(F->getArg(0), Current);
+  B.CreateRet(Previous);
+  return F;
+}
+
+bool isCallerMode() { return EnzymePoolAllocations == PoolMode::Caller; }
+
 // The pool function standing for a marked call, or null for a call that is
-// not one of the four allocation functions.
+// not one of the four allocation functions. A call may pass a size of another
+// width than the declaration's (BLAS caches are sized by the BLAS integer),
+// which getCalledFunction does not see through: the pool function takes it
+// widened, as an allocation whose free goes to the pool must come from it.
 Function *replacement(const PoolRuntime &R, CallInst *CI) {
-  auto F = CI->getCalledFunction();
+  auto F = dyn_cast<Function>(CI->getCalledOperand()->stripPointerCasts());
   if (!F)
     return nullptr;
   auto name = F->getName();
@@ -595,21 +1144,55 @@ Function *replacement(const PoolRuntime &R, CallInst *CI) {
 } // namespace
 
 bool canUsePoolAllocations(const Module &M) {
-  if (!EnzymePoolAllocations || poolMaxBlock() == 0)
+  if (EnzymePoolAllocations == PoolMode::Off || poolMaxBlock() == 0)
     return false;
+  // A derivative that a later derivative differentiates again keeps malloc
+  // and free, which that one knows, as it keeps them in place of the tape
+  // arena.
+  if (M.getDataLayout().getPointerSizeInBits() != 64 ||
+      M.getModuleFlag("enzyme_no_tape_arena"))
+    return false;
+  // The caller's pool asks the C library for malloc and free alone.
+  if (isCallerMode())
+    return true;
   Triple T(M.getTargetTriple());
   auto arch = T.getArch();
-  // The runtime asks the C library for a block's usable size and registers a
-  // thread-exit function: what glibc, musl and bionic provide on Linux. A
-  // derivative that a later derivative differentiates again keeps malloc and
-  // free, which that one knows, as it keeps them in place of the tape arena.
-  return T.isOSLinux() && (arch == Triple::x86_64 || arch == Triple::aarch64) &&
-         M.getDataLayout().getPointerSizeInBits() == 64 &&
-         !M.getModuleFlag("enzyme_no_tape_arena");
+  // The per-thread pool asks the C library for a block's usable size and
+  // registers a thread-exit function: what glibc, musl and bionic provide on
+  // Linux.
+  return T.isOSLinux() && (arch == Triple::x86_64 || arch == Triple::aarch64);
+}
+
+bool poolAllocationsNeedPairing(const Module &M) {
+  return isCallerMode() && canUsePoolAllocations(M);
+}
+
+Value *bindCallerPool(IRBuilder<> &B, Value *Pool) {
+  if (!Pool)
+    return nullptr;
+  auto &M = *B.GetInsertBlock()->getModule();
+  if (!poolAllocationsNeedPairing(M))
+    return nullptr;
+  auto Current = getCallerCurrent(M);
+  if (!Current)
+    return nullptr;
+  auto Swap = getCallerSwap(M, Current);
+  if (!Swap)
+    return nullptr;
+  auto ptrTy = getInt8PtrTy(M.getContext());
+  Value *P = Pool->getType()->isIntegerTy() ? B.CreateIntToPtr(Pool, ptrTy)
+                                            : B.CreatePointerCast(Pool, ptrTy);
+  return B.CreateCall(Swap, {P}, "enzyme_pool_prev");
+}
+
+void restoreCallerPool(IRBuilder<> &B, Value *Previous) {
+  if (!Previous)
+    return;
+  B.CreateCall(cast<CallInst>(Previous)->getCalledFunction(), {Previous});
 }
 
 void markPoolAllocation(CallInst *CI) {
-  if (!EnzymePoolAllocations || !CI)
+  if (EnzymePoolAllocations == PoolMode::Off || !CI)
     return;
   auto M = CI->getModule();
   if (!M || !canUsePoolAllocations(*M))
@@ -619,9 +1202,17 @@ void markPoolAllocation(CallInst *CI) {
 
 bool hasPoolMark(const Instruction *I) { return I && I->getMetadata(PoolMark); }
 
+void clearPoolMark(CallInst *CI) {
+  if (CI)
+    CI->setMetadata(PoolMark, nullptr);
+}
+
 bool lowerPoolAllocations(Module &M) {
-  if (!EnzymePoolAllocations)
-    return false;
+  // Wherever the program asks for them, so that it builds with the option off
+  // too, when its derivatives keep malloc and free.
+  bool defined = defineCallerPoolInterface(M);
+  if (EnzymePoolAllocations == PoolMode::Off)
+    return defined;
   SmallVector<CallInst *, 16> marked;
   for (auto &F : M)
     for (auto &BB : F)
@@ -630,11 +1221,11 @@ bool lowerPoolAllocations(Module &M) {
           if (CI->getMetadata(PoolMark))
             marked.push_back(CI);
   if (marked.empty())
-    return false;
+    return defined;
 
   std::optional<PoolRuntime> R;
   if (canUsePoolAllocations(M))
-    R = getPoolRuntime(M);
+    R = isCallerMode() ? getCallerPoolRuntime(M) : getPoolRuntime(M);
   if (!R) {
     for (auto CI : marked)
       CI->setMetadata(PoolMark, nullptr);

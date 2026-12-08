@@ -539,6 +539,8 @@ public:
     bool runtimeActivity;
     bool strongZero;
     bool subsequent_calls_may_write;
+    // The pool given with enzyme_pool, or null.
+    Value *pool;
   };
 
 #if LLVM_VERSION_MAJOR > 16
@@ -574,6 +576,7 @@ public:
     bool primalReturn = false;
     bool runtimeActivity = false;
     bool strongZero = false;
+    Value *pool = nullptr;
     bool subsequent_calls_may_write =
         mode != DerivativeMode::ForwardMode &&
         mode != DerivativeMode::ForwardModeError &&
@@ -825,6 +828,16 @@ public:
           freeMemory = false;
         } else if (*metaString == "enzyme_runtime_activity") {
           runtimeActivity = true;
+        } else if (*metaString == "enzyme_pool") {
+          pool = CI->getArgOperand(i);
+          if (!pool->getType()->isPointerTy() &&
+              !pool->getType()->isIntegerTy()) {
+            EmitFailure("IllegalPool", CI->getDebugLoc(), CI,
+                        "enzyme_pool must be followed by the pointer "
+                        "__enzyme_pool_create returned, found ",
+                        *pool, " in", *CI);
+            return {};
+          }
         } else if (*metaString == "enzyme_strong_zero") {
           strongZero = true;
         } else if (*metaString == "enzyme_interface") {
@@ -1152,7 +1165,8 @@ public:
                     overwritten_args,
                     runtimeActivity,
                     strongZero,
-                    subsequent_calls_may_write});
+                    subsequent_calls_may_write,
+                    pool});
   }
 
   static FnTypeInfo populate_type_args(TypeAnalysis &TA, llvm::Function *fn,
@@ -1957,9 +1971,13 @@ public:
         return false;
       }
     }
+    // The derivative takes its memory from the pool it was given, if the
+    // module's pool is the caller's, for the length of the call.
+    Value *previousPool = bindCallerPool(Builder, options.pool);
     CallInst *diffretc = cast<CallInst>(Builder.CreateCall(newFunc, args));
     diffretc->setCallingConv(CallingConv);
     diffretc->setDebugLoc(CI->getDebugLoc());
+    restoreCallerPool(Builder, previousPool);
     // A call-site noinline is the only thing that keeps a call without a
     // !dbg location legal inside a function that has debug info.
     if (auto *originalCall = dyn_cast<CallBase>(CI))

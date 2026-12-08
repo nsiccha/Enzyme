@@ -146,6 +146,11 @@ public:
   // to the reverse pass by pointer.
   bool largeTape = false;
 
+  // The tape is the anonymous one a derivative call of the program returns
+  // (forceAnonymousTape): its reverse pass frees it unless asked to keep its
+  // memory (enzyme_nofree), and then the program does, with free.
+  bool programTape = false;
+
   // The function was compiled outside of this module and is only declared in
   // it (see EnzymeExternalAugmented in CApi.h). Its reverse pass has to come
   // from the same provider: nothing here describes its tape.
