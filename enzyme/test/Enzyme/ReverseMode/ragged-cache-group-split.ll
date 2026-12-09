@@ -358,5 +358,5 @@ define i32 @main() {
 ; APART-NEXT:   store ptr %[[TTABLE]], ptr %[[TSLOT]], align 8
 ; APART-NEXT:   store ptr null, ptr %[[TTABLE]], align 8
 ; APART: grow.i:
-; APART: grow.i3:
+; APART: grow.i{{[0-9]+}}:
 ; APART: ret { ptr, double }

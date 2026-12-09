@@ -6,16 +6,20 @@
 ; The packed buffer of a ragged cache grows by malloc, memcpy and free. Its
 ; grower receives the old and the new capacity in elements and the element
 ; size, and forms the byte counts only once the new capacity is known to fit
-; in PTRDIFF_MAX bytes: a larger one, and a malloc that fails, trap. The
-; comparison of the two capacities comes first, so the old capacity is bounded
-; too, and a C compiler that the derivative is lowered to sees that the copy
-; fits (GCC 15 warned -Wstringop-overflow on the memcpy when the byte counts
-; were formed by the callers, unchecked).
+; in PTRDIFF_MAX bytes: a larger one, and a malloc that fails, trap. The old
+; capacity is checked first, on its own, so that a C compiler that the
+; derivative is lowered to sees that the copy fits. GCC 15 warned
+; -Wstringop-overflow on the memcpy when the byte counts were formed by the
+; callers, unchecked, and again where only the comparison of the capacities
+; implied the old capacity's bound.
 
 ; The counted nest calls the grower with element counts, and once it is
 ; inlined the limit is a constant: PTRDIFF_MAX / 8 for doubles.
 ; CHECK-LABEL: define internal void @diffecounted(
 ; CHECK: %[[next:.+]] = select i1 %{{.+}}, i64 %{{.+}}, i64 %v_groupcapacity.0
+; CHECK-NEXT: %[[oldlarge:.+]] = icmp ugt i64 %v_groupcapacity.0, 1152921504606846975
+; CHECK-NEXT: br i1 %[[oldlarge]], label %failed.i, label %compare.i
+; CHECK: compare.i:
 ; CHECK-NEXT: %[[more:.+]] = icmp ugt i64 %[[next]], %v_groupcapacity.0
 ; CHECK-NEXT: br i1 %[[more]], label %check.i, label %__enzyme_grow_ragged_cache_double.exit
 ; CHECK: check.i:
@@ -33,14 +37,17 @@
 ; CHECK-NEXT: call void @llvm.trap()
 ; CHECK-NEXT: unreachable
 
-; The grower itself: compare the capacities, bound the new one, then form the
-; byte counts, allocate and check the allocation.
+; The grower itself: bound the old capacity, compare the capacities, bound the
+; new one, then form the byte counts, allocate and check the allocation.
 ; CHECK-LABEL: define internal ptr @__enzyme_grow_ragged_cache_double(ptr %0, i64 %1, i64 %2, i64 %3)
 ; CHECK-NEXT: entry:
+; CHECK-NEXT: %[[limit:.+]] = udiv i64 9223372036854775807, %3
+; CHECK-NEXT: %[[goldlarge:.+]] = icmp ugt i64 %1, %[[limit]]
+; CHECK-NEXT: br i1 %[[goldlarge]], label %failed, label %compare
+; CHECK: compare:
 ; CHECK-NEXT: %[[gmore:.+]] = icmp ugt i64 %2, %1
 ; CHECK-NEXT: br i1 %[[gmore]], label %check, label %done
 ; CHECK: check:
-; CHECK-NEXT: %[[limit:.+]] = udiv i64 9223372036854775807, %3
 ; CHECK-NEXT: %[[glarge:.+]] = icmp ugt i64 %2, %[[limit]]
 ; CHECK-NEXT: br i1 %[[glarge]], label %failed, label %grow
 ; CHECK: grow:

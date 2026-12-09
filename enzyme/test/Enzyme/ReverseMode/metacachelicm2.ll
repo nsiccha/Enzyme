@@ -95,10 +95,14 @@ attributes #2 = { "correctly-rounded-divide-sqrt-fp-math"="false" "disable-tail-
 ; CHECK-NEXT:   %[[V9:.+]] = icmp ugt i64 %[[V3]], %ld_capacity.0
 ; CHECK-NEXT:   %[[V10]] = select i1 %[[V9]], i64 %[[V8]], i64 %ld_capacity.0
 ; CHECK-NEXT:   %[[V11:.+]] = bitcast double* %[[V2]] to i8*
+; CHECK-NEXT:   %[[oldlarge:.+]] = icmp ugt i64 %ld_capacity.0, 1152921504606846975
+; CHECK-NEXT:   br i1 %[[oldlarge]], label %failed.i, label %compare.i
+; CHECK: compare.i:
 ; CHECK-NEXT:   %[[V14:.+]] = icmp ugt i64 %[[V10]], %ld_capacity.0
 ; CHECK-NEXT:   br i1 %[[V14]], label %check.i, label %__enzyme_grow_ragged_cache_double.exit
 
-; The new capacity must fit PTRDIFF_MAX bytes before the byte counts are formed.
+; The old capacity is checked against PTRDIFF_MAX bytes on its own, first, and
+; the new one before the byte counts are formed.
 ; CHECK: check.i:
 ; CHECK-NEXT:   %[[large:.+]] = icmp ugt i64 %[[V10]], 1152921504606846975
 ; CHECK-NEXT:   br i1 %[[large]], label %failed.i, label %grow.i
@@ -120,7 +124,7 @@ attributes #2 = { "correctly-rounded-divide-sqrt-fp-math"="false" "disable-tail-
 ; CHECK-NEXT:   unreachable
 
 ; CHECK: __enzyme_grow_ragged_cache_double.exit:
-; CHECK-NEXT:   %[[V16:.+]] = phi i8* [ %[[V11]], %for.body5.preheader ], [ %[[V15]], %allocated.i ]
+; CHECK-NEXT:   %[[V16:.+]] = phi i8* [ %[[V11]], %compare.i ], [ %[[V15]], %allocated.i ]
 ; CHECK-NEXT:   %[[V17:.+]] = bitcast i8* %[[V16]] to double*
 ; CHECK-NEXT:   store double* %[[V17]], double** %ld_malloccache, align 8
 ; CHECK-NEXT:   %[[V18:.+]] = inttoptr i64 %ld_used.0 to double*

@@ -409,11 +409,18 @@ static CacheLayout getCacheLayout(Function &F, Type *T,
 // No buffer can hold more than PTRDIFF_MAX bytes (malloc refuses such a
 // request), so growth to a larger capacity traps before it forms the byte
 // count, which could wrap, and so does a malloc that fails, as in the caller
-// tape arena. The check follows the comparison of the two capacities, which
-// bounds the old capacity as well: a C compiler that the derivative is lowered
-// to (llvm-cbe, then GCC) then sees that the copy fits the new buffer, where it
-// otherwise warned that the memcpy may write more than PTRDIFF_MAX bytes
-// (-Wstringop-overflow).
+// tape arena.
+//
+// The old capacity is a buffer's capacity, so it fits too; the helper traps
+// first if it does not. That check is what a C compiler the derivative is
+// lowered to (llvm-cbe, then GCC) needs to see that the copy fits the new
+// buffer. Implied only through the comparison of the capacities and the new
+// capacity's check, the bound was lost where GCC threads a path on which the
+// caller could not double the capacity, and GCC 15 with -D_FORTIFY_SOURCE=3
+// warned that the memcpy may write more than PTRDIFF_MAX bytes
+// (-Wstringop-overflow). It comes before the comparison, as its own branch, so
+// that LLVM cannot fold it into the new capacity's check. Once the helper is
+// inlined it compares against a constant.
 static Function *getRaggedCacheGrower(Module &M, Type *PtrTy, Type *T,
                                       bool zero) {
   auto i64 = Type::getInt64Ty(M.getContext());
@@ -444,6 +451,7 @@ static Function *getRaggedCacheGrower(Module &M, Type *PtrTy, Type *T,
   F->addFnAttr(Attribute::AlwaysInline);
   F->addFnAttr(Attribute::NoUnwind);
   auto entry = BasicBlock::Create(M.getContext(), "entry", F);
+  auto compare = BasicBlock::Create(M.getContext(), "compare", F);
   auto check = BasicBlock::Create(M.getContext(), "check", F);
   auto grow = BasicBlock::Create(M.getContext(), "grow", F);
   auto allocated = BasicBlock::Create(M.getContext(), "allocated", F);
@@ -454,13 +462,14 @@ static Function *getRaggedCacheGrower(Module &M, Type *PtrTy, Type *T,
   auto oldCount = F->getArg(1);
   auto newCount = F->getArg(2);
   auto stride = F->getArg(3);
+  auto limit = B.CreateUDiv(B.getInt64(INT64_MAX), stride);
+  B.CreateCondBr(B.CreateICmpUGT(oldCount, limit), fail, compare);
+  B.SetInsertPoint(compare);
   B.CreateCondBr(B.CreateICmpUGT(newCount, oldCount), check, done);
   B.SetInsertPoint(check);
-  auto limit = B.CreateUDiv(B.getInt64(INT64_MAX), stride);
   B.CreateCondBr(B.CreateICmpUGT(newCount, limit), fail, grow);
   B.SetInsertPoint(grow);
-  // Both products are at most PTRDIFF_MAX: the new capacity is, and the old
-  // one is smaller.
+  // Both products are at most PTRDIFF_MAX: both capacities were checked.
   auto oldBytes = B.CreateMul(oldCount, stride, "", /*HasNUW=*/true,
                               /*HasNSW=*/true);
   auto newBytes = B.CreateMul(newCount, stride, "", /*HasNUW=*/true,
@@ -522,7 +531,7 @@ static Function *getRaggedCacheGrower(Module &M, Type *PtrTy, Type *T,
   B.CreateBr(done);
   B.SetInsertPoint(done);
   auto result = B.CreatePHI(PtrTy, 2);
-  result->addIncoming(ptr, entry);
+  result->addIncoming(ptr, compare);
   result->addIncoming(buffer, grown);
   B.CreateRet(result);
   B.SetInsertPoint(fail);

@@ -97,10 +97,14 @@ attributes #2 = { nounwind }
 ; CHECK-NEXT:   %[[V10:.+]] = icmp ugt i64 %[[V4]], %i0_capacity.0
 ; CHECK-NEXT:   %[[V11]] = select i1 %[[V10]], i64 %[[V9]], i64 %i0_capacity.0
 ; CHECK-NEXT:   %[[V12:.+]] = bitcast double* %[[V3]] to i8*
+; CHECK-NEXT:   %[[oldlarge:.+]] = icmp ugt i64 %i0_capacity.0, 1152921504606846975
+; CHECK-NEXT:   br i1 %[[oldlarge]], label %failed.i, label %compare.i
+; CHECK: compare.i:
 ; CHECK-NEXT:   %[[V15:.+]] = icmp ugt i64 %[[V11]], %i0_capacity.0
 ; CHECK-NEXT:   br i1 %[[V15]], label %check.i, label %__enzyme_grow_ragged_cache_double.exit
 
-; The new capacity must fit PTRDIFF_MAX bytes before the byte counts are formed.
+; The old capacity is checked against PTRDIFF_MAX bytes on its own, first, and
+; the new one before the byte counts are formed.
 ; CHECK: check.i:
 ; CHECK-NEXT:   %[[large:.+]] = icmp ugt i64 %[[V11]], 1152921504606846975
 ; CHECK-NEXT:   br i1 %[[large]], label %failed.i, label %grow.i
@@ -122,7 +126,7 @@ attributes #2 = { nounwind }
 ; CHECK-NEXT:   unreachable
 
 ; CHECK: __enzyme_grow_ragged_cache_double.exit:
-; CHECK-NEXT:   %[[V17:.+]] = phi i8* [ %[[V12]], %for.body5.preheader ], [ %[[V16]], %allocated.i ]
+; CHECK-NEXT:   %[[V17:.+]] = phi i8* [ %[[V12]], %compare.i ], [ %[[V16]], %allocated.i ]
 ; CHECK-NEXT:   %[[V18:.+]] = bitcast i8* %[[V17]] to double*
 ; CHECK-NEXT:   store double* %[[V18]], double** %i0_malloccache, align 8
 ; CHECK-NEXT:   %[[V19:.+]] = inttoptr i64 %i0_used.0 to double*
