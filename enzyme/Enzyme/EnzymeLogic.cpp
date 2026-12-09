@@ -519,14 +519,15 @@ struct CacheAnalysis {
 
   // Whether V, a pointer, is reached from a constant argument of this function
   // only: the argument itself, a pointer derived from it or loaded through such
-  // a pointer, or a merge of those. Activity analysis holds every such pointer
-  // inactive by definition, without searching for stores into the memory it
-  // points to (ActivityAnalyzer::isConstantValue, "arg const from orig" and
-  // "inactive from inactive origin"). A constant byval argument counts when
-  // its copy keeps only what the caller passed and values computed from that:
-  // activity analysis then holds it constant from the start, and the pointers
-  // in the copy derive from the ones the caller passed, as with a constant
-  // pointer to the caller's memory.
+  // a pointer, one read back from a stack slot field that holds only such
+  // pointers (slotFieldHoldsConstantOrigin), or a merge of those. Activity
+  // analysis holds every such pointer inactive by definition, without searching
+  // for stores into the memory it points to (ActivityAnalyzer::isConstantValue,
+  // "arg const from orig" and "inactive from inactive origin"). A constant
+  // byval argument counts when its copy keeps only what the caller passed and
+  // values computed from that: activity analysis then holds it constant from
+  // the start, and the pointers in the copy derive from the ones the caller
+  // passed, as with a constant pointer to the caller's memory.
   bool isConstantOrigin(Value *V) {
     if (!staticActivity())
       return false;
@@ -544,8 +545,12 @@ struct CacheAnalysis {
              arg->getArgNo() < gutils->ArgDiffeTypes.size() &&
              gutils->ArgDiffeTypes[arg->getArgNo()] == DIFFE_TYPE::CONSTANT &&
              (!arg->hasByValAttr() || byValCopyHoldsOnlyPassedData(arg));
-    if (auto LI = dyn_cast<LoadInst>(V))
+    if (auto LI = dyn_cast<LoadInst>(V)) {
+      if (auto AI =
+              dyn_cast<AllocaInst>(getBaseObject(LI->getPointerOperand())))
+        return slotFieldHoldsConstantOrigin(AI, LI, visiting);
       return isConstantOrigin(LI->getPointerOperand(), visiting);
+    }
     if (auto EVI = dyn_cast<ExtractValueInst>(V))
       return isConstantOrigin(EVI->getAggregateOperand(), visiting);
     if (auto PN = dyn_cast<PHINode>(V)) {
@@ -558,6 +563,120 @@ struct CacheAnalysis {
       return isConstantOrigin(SI->getTrueValue(), visiting) &&
              isConstantOrigin(SI->getFalseValue(), visiting);
     return false;
+  }
+
+  // Whether the pointer LI loads from the stack slot AI of this function is of
+  // constant origin, as when Julia keeps the fields of a constant argument in a
+  // local tuple beside active values and reads one back. Every use of the slot,
+  // through casts and address arithmetic of constant offset, must be one of
+  // these, so that the slot's address goes nowhere else:
+  // - a load: one that overlaps the bytes LI reads must read exactly them, as a
+  //   pointer that activity analysis holds constant, so no differentiable
+  //   pointer derives from the field;
+  // - a store into the slot: one that overlaps those bytes must write exactly
+  //   them, with null or a pointer of constant origin;
+  // - a memset: one that overlaps them must write zeros, which read as null;
+  // - a comparison or a lifetime marker;
+  // - an argument of a call that does not return and that neither writes
+  //   through nor captures it, such as Julia's throw of a bounds error with
+  //   the indices kept in the slot.
+  // Anything else fails: a memcpy or memmove, the slot's address stored or
+  // merged with another, an access at an offset that is not constant, or a
+  // call that may return, whose callee could read the field and hand back
+  // what it reads as an active value.
+  bool slotFieldHoldsConstantOrigin(AllocaInst *AI, LoadInst *LI,
+                                    SmallPtrSetImpl<Value *> &visiting) {
+    if (AI->getParent()->getParent() != oldFunc || !LI->isUnordered() ||
+        !LI->getType()->isPointerTy())
+      return false;
+    const DataLayout &DL = oldFunc->getParent()->getDataLayout();
+    APInt fieldOffset(DL.getIndexTypeSizeInBits(LI->getPointerOperandType()),
+                      0);
+    if (LI->getPointerOperand()->stripAndAccumulateConstantOffsets(
+            DL, fieldOffset, /*AllowNonInbounds*/ true) != AI)
+      return false;
+    const int64_t field = fieldOffset.getSExtValue();
+    const int64_t fieldSize = DL.getTypeStoreSize(LI->getType());
+    auto overlaps = [&](int64_t off, int64_t size) {
+      return off < field + fieldSize && field < off + size;
+    };
+    SmallVector<std::pair<Value *, int64_t>, 8> todo = {{AI, 0}};
+    SmallPtrSet<Value *, 16> addresses;
+    SmallVector<StoreInst *, 2> stores;
+    while (!todo.empty()) {
+      auto [V, off] = todo.pop_back_val();
+      if (!addresses.insert(V).second)
+        continue;
+      for (Use &U : V->uses()) {
+        auto I = dyn_cast<Instruction>(U.getUser());
+        if (!I)
+          return false;
+        if (isa<BitCastInst>(I) || isa<AddrSpaceCastInst>(I)) {
+          todo.emplace_back(I, off);
+          continue;
+        }
+        if (auto GEP = dyn_cast<GetElementPtrInst>(I)) {
+          APInt gepOffset(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+          if (GEP->getPointerOperand() != V ||
+              !GEP->accumulateConstantOffset(DL, gepOffset))
+            return false;
+          todo.emplace_back(I, off + gepOffset.getSExtValue());
+          continue;
+        }
+        if (auto L = dyn_cast<LoadInst>(I)) {
+          const int64_t size = DL.getTypeStoreSize(L->getType());
+          if (!overlaps(off, size))
+            continue;
+          if (off != field || size != fieldSize || !L->isUnordered() ||
+              !L->getType()->isPointerTy() || !gutils->isConstantValue(L))
+            return false;
+          continue;
+        }
+        if (auto SI = dyn_cast<StoreInst>(I)) {
+          if (U.getOperandNo() != SI->getPointerOperandIndex())
+            return false;
+          const int64_t size =
+              DL.getTypeStoreSize(SI->getValueOperand()->getType());
+          if (!overlaps(off, size))
+            continue;
+          if (off != field || size != fieldSize || !SI->isUnordered())
+            return false;
+          stores.push_back(SI);
+          continue;
+        }
+        if (auto MS = dyn_cast<MemSetInst>(I)) {
+          if (U.getOperandNo() != 0)
+            return false;
+          auto len = dyn_cast<ConstantInt>(MS->getLength());
+          if (len && !overlaps(off, len->getSExtValue()))
+            continue;
+          auto byte = dyn_cast<ConstantInt>(MS->getValue());
+          if (MS->isVolatile() || !byte || !byte->isZero())
+            return false;
+          continue;
+        }
+        if (auto CB = dyn_cast<CallBase>(I)) {
+          if (CB->isLifetimeStartOrEnd() ||
+              isDebugFunction(CB->getCalledFunction()))
+            continue;
+          if (!CB->doesNotReturn() || !CB->isArgOperand(&U))
+            return false;
+          unsigned i = CB->getArgOperandNo(&U);
+          if (!CB->doesNotCapture(i) || !CB->onlyReadsMemory(i))
+            return false;
+          continue;
+        }
+        if (isa<ICmpInst>(I))
+          continue;
+        return false;
+      }
+    }
+    for (auto SI : stores) {
+      Value *val = SI->getValueOperand();
+      if (!isa<ConstantPointerNull>(val) && !isConstantOrigin(val, visiting))
+        return false;
+    }
+    return true;
   }
 
   // Whether I, a write that follows a load or a call in this function, writes

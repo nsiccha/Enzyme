@@ -15,6 +15,10 @@
 ; doubles of %x in its reverse pass instead of caching them. A later write
 ; through a constant pointer, which may be another constant argument sharing
 ; memory with %x, or a volatile one, still makes it cache them.
+; The same holds for a pointer of constant origin kept in a field of a stack
+; slot beside differentiable pointers and read back, as Julia does with the
+; fields of a constant argument, as long as the slot's address goes nowhere
+; that could hand back what the field holds.
 
 ; sum(x[i] * w): its derivative with respect to w reads every x[i] again.
 define double @dot(double** %xp, double %w, i64 %n) {
@@ -205,6 +209,50 @@ entry:
   ret double %r
 }
 
+; %x kept in a stack slot beside %out and read back before the call. The slot's
+; address goes only to an inactive call that does not return, such as Julia's
+; throw of a bounds error, so the field holds %x alone. A later memset of %out.
+define double @slotmemset(double* %x, double %w, i64 %n, double* %out) {
+entry:
+  %slot = alloca { double*, double* }, align 8
+  %f0 = getelementptr inbounds { double*, double* }, { double*, double* }* %slot, i64 0, i32 0
+  %f1 = getelementptr inbounds { double*, double* }, { double*, double* }* %slot, i64 0, i32 1
+  store double* %x, double** %f0, align 8, !tbaa !2
+  store double* %out, double** %f1, align 8, !tbaa !2
+  %bad = icmp slt i64 %n, 0
+  br i1 %bad, label %error, label %ok
+
+error:
+  call void @throwslot(double** %f1)
+  unreachable
+
+ok:
+  %xs = load double*, double** %f0, align 8, !tbaa !2, !enzyme_inactive !8
+  %r = call double @dotdirect(double* %xs, double %w, i64 %n)
+  %p = bitcast double* %out to i8*
+  %bytes = shl i64 %n, 3
+  call void @llvm.memset.p0i8.i64(i8* %p, i8 0, i64 %bytes, i1 false)
+  ret double %r
+}
+
+; The same, but the slot's address goes to a call that returns, which could
+; read the field and hand back what it reads as an active value.
+define double @slotreturns(double* %x, double %w, i64 %n, double* %out) {
+entry:
+  %slot = alloca { double*, double* }, align 8
+  %f0 = getelementptr inbounds { double*, double* }, { double*, double* }* %slot, i64 0, i32 0
+  %f1 = getelementptr inbounds { double*, double* }, { double*, double* }* %slot, i64 0, i32 1
+  store double* %x, double** %f0, align 8, !tbaa !2
+  store double* %out, double** %f1, align 8, !tbaa !2
+  call void @peekslot(double** %f1)
+  %xs = load double*, double** %f0, align 8, !tbaa !2, !enzyme_inactive !8
+  %r = call double @dotdirect(double* %xs, double %w, i64 %n)
+  %p = bitcast double* %out to i8*
+  %bytes = shl i64 %n, 3
+  call void @llvm.memset.p0i8.i64(i8* %p, i8 0, i64 %bytes, i1 false)
+  ret double %r
+}
+
 define void @test(double** %xp, double %w, i64 %n, double* %out, double* %dout, double* %x, double* %src, double* %dsrc, double* %c) {
 entry:
   %r4 = call double (...) @__enzyme_autodiff(double (double*, double, i64, double*)* @directactivestore, metadata !"enzyme_const", double* %x, double %w, i64 %n, metadata !"enzyme_dup", double* %out, double* %dout)
@@ -220,12 +268,19 @@ entry:
   %r10 = call double (...) @__enzyme_autodiff(double (double**, double, i64, double*, double*)* @memcpyafter, metadata !"enzyme_const", double** %xp, double %w, i64 %n, metadata !"enzyme_dup", double* %out, double* %dout, metadata !"enzyme_dup", double* %src, double* %dsrc)
   %r11 = call double (...) @__enzyme_autodiff(double (double**, double, i64, double*)* @volatilememset, metadata !"enzyme_const", double** %xp, double %w, i64 %n, metadata !"enzyme_dup", double* %out, double* %dout)
   %r12 = call double (...) @__enzyme_autodiff(double (double**, double, i64, double*, double*)* @constpointerstore, metadata !"enzyme_const", double** %xp, double %w, i64 %n, metadata !"enzyme_dup", double* %out, double* %dout, metadata !"enzyme_const", double* %c)
+  %r13 = call double (...) @__enzyme_autodiff(double (double*, double, i64, double*)* @slotmemset, metadata !"enzyme_const", double* %x, double %w, i64 %n, metadata !"enzyme_dup", double* %out, double* %dout)
+  %r14 = call double (...) @__enzyme_autodiff(double (double*, double, i64, double*)* @slotreturns, metadata !"enzyme_const", double* %x, double %w, i64 %n, metadata !"enzyme_dup", double* %out, double* %dout)
   ret void
 }
 
 declare double @__enzyme_autodiff(...)
 declare void @llvm.memset.p0i8.i64(i8* nocapture writeonly, i8, i64, i1 immarg)
 declare void @llvm.memcpy.p0i8.p0i8.i64(i8* noalias nocapture writeonly, i8* noalias nocapture readonly, i64, i1 immarg)
+declare void @throwslot(double** nocapture readonly) #0
+declare void @peekslot(double** nocapture readonly) #1
+
+attributes #0 = { nofree noreturn "enzyme_inactive" }
+attributes #1 = { nofree "enzyme_inactive" }
 
 @poll = global i8* null
 
@@ -237,6 +292,7 @@ declare void @llvm.memcpy.p0i8.p0i8.i64(i8* noalias nocapture writeonly, i8* noa
 !5 = !{!"Simple C/C++ TBAA"}
 !6 = !{!7, !7, i64 0}
 !7 = !{!"double", !4, i64 0}
+!8 = !{}
 
 ; After a later store of a differentiable value, @dotdirect keeps no cache: its
 ; reverse pass reloads x[i] from the constant argument.
@@ -307,6 +363,19 @@ declare void @llvm.memcpy.p0i8.p0i8.i64(i8* noalias nocapture writeonly, i8* noa
 ; CHECK-LABEL: define internal { double } @diffeconstpointerstore(
 ; CHECK:   %r_augmented = call double* @[[DOTCACHE2:augmented_dot[.0-9]*]](double** %xp, double %w, i64 %n)
 ; CHECK: define internal double* @[[DOTCACHE2]](
+; CHECK:   %malloccall = tail call noalias nonnull i8* @malloc(
+
+; With %x read back from the slot whose address goes only to a call that does
+; not return, the later memset of %out leaves the x[i] uncached; with the
+; slot's address passed to a call that returns, they are cached.
+; CHECK-LABEL: define internal { double } @diffeslotmemset(
+; CHECK:   call void @[[SLOTVOID:augmented_dotdirect[.0-9]*]](double* %xs, double %w, i64 %n)
+; CHECK: define internal void @[[SLOTVOID]](
+; CHECK-NOT: @malloc
+; CHECK:   ret void
+; CHECK-LABEL: define internal { double } @diffeslotreturns(
+; CHECK:   %r_augmented = call double* @[[SLOTCACHE:augmented_dotdirect[.0-9]*]](double* %xs, double %w, i64 %n)
+; CHECK: define internal double* @[[SLOTCACHE]](
 ; CHECK:   %malloccall = tail call noalias nonnull i8* @malloc(
 
 ; The caching decisions above relied on the caller's check, and the module says
