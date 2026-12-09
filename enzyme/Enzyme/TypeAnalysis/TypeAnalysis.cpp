@@ -2747,6 +2747,55 @@ std::set<SmallVector<T, 4>> getSet(ArrayRef<std::set<T>> todo, size_t idx) {
   return out;
 }
 
+// For a loop index whose trip count is not a constant, knownIntegralValues
+// gives only the start value: a representative of the values the index takes,
+// not all of them. A branch that guards a getelementptr inside the loop can
+// rule that representative out, as `if (i > 1) out[i - 2]` does in a loop from
+// i = 1. Typing the getelementptr at an offset it never addresses can then
+// read another field of the same allocation, such as a header stored in front
+// of the elements, and conflict with what the getelementptr is used as.
+//
+// Keep only the values of `idx` that the conditions guarding the entry of
+// `at`'s block allow. If they rule out every value, take the first later
+// value of the induction (within MaxIntOffset) that they allow instead. If
+// there is none, return no value, which leaves the offset unknown.
+static std::set<int> guardAllowedIndices(Value *idx, const std::set<int> &vals,
+                                         const Instruction *at,
+                                         ScalarEvolution &SE) {
+  if (!at || vals.empty() || !SE.isSCEVable(idx->getType()))
+    return vals;
+  auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(idx));
+  auto *BB = at->getParent();
+  // The header is entered once per iteration with every value of the
+  // induction, so no condition guards it against one of them.
+  if (!AR || !AR->getLoop()->contains(BB) || AR->getLoop()->getHeader() == BB)
+    return vals;
+  auto excluded = [&](int64_t v) {
+    auto *C = SE.getConstant(idx->getType(), (uint64_t)v, /*isSigned*/ true);
+    return SE.isBasicBlockEntryGuardedByCond(BB, ICmpInst::ICMP_NE, AR, C);
+  };
+  std::set<int> allowed;
+  for (auto v : vals)
+    if (!excluded(v))
+      allowed.insert(v);
+  if (!allowed.empty() || !AR->isAffine())
+    return allowed;
+  for (int k = 1; k <= MaxIntOffset; k++) {
+    auto *V = dyn_cast<SCEVConstant>(AR->evaluateAtIteration(
+        SE.getConstant(AR->getType(), k, /*isSigned*/ false), SE));
+    if (!V || V->getAPInt().getSignificantBits() > 64)
+      break;
+    int64_t v = V->getAPInt().getSExtValue();
+    if (v < 0 || v > MaxIntOffset)
+      break;
+    if (!excluded(v)) {
+      allowed.insert(v);
+      break;
+    }
+  }
+  return allowed;
+}
+
 void TypeAnalyzer::visitGetElementPtrInst(GetElementPtrInst &gep) {
   visitGEPOperator(*cast<GEPOperator>(&gep));
 }
@@ -2907,6 +2956,7 @@ void TypeAnalyzer::visitGEPOperator(GEPOperator &gep) {
         continue;
       vset.insert(i);
     }
+    vset = guardAllowedIndices(a, vset, inst, SE);
     if (vset.size() == 0) {
       knownOffsets = false;
       break;
