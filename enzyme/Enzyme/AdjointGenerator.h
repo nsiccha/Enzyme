@@ -36,6 +36,7 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/IntrinsicsX86.h"
 #include "llvm/IR/Value.h"
+#include "llvm/Support/KnownBits.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 
@@ -3787,6 +3788,225 @@ public:
     return TR.query(base).Data0().ShiftIndices(DL, (int)offset, size, 0);
   }
 
+  /// The types of the size bytes at ptr when ptr lies a run-time multiple of
+  /// a stride past a base pointer whose bytes all hold one type, or an empty
+  /// tree. LLVM's loop idiom pass turns a loop that copies records of an array
+  /// into one memcpy per row, at an offset known only at run time (row k of
+  /// rows of n records of 16 bytes starts 16 * n * k bytes in). Type analysis
+  /// gives such an address no type past the pointer. The known zero low bits of
+  /// the offset give the stride, a power of two: when type analysis knows the
+  /// first stride bytes of the base, and every byte it knows of the base has
+  /// the same type, the address holds that type too.
+  TypeTree typeFromStridedBase(llvm::Value *ptr, size_t size) {
+    using namespace llvm;
+    auto &DL = gutils->oldFunc->getParent()->getDataLayout();
+    if (!ptr->getType()->isPointerTy())
+      return TypeTree();
+    unsigned BitWidth = DL.getIndexTypeSizeInBits(ptr->getType());
+    APInt constOffset(BitWidth, 0);
+    unsigned strideBits = 64;
+    bool variable = false;
+    Value *base = ptr;
+    while (true) {
+      if (auto CI = dyn_cast<CastInst>(base)) {
+        if (CI->getOpcode() != Instruction::BitCast &&
+            CI->getOpcode() != Instruction::AddrSpaceCast)
+          break;
+        base = CI->getOperand(0);
+        continue;
+      }
+      auto gep = dyn_cast<GEPOperator>(base);
+      if (!gep ||
+          DL.getIndexTypeSizeInBits(gep->getPointerOperandType()) != BitWidth)
+        break;
+#if LLVM_VERSION_MAJOR >= 20
+      SmallMapVector<Value *, APInt, 4> VariableOffsets;
+#else
+      MapVector<Value *, APInt> VariableOffsets;
+#endif
+      APInt gepOffset(BitWidth, 0);
+      if (!collectOffset(gep, DL, BitWidth, VariableOffsets, gepOffset))
+        return TypeTree();
+      constOffset += gepOffset;
+      for (auto &pair : VariableOffsets) {
+        if (pair.second.isZero())
+          continue;
+        unsigned bits =
+            computeKnownBits(pair.first, DL).countMinTrailingZeros() +
+            KnownBits::makeConstant(pair.second).countMinTrailingZeros();
+        strideBits = std::min(strideBits, bits);
+        variable = true;
+      }
+      base = gep->getPointerOperand();
+    }
+    // A stride past one page is no evidence of a record layout.
+    if (!variable || strideBits > 12)
+      return TypeTree();
+    int64_t stride = (int64_t)1 << strideBits;
+
+    TypeTree baseTT = TR.query(base).Data0();
+    ConcreteType elt(BaseType::Unknown);
+    for (const auto &pair : baseTT.getMapping()) {
+      // What a byte points to is not what the byte holds.
+      if (pair.first.size() != 1)
+        continue;
+      if (pair.second == BaseType::Anything)
+        return TypeTree();
+      if (!elt.isKnown())
+        elt = pair.second;
+      else if (elt != pair.second)
+        return TypeTree();
+    }
+    if (!elt.isKnown())
+      return TypeTree();
+
+    int64_t width = 1;
+    if (auto FT = elt.isFloat())
+      width = (int64_t)(DL.getTypeSizeInBits(FT) / 8);
+    else if (elt == BaseType::Pointer)
+      width = (int64_t)DL.getPointerSize();
+    if (width <= 0 || stride % width != 0)
+      return TypeTree();
+    int64_t start = ((constOffset.getSExtValue() % stride) + stride) % stride;
+    if (start % width != 0 || (size > 1 && size % width != 0))
+      return TypeTree();
+    // Every element of the base's first stride bytes must be known.
+    for (int64_t i = 0; i < stride; i += width)
+      if (baseTT[{(int)i}] != elt)
+        return TypeTree();
+
+    TypeTree Result;
+    for (size_t i = 0; i < size; i += width)
+      Result.insert({(int)i}, elt);
+    return Result;
+  }
+
+  /// The record a pointer's TBAA declares it to point to: N where the tag of
+  /// a load of the pointer, or of a store of it, accesses a "p1 N". A phi or
+  /// select that nothing declares is declared N when every value it chooses,
+  /// null aside, is. So is a pointer to N advanced by the bytes between two
+  /// pointers to N, a whole number of records: a vector grown into a new
+  /// buffer appends at new + (end - begin). Empty when nothing declares it,
+  /// when two declarations differ, and for a char pointer, which may point
+  /// into anything.
+  llvm::StringRef declaredRecord(llvm::Value *ptr) {
+    using namespace llvm;
+    StringRef Found;
+    SmallPtrSet<Value *, 8> Seen;
+    SmallVector<Value *, 8> Todo = {ptr};
+    // Past this many pointers the declaration is not worth the walk.
+    unsigned Budget = 64;
+    while (!Todo.empty()) {
+      Value *Cur = Todo.pop_back_val();
+      while (isa<BitCastOperator>(Cur) || isa<AddrSpaceCastOperator>(Cur))
+        Cur = cast<Operator>(Cur)->getOperand(0);
+      if (isa<ConstantPointerNull>(Cur) || isa<UndefValue>(Cur))
+        continue;
+      if (!Seen.insert(Cur).second)
+        continue;
+      if (Budget-- == 0)
+        return StringRef();
+      SmallVector<const MDNode *, 2> Tags;
+      if (auto LI = dyn_cast<LoadInst>(Cur))
+        Tags.push_back(LI->getMetadata(LLVMContext::MD_tbaa));
+      for (User *U : Cur->users())
+        if (auto SI = dyn_cast<StoreInst>(U))
+          if (SI->getValueOperand() == Cur)
+            Tags.push_back(SI->getMetadata(LLVMContext::MD_tbaa));
+      StringRef Here;
+      for (auto Tag : Tags) {
+        StringRef Name = getAccessTypeNameTBAA(Tag);
+        if (!Name.consume_front("p1 ") || Name.empty())
+          continue;
+        if (Here.empty())
+          Here = Name;
+        else if (Here != Name)
+          return StringRef();
+      }
+      if (!Here.empty()) {
+        if (Found.empty())
+          Found = Here;
+        else if (Found != Here)
+          return StringRef();
+        continue;
+      }
+      if (auto PN = dyn_cast<PHINode>(Cur)) {
+        for (Value *In : PN->incoming_values())
+          Todo.push_back(In);
+        continue;
+      }
+      if (auto Sel = dyn_cast<SelectInst>(Cur)) {
+        Todo.push_back(Sel->getTrueValue());
+        Todo.push_back(Sel->getFalseValue());
+        continue;
+      }
+      if (auto GEP = dyn_cast<GEPOperator>(Cur))
+        if (GEP->getNumIndices() == 1 &&
+            GEP->getSourceElementType()->isIntegerTy(8))
+          if (auto Diff = dyn_cast<BinaryOperator>(GEP->getOperand(1)))
+            if (Diff->getOpcode() == Instruction::Sub) {
+              auto End = dyn_cast<PtrToIntOperator>(Diff->getOperand(0));
+              auto Begin = dyn_cast<PtrToIntOperator>(Diff->getOperand(1));
+              if (End && Begin) {
+                Todo.push_back(GEP->getPointerOperand());
+                Todo.push_back(End->getPointerOperand());
+                Todo.push_back(Begin->getPointerOperand());
+                continue;
+              }
+            }
+      return StringRef();
+    }
+    if (Found == "omnipotent char")
+      return StringRef();
+    return Found;
+  }
+
+  /// The types of the size bytes at ptr when ptr lies a constant offset into
+  /// a record the program's TBAA declares, as type analysis knows them of the
+  /// other pointers declared to that record in this function, or an empty
+  /// tree. A loop that appends a record { f, nullptr, nullptr } to a
+  /// std::vector zeroes its two pointer fields with one memset 8 bytes past
+  /// the vector's end, which the loop carries in a phi. Type analysis knows
+  /// the record's fields at the vector's begin, where the program reads them,
+  /// but nothing past the end: both are declared pointers to the record.
+  TypeTree typeFromDeclaredRecord(llvm::Value *ptr, size_t size) {
+    using namespace llvm;
+    auto &DL = gutils->oldFunc->getParent()->getDataLayout();
+    int64_t offset = 0;
+    Value *base = GetPointerBaseWithConstantOffset(ptr, offset, DL);
+    if (!base || offset < 0 || offset > INT_MAX)
+      return TypeTree();
+    StringRef Record = declaredRecord(base);
+    if (Record.empty())
+      return TypeTree();
+    TypeTree Result;
+    for (BasicBlock &BB : *gutils->oldFunc)
+      for (Instruction &I : BB) {
+        Value *Witness = nullptr;
+        if (auto LI = dyn_cast<LoadInst>(&I))
+          Witness = LI;
+        else if (auto SI = dyn_cast<StoreInst>(&I))
+          Witness = SI->getValueOperand();
+        // A constant (null, a global) is no record the program built.
+        if (!Witness || !Witness->getType()->isPointerTy() ||
+            isa<Constant>(Witness))
+          continue;
+        StringRef Name =
+            getAccessTypeNameTBAA(I.getMetadata(LLVMContext::MD_tbaa));
+        if (!Name.consume_front("p1 ") || Name != Record)
+          continue;
+        bool Legal = true;
+        Result.checkedOrIn(
+            TR.query(Witness).Data0().PurgeAnything().ShiftIndices(
+                DL, (int)offset, size, 0),
+            /*PointerIntSame*/ false, Legal);
+        // Two pointers to the record that disagree say nothing.
+        if (!Legal)
+          return TypeTree();
+      }
+    return Result;
+  }
+
   void visitMemSetCommon(llvm::CallInst &MS) {
     using namespace llvm;
 
@@ -4044,6 +4264,16 @@ public:
       }
       if (!vd.isKnownPastPointer()) {
         auto baseTT = typeFromPointerBase(MS.getOperand(0), size);
+        if (baseTT.isKnownPastPointer())
+          vd = std::move(baseTT);
+      }
+      if (!vd.isKnownPastPointer()) {
+        auto baseTT = typeFromStridedBase(MS.getOperand(0), size);
+        if (baseTT.isKnownPastPointer())
+          vd = std::move(baseTT);
+      }
+      if (!vd.isKnownPastPointer()) {
+        auto baseTT = typeFromDeclaredRecord(MS.getOperand(0), size);
         if (baseTT.isKnownPastPointer())
           vd = std::move(baseTT);
       }
@@ -4405,6 +4635,14 @@ public:
         auto baseTT = typeFromPointerBase(orig_dst, size);
         if (!baseTT.isKnownPastPointer())
           baseTT = typeFromPointerBase(orig_src, size).PurgeAnything();
+        if (baseTT.isKnownPastPointer())
+          vd = std::move(baseTT);
+      }
+
+      if (!vd.isKnownPastPointer()) {
+        auto baseTT = typeFromStridedBase(orig_dst, size);
+        if (!baseTT.isKnownPastPointer())
+          baseTT = typeFromStridedBase(orig_src, size).PurgeAnything();
         if (baseTT.isKnownPastPointer())
           vd = std::move(baseTT);
       }
