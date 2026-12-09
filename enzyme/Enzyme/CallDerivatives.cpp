@@ -4955,9 +4955,15 @@ bool AdjointGenerator::handleKnownCallDerivatives(
     }
     auto callval = call.getCalledOperand();
 
+    // The augmented forward pass allocates the shadow of an allocation whose
+    // shadow the reverse pass makes again (a backwards-only shadow that the
+    // forward pass must initialize). That shadow never reaches the tape, so
+    // it is freed here, with the primal, whether or not the primal allocation
+    // is rematerialized: otherwise every augmented call leaks it. A free that
+    // takes further arguments (a registered deallocator such as
+    // ws_free(ptr, workspace)) is called with them.
     for (auto rmat : gutils->backwardsOnlyShadows) {
-      if (gutils->allocationsToBeRematerialized.count(rmat.first) &&
-          rmat.second.frees.count(&call)) {
+      if (rmat.second.frees.count(&call)) {
         bool shouldFree = false;
         if (rmat.second.primalInitialize) {
           if (Mode == DerivativeMode::ReverseModePrimal)
@@ -4970,15 +4976,25 @@ bool AdjointGenerator::handleKnownCallDerivatives(
           auto origfree = call.getArgOperand(0);
           auto tofree = gutils->invertPointerM(origfree, Builder2);
           if (tofree != origfree) {
-            SmallVector<Value *, 2> args = {tofree};
-            CallInst *CI =
-                Builder2.CreateCall(call.getFunctionType(), callval, args);
-            CI->setAttributes(call.getAttributes());
-            // The augmented pass made the shadow it frees here.
-            if (poolAllocationsNeedPairing(*call.getModule()))
-              if (auto alloc = dyn_cast<CallInst>(rmat.first))
-                if (isPoolShadow(gutils, Mode, *alloc))
-                  markPoolAllocation(CI);
+            for (unsigned i = 0; i < gutils->getWidth(); i++) {
+              Value *tofree_i =
+                  gutils->getWidth() == 1
+                      ? tofree
+                      : GradientUtils::extractMeta(Builder2, tofree, i);
+              SmallVector<Value *, 2> args = {tofree_i};
+              for (size_t a = 1; a < call.arg_size(); a++)
+                args.push_back(
+                    gutils->getNewFromOriginal(call.getArgOperand(a)));
+              CallInst *CI =
+                  Builder2.CreateCall(call.getFunctionType(), callval, args);
+              CI->setAttributes(call.getAttributes());
+              CI->setCallingConv(call.getCallingConv());
+              // The augmented pass made the shadow it frees here.
+              if (poolAllocationsNeedPairing(*call.getModule()))
+                if (auto alloc = dyn_cast<CallInst>(rmat.first))
+                  if (isPoolShadow(gutils, Mode, *alloc))
+                    markPoolAllocation(CI);
+            }
           }
         }
         break;

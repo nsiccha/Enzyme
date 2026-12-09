@@ -3269,6 +3269,12 @@ Function *getOrInsertCheckedFree(Module &M, CallInst *call, Type *Ty,
   auto callname = getFuncNameFromCall(call);
   if (callname != "free")
     name += "_" + callname.str();
+  // A function registered as "free" (enzyme_math, or the deallocator of an
+  // __enzyme_allocation_like registration) gets its own helper: the helper
+  // calls the function it was made for, which is not the C library's free.
+  if (auto Callee = getFunctionFromCall(call))
+    if (Callee->getName() != callname)
+      name += "_" + Callee->getName().str();
 
   SmallVector<Type *, 3> types;
   types.push_back(Ty);

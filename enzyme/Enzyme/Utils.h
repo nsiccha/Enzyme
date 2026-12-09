@@ -1868,7 +1868,7 @@ static inline std::vector<ssize_t> getDeallocationIndicesFromCall(T *op) {
   auto AttrList =
       op->getAttributes().getAttributes(llvm::AttributeList::FunctionIndex);
   if (AttrList.hasAttribute("enzyme_deallocator"))
-    res = AttrList.getAttribute("enzyme_deaellocator").getValueAsString();
+    res = AttrList.getAttribute("enzyme_deallocator").getValueAsString();
 
   if (auto called = getFunctionFromCall(op)) {
     if (called->hasFnAttribute("enzyme_deallocator"))

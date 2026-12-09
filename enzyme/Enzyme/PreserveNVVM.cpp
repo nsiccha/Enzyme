@@ -232,6 +232,154 @@ static void handleFunctionLike(bool Begin, Value *Target,
   preserveLinkage(Begin, *F);
 }
 
+// The deallocator registered with an __enzyme_allocation_like allocator frees
+// what that allocator returns, and the program may call it too. Enzyme must
+// then treat the call as a free (keep, defer or rematerialize it, and free the
+// shadow with it) rather than as an unknown call. Enzyme reads the pointer a
+// free releases from its first argument, so a deallocator that takes the
+// pointer first is registered as "free" itself. One that takes it elsewhere
+// gets a forwarding function that takes it first, registered as "free", and
+// the module's direct calls to the deallocator call that function instead.
+// DeallocInds is the registration's index string: the entry -1 is the freed
+// pointer, the others are allocator arguments. Returns whether the module
+// changed.
+static bool registerDeallocatorAsFree(bool Begin, Function *Dealloc,
+                                      StringRef DeallocInds) {
+  SmallVector<StringRef, 4> Inds;
+  DeallocInds.split(Inds, ",");
+  ssize_t PtrPos = -1;
+  for (size_t i = 0; i < Inds.size(); i++) {
+    ssize_t Ind;
+    if (Inds[i].trim().getAsInteger(10, Ind))
+      return false;
+    if (Ind == -1) {
+      if (PtrPos != -1)
+        return false;
+      PtrPos = i;
+    }
+  }
+  FunctionType *DeallocTy = Dealloc->getFunctionType();
+  if (PtrPos == -1 || DeallocTy->isVarArg() ||
+      DeallocTy->getNumParams() != Inds.size() ||
+      !DeallocTy->getParamType(PtrPos)->isPointerTy())
+    return false;
+
+  Attribute Existing = Dealloc->getFnAttribute("enzyme_math");
+  if (Existing.isValid()) {
+    if (Existing.getValueAsString() != "free")
+      errs() << "warning: the deallocator '" << Dealloc->getName()
+             << "' of an __enzyme_allocation_like registration is registered "
+                "as '"
+             << Existing.getValueAsString()
+             << "', so Enzyme does not treat a call to it as a free\n";
+    else if (PtrPos != 0)
+      errs() << "warning: '" << Dealloc->getName()
+             << "' is registered as 'free', which takes the freed pointer as "
+                "its first argument, but its __enzyme_allocation_like "
+                "registration passes the pointer as argument "
+             << PtrPos << "\n";
+    return false;
+  }
+
+  if (PtrPos == 0) {
+    Dealloc->addFnAttr("enzyme_math", "free");
+    preserveLinkage(Begin, *Dealloc);
+    return true;
+  }
+
+  // The module's direct calls, also through a pointer cast of the
+  // deallocator (typed pointers), call the forwarding function with the
+  // pointer first. A module that does not call the deallocator itself, whose
+  // blocks only Enzyme frees, is left as it is.
+  std::string ShimName = (Dealloc->getName() + ".enzyme_free").str();
+  SmallVector<CallBase *, 4> Calls;
+  SmallVector<Value *, 4> Todo = {Dealloc};
+  SmallPtrSet<Value *, 4> Seen;
+  while (!Todo.empty()) {
+    Value *V = Todo.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    for (User *U : V->users()) {
+      if (auto CE = dyn_cast<ConstantExpr>(U)) {
+        if (CE->isCast())
+          Todo.push_back(CE);
+        continue;
+      }
+      auto CB = dyn_cast<CallBase>(U);
+      if (CB && CB->getCalledOperand() == V &&
+          CB->arg_size() == DeallocTy->getNumParams() &&
+          CB->getFunction()->getName() != ShimName)
+        Calls.push_back(CB);
+    }
+  }
+  if (Calls.empty())
+    return false;
+
+  Module &M = *Dealloc->getParent();
+  Function *Shim = M.getFunction(ShimName);
+  if (!Shim) {
+    SmallVector<Type *, 4> Params = {DeallocTy->getParamType(PtrPos)};
+    for (unsigned i = 0; i < DeallocTy->getNumParams(); i++)
+      if (i != (unsigned)PtrPos)
+        Params.push_back(DeallocTy->getParamType(i));
+    auto ShimTy = FunctionType::get(DeallocTy->getReturnType(), Params, false);
+    Shim = Function::Create(ShimTy, Function::InternalLinkage, ShimName, &M);
+    Shim->addFnAttr(Attribute::AlwaysInline);
+    if (Dealloc->doesNotThrow())
+      Shim->setDoesNotThrow();
+    BasicBlock *Entry = BasicBlock::Create(M.getContext(), "entry", Shim);
+    IRBuilder<> B(Entry);
+    SmallVector<Value *, 4> Args(DeallocTy->getNumParams());
+    auto AI = Shim->arg_begin();
+    Args[PtrPos] = &*AI++;
+    for (unsigned i = 0; i < DeallocTy->getNumParams(); i++)
+      if (i != (unsigned)PtrPos)
+        Args[i] = &*AI++;
+    CallInst *Fwd = B.CreateCall(DeallocTy, Dealloc, Args);
+    Fwd->setCallingConv(Dealloc->getCallingConv());
+    if (DeallocTy->getReturnType()->isVoidTy())
+      B.CreateRetVoid();
+    else
+      B.CreateRet(Fwd);
+    Shim->addFnAttr("enzyme_math", "free");
+    preserveLinkage(Begin, *Shim);
+  }
+
+  FunctionType *ShimTy = Shim->getFunctionType();
+  for (CallBase *CB : Calls) {
+    IRBuilder<> B(CB);
+    SmallVector<Value *, 4> Args = {CB->getArgOperand(PtrPos)};
+    for (unsigned i = 0; i < CB->arg_size(); i++)
+      if (i != (unsigned)PtrPos)
+        Args.push_back(CB->getArgOperand(i));
+    bool Castable = true;
+    for (unsigned i = 0; i < Args.size(); i++) {
+      Type *T = ShimTy->getParamType(i);
+      if (Args[i]->getType() == T)
+        continue;
+      if (Args[i]->getType()->isPointerTy() && T->isPointerTy())
+        Args[i] = B.CreatePointerCast(Args[i], T);
+      else
+        Castable = false;
+    }
+    if (!Castable ||
+        (!CB->use_empty() && CB->getType() != ShimTy->getReturnType()))
+      continue;
+    CallBase *New;
+    if (auto II = dyn_cast<InvokeInst>(CB))
+      New = B.CreateInvoke(ShimTy, Shim, II->getNormalDest(),
+                           II->getUnwindDest(), Args);
+    else
+      New = B.CreateCall(ShimTy, Shim, Args);
+    New->setDebugLoc(CB->getDebugLoc());
+    New->takeName(CB);
+    if (!CB->use_empty())
+      CB->replaceAllUsesWith(New);
+    CB->eraseFromParent();
+  }
+  return true;
+}
+
 // Return true if the module has a triple indicating an nvptx target, false
 // otherwise.
 bool isTargetNVPTX(llvm::Module &M) {
@@ -1023,6 +1171,7 @@ bool preserveNVVM(bool Begin, Module &M,
               llvm::MDTuple::get(F->getContext(),
                                  {llvm::ValueAsMetadata::get(F)}));
           changed |= preserveLinkage(Begin, *F);
+          changed |= registerDeallocatorAsFree(Begin, F, deallocIndStr);
         } else {
           llvm::errs() << "Free fn of __enzyme_allocation_like must be a "
                           "function"

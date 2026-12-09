@@ -447,6 +447,14 @@ struct CacheAnalysis {
         F->getCallingConv() != call->getCallingConv() ||
         F->arg_size() != call->arg_size() || hasSretLikeArgument(call))
       return false;
+    // An allocation or a free, the program's own allocator and deallocator
+    // registered with __enzyme_allocation_like or as "free" included, writes
+    // the allocator's state, which may be the very enzyme_const memory read
+    // before it (the caller's workspace). Enzyme does not differentiate its
+    // body, and type analysis of that body may fail: a free list keeps the
+    // size class and the list link of a block in one word.
+    if (isAllocationCall(call, TLI) || isDeallocationCall(call, TLI))
+      return false;
     for (auto &arg : F->args())
       if (arg.hasByValAttr())
         return false;

@@ -204,7 +204,10 @@ static bool fixedStoreSize(const DataLayout &DL, Type *T, uint64_t &Size) {
 /// A differentiation request takes the primal's address, but does not add an
 /// unseen caller to a copy specialized for a different request. Requests inside
 /// the analyzed body are rejected by visitCall; requests elsewhere keep calling
-/// the original function. All other address escapes remain conservative.
+/// the original function. A constant that nothing uses takes no address at run
+/// time: the initializer of a registration global that preserve-nvvm erased,
+/// such as __enzyme_register_gradient, stays in the context and among the
+/// function's uses. All other address escapes remain conservative.
 static bool hasNonDerivativeAddressUse(const Function &F) {
   SmallVector<const Value *, 8> Todo{&F};
   SmallPtrSet<const Value *, 8> Seen;
@@ -214,6 +217,9 @@ static bool hasNonDerivativeAddressUse(const Function &F) {
       continue;
     for (const Use &U : V->uses()) {
       const User *User = U.getUser();
+      if (auto *C = dyn_cast<Constant>(User))
+        if (!isa<GlobalValue>(C) && !C->isConstantUsed())
+          continue;
       if (auto *CE = dyn_cast<ConstantExpr>(User)) {
         if (CE->getOpcode() == Instruction::BitCast ||
             CE->getOpcode() == Instruction::AddrSpaceCast) {
@@ -270,13 +276,21 @@ class ConstantPlaceAnalysis {
   SmallPtrSet<const Argument *, 8> CarryingFormals;
   SmallPtrSet<const Function *, 8> CarryingReturns;
 
+  /// The bodies run for a call that Enzyme serves by a custom rule: the
+  /// called function, its augmented forward pass and its reverse pass
+  /// (followRule). What they return reaches code that is not seen.
+  SmallPtrSet<const Function *, 8> RuleBodies;
+
   bool Changed = false;
-  /// The functions hold something the analysis does not model at all.
-  bool Unsupported = false;
-  /// Data other than integers is written through a pointer that may refer to
-  /// constant data. Such a write is not differentiated under enzyme_const, so
-  /// nothing is marked rather than hide it.
-  bool ConstantWritten = false;
+  /// Functions that request a derivative. In differentiated code
+  /// (differentiated()) such a request is rewritten by the pass that called
+  /// us, in an order this analysis does not know, so nothing is followed.
+  SmallPtrSet<const Function *, 4> Requesting;
+  /// Functions that write data other than integers through a pointer that may
+  /// refer to constant data. Such a write in differentiated code is not
+  /// differentiated under enzyme_const, so nothing is marked rather than hide
+  /// it.
+  SmallPtrSet<const Function *, 4> ConstantWriters;
 
   std::map<Place, bool> Proven;
 
@@ -311,10 +325,14 @@ public:
       escapeCrowded();
       copyContents();
       escapeContents();
-      if (Unsupported)
-        return false;
       if (!Changed)
         break;
+    }
+    bool ConstantWritten = false;
+    for (Function *F : differentiated()) {
+      if (Requesting.count(F))
+        return false;
+      ConstantWritten |= ConstantWriters.count(F) != 0;
     }
     if (Prove && !ConstantWritten)
       prove();
@@ -322,6 +340,27 @@ public:
   }
 
   ArrayRef<Function *> functions() const { return Functions; }
+
+  /// The followed functions whose bodies Enzyme differentiates: those reached
+  /// from Root through calls followed into the callee. The bodies of a custom
+  /// rule, and what only they call, run as written, so nothing in them is
+  /// marked or copied.
+  SmallPtrSet<Function *, 16> differentiated() {
+    SmallPtrSet<Function *, 16> Seen{&Root};
+    SmallVector<Function *, 16> Todo{&Root};
+    while (!Todo.empty())
+      for (Instruction &I : instructions(*Todo.pop_back_val())) {
+        auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB || isa<IntrinsicInst>(CB) || CB->hasOperandBundles())
+          continue;
+        auto *Callee =
+            dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+        if (Callee && Reachable.count(Callee) && followed(*CB, Callee) &&
+            Seen.insert(Callee).second)
+          Todo.push_back(Callee);
+      }
+    return Seen;
+  }
 
   /// Whether \p Arg may refer to data of a constant argument of Root.
   bool constantData(const Argument &Arg) {
@@ -381,31 +420,148 @@ private:
 
   /// Whether a call to \p F is followed into its body.
   bool followed(const CallBase &CB, Function *F) {
-    if (!F || F->isDeclaration() || F->isVarArg() ||
-        F->arg_size() != CB.arg_size())
-      return false;
-    if (F->getFunctionType() != CB.getFunctionType())
-      return false;
     // A function with a custom derivative is not differentiated through its
-    // body, and one marked inactive is not differentiated at all.
-    if (hasCustomRuleMetadata(F) || F->hasFnAttribute("enzyme_inactive"))
+    // body (followRule), and one marked inactive is not differentiated at all.
+    if (!F || hasCustomRuleMetadata(F) || F->hasFnAttribute("enzyme_inactive"))
       return false;
-    // Nor is a library function Enzyme knows by name, which a copy under
-    // another name would no longer be.
-    StringRef Name = F->getName();
+    return knownBody(CB, *F);
+  }
+
+  /// Whether the call runs the body of \p F with the call's own arguments.
+  bool knownBody(const CallBase &CB, Function &F) {
+    if (F.isDeclaration() || F.isVarArg() || F.arg_size() != CB.arg_size())
+      return false;
+    if (F.getFunctionType() != CB.getFunctionType())
+      return false;
+    // A library function Enzyme knows by name is handled by that name, which a
+    // copy under another name would no longer have.
+    StringRef Name = F.getName();
 #if LLVM_VERSION_MAJOR >= 24
-    bool IsLibFunc = GetTLI(*F).getLibFunc(*F) != NotLibFunc;
+    bool IsLibFunc = GetTLI(F).getLibFunc(F) != NotLibFunc;
 #else
     LibFunc Known;
-    bool IsLibFunc = GetTLI(*F).getLibFunc(*F, Known);
+    bool IsLibFunc = GetTLI(F).getLibFunc(F, Known);
 #endif
     if (IsLibFunc || extractBLAS(Name) || startsWith(Name, "MPI_") ||
         startsWith(Name, "PMPI_") || startsWith(Name, "__kmpc"))
       return false;
-    for (Argument &Arg : F->args())
+    for (Argument &Arg : F.args())
       if (Arg.hasInAllocaAttr() || Arg.hasPreallocatedAttr())
         return false;
     return true;
+  }
+
+  /// The function a custom rule of \p F names in \p Kind metadata.
+  static Function *ruleFunction(const Function &F, StringRef Kind) {
+    auto *MD = dyn_cast_or_null<MDTuple>(F.getMetadata(Kind));
+    if (!MD || MD->getNumOperands() != 1)
+      return nullptr;
+    auto *CMD = dyn_cast_or_null<ConstantAsMetadata>(MD->getOperand(0));
+    return CMD ? dyn_cast<Function>(CMD->getValue()->stripPointerCasts())
+               : nullptr;
+  }
+
+  /// A call to \p F, whose reverse-mode custom rule replaces it, runs the
+  /// rule's augmented forward pass and later its reverse pass as written, or
+  /// \p F itself if the call is inactive. All three are followed in place of
+  /// the call. The rule takes each argument of \p F followed by its shadow,
+  /// except an argument of floating-point type, which has none; Enzyme passes
+  /// the primal again for the shadow of a constant argument. The shadow of a
+  /// slot proven to hold constant data is never written, so what the call
+  /// passes for a shadow that a rule reads escapes. Returns false, leaving the
+  /// call unknown, for a rule of another shape.
+  bool followRule(CallBase &CB, Function &F) {
+    if (F.hasFnAttribute("enzyme_inactive") || !knownBody(CB, F))
+      return false;
+    // The derivative of a forward-mode rule takes a shadow for floating-point
+    // arguments too.
+    if (F.getMetadata("enzyme_derivative") ||
+        F.getMetadata("enzyme_splitderivative"))
+      return false;
+    Function *Augment = ruleFunction(F, "enzyme_augment");
+    Function *Gradient = ruleFunction(F, "enzyme_gradient");
+    if (!Augment || !Gradient)
+      return false;
+
+    // Where the rule takes the primal and the shadow of each argument of F,
+    // -1 for no shadow.
+    SmallVector<std::pair<unsigned, int>, 8> Layout;
+    unsigned Params = 0;
+    for (Argument &Arg : F.args()) {
+      Type *T = Arg.getType();
+      if (T->isFPOrFPVectorTy()) {
+        Layout.push_back({Params++, -1});
+        continue;
+      }
+      if (!T->isPointerTy() && !T->isIntegerTy())
+        return false;
+      Layout.push_back({Params, (int)Params + 1});
+      Params += 2;
+    }
+    // The reverse pass takes the differential return and the tape after them.
+    for (Function *G : {Augment, Gradient}) {
+      if (G->isDeclaration() || G->isVarArg() || G->arg_size() < Params ||
+          (G == Augment && G->arg_size() != Params))
+        return false;
+      for (Argument &Arg : F.args()) {
+        auto [Primal, Shadow] = Layout[Arg.getArgNo()];
+        if (G->getArg(Primal)->getType() != Arg.getType() ||
+            (Shadow >= 0 && G->getArg(Shadow)->getType() != Arg.getType()))
+          return false;
+      }
+    }
+
+    for (Function *G : {&F, Augment, Gradient}) {
+      reach(*G);
+      if (RuleBodies.insert(G).second)
+        Changed = true;
+    }
+    for (Argument &Arg : F.args())
+      pass(CB.getArgOperand(Arg.getArgNo()), Arg);
+    SmallVector<bool, 16> IsPrimal(Params, false);
+    for (auto &Taken : Layout)
+      IsPrimal[Taken.first] = true;
+    for (Function *G : {Augment, Gradient}) {
+      // A shadow, the differential return and the tape are not followed.
+      for (Argument &Formal : G->args())
+        if (Formal.getArgNo() >= Params || !IsPrimal[Formal.getArgNo()])
+          unknownFormal(Formal);
+      for (Argument &Arg : F.args()) {
+        Value *Actual = CB.getArgOperand(Arg.getArgNo());
+        auto [Primal, Shadow] = Layout[Arg.getArgNo()];
+        pass(Actual, *G->getArg(Primal));
+        if (Shadow >= 0 && !G->getArg(Shadow)->use_empty() &&
+            Actual->getType()->isPointerTy())
+          escape(get(Actual));
+      }
+    }
+    // The primal result comes out of the augmented forward pass.
+    if (CB.getType()->isPointerTy())
+      setUnknown(CB);
+    return true;
+  }
+
+  /// \p Actual is passed for \p Formal.
+  void pass(Value *Actual, Argument &Formal) {
+    if (!Formal.getType()->isPointerTy()) {
+      // Aggregates and vectors are not followed.
+      if (mayCarryPointer(Actual) && CarryingFormals.insert(&Formal).second)
+        Changed = true;
+      return;
+    }
+    PointsTo From = get(Actual);
+    update(Values[&Formal], From);
+  }
+
+  /// \p Formal receives what the analysis does not see.
+  void unknownFormal(Argument &Formal) {
+    if (!Formal.getType()->isPointerTy()) {
+      if (CarryingFormals.insert(&Formal).second)
+        Changed = true;
+    } else if (!Values[&Formal].Unknown) {
+      Values[&Formal].Unknown = true;
+      Changed = true;
+    }
   }
 
   const PointsTo &get(const Value *V) {
@@ -698,8 +854,8 @@ private:
         Function *F = I.getFunction();
         update(Returns[F], From);
         // The caller of the differentiated function, or a caller that is not
-        // seen, receives the pointer.
-        if (F == &Root || hasNonDerivativeAddressUse(*F))
+        // seen, receives the pointer; so does Enzyme, from a custom rule.
+        if (F == &Root || hasNonDerivativeAddressUse(*F) || RuleBodies.count(F))
           escape(From);
       }
       return;
@@ -750,14 +906,14 @@ private:
       if (Ptr.Unknown || Ptr.Const)
         escape(Held);
       if (Ptr.Const)
-        ConstantWritten = true;
+        ConstantWriters.insert(SI.getFunction());
       for (Place Pl : Ptr.Places)
         update(Objects[Pl.Object].Pointers[Pl.Offset], Held);
       return;
     }
     bool Integer = T->isIntegerTy();
     if (Ptr.Const && !Integer)
-      ConstantWritten = true;
+      ConstantWriters.insert(SI.getFunction());
     bool Plain = Integer && !mayCarryPointer(V);
     for (Place Pl : Ptr.Places) {
       Object &O = Objects[Pl.Object];
@@ -797,7 +953,7 @@ private:
     if (auto *C = dyn_cast<ConstantInt>(MT.getLength()))
       Length = C->getZExtValue();
     if (Target.Const)
-      ConstantWritten = true;
+      ConstantWriters.insert(MT.getFunction());
     bool SeenTarget =
         !Target.Unknown && !Target.Const && Length != UnknownLength;
     bool SeenSource =
@@ -835,7 +991,7 @@ private:
       return unknownUse(MS);
     PointsTo Target = get(MS.getRawDest());
     if (Target.Const)
-      ConstantWritten = true;
+      ConstantWriters.insert(MS.getFunction());
     // Zero bytes are null pointers and zero integers.
     if (auto *C = dyn_cast<ConstantInt>(MS.getValue()))
       if (C->isZero())
@@ -887,10 +1043,11 @@ private:
     if (Callee) {
       StringRef Name = Callee->getName();
       // A derivative requested inside the differentiated code is rewritten by
-      // the pass that called us, in an order this analysis does not know.
+      // the pass that called us, in an order this analysis does not know (run).
+      // Code that runs as written only hands the derivative its arguments.
       if (Name.contains("__enzyme_")) {
-        Unsupported = true;
-        return;
+        Requesting.insert(CB.getFunction());
+        return unknownUse(CB);
       }
       TargetLibraryInfo &TLI =
           const_cast<TargetLibraryInfo &>(GetTLI(*CB.getFunction()));
@@ -899,38 +1056,29 @@ private:
         return;
       }
       // Releasing an allocation neither reads nor publishes its contents.
-      if (isDeallocationFunction(Name, TLI))
+      // That includes a function registered as a free (enzyme_math, or the
+      // deallocator of an __enzyme_allocation_like registration), whatever
+      // its own body does with the block or the allocator's state.
+      if (isDeallocationFunction(getFuncNameFromCall(&CB), TLI))
         return;
     }
+
+    if (Callee && !CB.hasOperandBundles() && hasCustomRuleMetadata(Callee) &&
+        followRule(CB, *Callee))
+      return;
 
     if (CB.hasOperandBundles() || !followed(CB, Callee)) {
       // Another call may still be followed into this function, and this one
       // hands it arguments that are not recorded.
       if (Callee && !Callee->isDeclaration())
-        for (Argument &Arg : Callee->args()) {
-          if (!Arg.getType()->isPointerTy()) {
-            if (CarryingFormals.insert(&Arg).second)
-              Changed = true;
-          } else if (!Values[&Arg].Unknown) {
-            Values[&Arg].Unknown = true;
-            Changed = true;
-          }
-        }
+        for (Argument &Arg : Callee->args())
+          unknownFormal(Arg);
       return unknownUse(CB);
     }
 
     reach(*Callee);
-    for (Argument &Arg : Callee->args()) {
-      Value *Actual = CB.getArgOperand(Arg.getArgNo());
-      if (!Arg.getType()->isPointerTy()) {
-        // Aggregates and vectors are not followed.
-        if (mayCarryPointer(Actual) && CarryingFormals.insert(&Arg).second)
-          Changed = true;
-        continue;
-      }
-      PointsTo From = get(Actual);
-      update(Values[&Arg], From);
-    }
+    for (Argument &Arg : Callee->args())
+      pass(CB.getArgOperand(Arg.getArgNo()), Arg);
     if (CB.getType()->isPointerTy()) {
       PointsTo From = Returns[Callee];
       update(Values[&CB], From);
@@ -1252,15 +1400,23 @@ Function *specializeConstantPlaces(
   ConstantPlaceAnalysis Analysis(Root, GetTLI);
   if (!Analysis.run(ArgActivity, Prove))
     return nullptr;
+  // Only these are marked and copied (differentiated()).
+  SmallVector<Function *, 16> Differentiated;
+  {
+    auto Set = Analysis.differentiated();
+    for (Function *F : Analysis.functions())
+      if (Set.count(F))
+        Differentiated.push_back(F);
+  }
 
-  for (Function *F : Analysis.functions())
+  for (Function *F : Differentiated)
     for (Argument &Arg : F->args())
       if (Analysis.constantData(Arg))
         ConstantData.insert(&Arg);
 
   SmallVector<Instruction *, 16> Loads, Stores;
   SmallPtrSet<Function *, 8> Needed;
-  for (Function *F : Analysis.functions())
+  for (Function *F : Differentiated)
     for (Instruction &I : instructions(*F)) {
       if (auto *LI = dyn_cast<LoadInst>(&I)) {
         if (LI->getType()->isPointerTy() &&
@@ -1298,7 +1454,7 @@ Function *specializeConstantPlaces(
               : nullptr;
   };
   DenseMap<Function *, SmallVector<Function *, 2>> CallersOf;
-  for (Function *F : Analysis.functions())
+  for (Function *F : Differentiated)
     for (Instruction &I : instructions(*F))
       if (Function *Called = Callee(I))
         CallersOf[Called].push_back(F);
@@ -1316,7 +1472,7 @@ Function *specializeConstantPlaces(
 
   DenseMap<Function *, Function *> CopyOf;
   DenseMap<Function *, std::unique_ptr<ValueToValueMapTy>> Maps;
-  for (Function *F : Analysis.functions()) {
+  for (Function *F : Differentiated) {
     if (!Needed.count(F))
       continue;
     auto Map = std::make_unique<ValueToValueMapTy>();
