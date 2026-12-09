@@ -185,6 +185,9 @@ private:
   }
 
 public:
+  /// The largest offset this tree keeps facts at besides its smallest ones
+  int offsetLimit() const { return maxOffset; }
+
   bool ensureKnownOffset(int64_t offset) {
     offset = std::min<int64_t>(offset, std::numeric_limits<int>::max());
     if (offset <= maxOffset)

@@ -2800,6 +2800,60 @@ void TypeAnalyzer::visitGetElementPtrInst(GetElementPtrInst &gep) {
   visitGEPOperator(*cast<GEPOperator>(&gep));
 }
 
+/// How many bytes behind a GEP's result its uses read or write, when every use
+/// is a load or a store through it, or a memory intrinsic of constant length
+/// on it, directly or through pointer casts; -1 when a use may reach further,
+/// as a call, a phi or another GEP can. The GEP then needs only that much of
+/// its base object's layout.
+static int accessedExtent(const GEPOperator &gep, const DataLayout &DL) {
+  auto inst = dyn_cast<GetElementPtrInst>(&gep);
+  if (!inst)
+    return -1;
+  uint64_t extent = 0;
+  unsigned casts = 0;
+  SmallVector<const Instruction *, 2> todo = {inst};
+  while (!todo.empty()) {
+    auto cur = todo.pop_back_val();
+    for (const Use &U : cur->uses()) {
+      auto user = U.getUser();
+      uint64_t size;
+      if (auto LI = dyn_cast<LoadInst>(user)) {
+        size = (DL.getTypeSizeInBits(LI->getType()) + 7) / 8;
+      } else if (auto SI = dyn_cast<StoreInst>(user)) {
+        if (U.getOperandNo() != SI->getPointerOperandIndex())
+          return -1;
+        size =
+            (DL.getTypeSizeInBits(SI->getValueOperand()->getType()) + 7) / 8;
+      } else if (auto MI = dyn_cast<MemIntrinsic>(user)) {
+        auto len = dyn_cast<ConstantInt>(MI->getLength());
+        if (!len)
+          return -1;
+        size = len->getLimitedValue();
+      } else if (isa<BitCastInst>(user) || isa<AddrSpaceCastInst>(user)) {
+        if (!user->getType()->isPointerTy() || ++casts > 8)
+          return -1;
+        todo.push_back(cast<Instruction>(user));
+        continue;
+      } else {
+        return -1;
+      }
+      extent = std::max(extent, size);
+    }
+  }
+  if (extent == 0 || extent > (uint64_t)std::numeric_limits<int>::max())
+    return -1;
+  return (int)extent;
+}
+
+/// The smaller of two byte bounds, where -1 means unbounded
+static int smallerSize(int a, int b) {
+  if (a == -1)
+    return b;
+  if (b == -1)
+    return a;
+  return std::min(a, b);
+}
+
 void TypeAnalyzer::visitGEPOperator(GEPOperator &gep) {
   auto inst = dyn_cast<Instruction>(&gep);
   if (isa<UndefValue>(gep.getPointerOperand())) {
@@ -3028,13 +3082,24 @@ void TypeAnalyzer::visitGEPOperator(GEPOperator &gep) {
 
   TypeTree gepData0;
   TypeTree pointerData0;
+  // A GEP takes the layout of its base object from its offset on. Within the
+  // inference budget (MaxTypeOffset) that is a bounded copy. A layout the
+  // frontend states past the budget (ensureKnownOffset) is copied whole: a
+  // large Julia tuple passed by value and stored field by field into a stack
+  // slot gave each of its thousands of field GEPs the rest of the tuple's
+  // layout, and analysing one function took tens of gigabytes. There, the GEP
+  // takes only the bytes its uses reach (accessedExtent).
+  int extent = -1;
+  if ((direction & DOWN) && pointerAnalysis.offsetLimit() > MaxTypeOffset)
+    extent = accessedExtent(gep, DL);
   if (knownOffsets && (direction & DOWN)) {
     if (offsets.size() == 1) {
       int off = offsets[0].second;
       int maxSize = -1;
       if (offsets[0].first && gep.getNumIndices() > 1)
         maxSize = DL.getTypeAllocSizeInBits(gep.getResultElementType()) / 8;
-      pointerData0 = pointerAnalysis.Data0InRange(off, maxSize);
+      pointerData0 =
+          pointerAnalysis.Data0InRange(off, smallerSize(maxSize, extent));
     } else
       pointerData0 = pointerAnalysis.Data0();
   }
@@ -3059,9 +3124,9 @@ void TypeAnalyzer::visitGEPOperator(GEPOperator &gep) {
     }
 
     if (direction & DOWN) {
-      auto shft =
-          pointerData0.ShiftIndices(DL, /*init offset*/ off,
-                                    /*max size*/ maxSize, /*newoffset*/ 0);
+      auto shft = pointerData0.ShiftIndices(
+          DL, /*init offset*/ off,
+          /*max size*/ smallerSize(maxSize, extent), /*newoffset*/ 0);
       if (seenIdx)
         downTree &= shft;
       else
