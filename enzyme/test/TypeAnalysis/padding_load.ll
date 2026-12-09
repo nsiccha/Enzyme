@@ -113,8 +113,10 @@ entry:
 
 ; An int32_t and the four bytes of padding after it in {int32_t, int64_t},
 ; read as one i64 or as <2 x i32>, as SROA and the SLP vectorizer read them
-; when they split a copy of the record. The int keeps its type and the
-; padding is typed Anything.
+; when they split a copy of the record. The int keeps its type, the padding
+; is typed Anything, and a phi that merges the lane with the constant -1 and
+; 0, which may be anything, keeps both: joined by key, {[-1]:Anything} left
+; the phi with no type.
 define void @lane(i1 %c) {
 entry:
   %tmp = alloca { i32, i64 }, align 8
@@ -135,6 +137,8 @@ join:
 ; LANE: lane
 ; LANE: %w = load i64, ptr %tmp, align 8: {[0]:Integer, [1]:Integer, [2]:Integer, [3]:Integer, [4]:Anything, [5]:Anything, [6]:Anything, [7]:Anything}
 ; LANE: %v = load <2 x i32>, ptr %tmp, align 8: {[0]:Integer, [1]:Integer, [2]:Integer, [3]:Integer, [4]:Anything, [5]:Anything, [6]:Anything, [7]:Anything}
+; LANE: %m = phi i64 [ 4294967295, %entry ], [ %w, %read ]: {[0]:Integer, [1]:Integer, [2]:Integer, [3]:Integer, [4]:Anything, [5]:Anything, [6]:Anything, [7]:Anything}
+; LANE: %n = phi <2 x i32> [ <i32 -1, i32 0>, %entry ], [ %v, %read ]: {[0]:Integer, [1]:Integer, [2]:Integer, [3]:Integer, [4]:Anything, [5]:Anything, [6]:Anything, [7]:Anything}
 
 ; Bytes of the padding that something writes keep the type written there.
 define void @written(float %f) {

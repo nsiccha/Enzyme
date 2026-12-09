@@ -3064,6 +3064,16 @@ static bool mayJoinDistinctJuliaBoxes(PHINode &phi) {
   return first && unknown;
 }
 
+/// The entries of \p T at its outermost level: what is known about each byte
+/// of the value itself, without what it points to.
+static TypeTree OutermostEntries(const TypeTree &T) {
+  TypeTree Result;
+  for (const auto &pair : T.getMapping())
+    if (pair.first.size() == 1)
+      Result.insert(pair.first, pair.second);
+  return Result;
+}
+
 void TypeAnalyzer::visitPHINode(PHINode &phi) {
   if (direction & UP) {
     TypeTree upVal = getAnalysis(&phi);
@@ -3157,6 +3167,7 @@ void TypeAnalyzer::visitPHINode(PHINode &phi) {
 
     TypeTree PhiTypes;
     bool set = false;
+    bool PhiFromAnythingConstant = false;
 
     for (size_t i = 0, size = UniqueValues.size(); i < size; ++i) {
       TypeTree newData = getAnalysis(UniqueValues[i]);
@@ -3246,8 +3257,25 @@ void TypeAnalyzer::visitPHINode(PHINode &phi) {
           }
         }
       }
+      // A constant that may be anything, such as 0, -1 or undef, says nothing
+      // about any byte of the phi. Joined by key, {[-1]:Anything} still
+      // keeps the other value's types where it has a [-1] entry, but drops
+      // them all where it has one entry per byte (an int and its padding
+      // loaded as one i64); join it byte by byte instead, keeping the other
+      // value's outermost entries as a [-1] entry would.
+      bool AnythingConstant =
+          isa<Constant>(UniqueValues[i]) && newData.getMapping().size() == 1 &&
+          newData.getMapping().begin()->first == std::vector<int>({-1}) &&
+          newData[{-1}] == BaseType::Anything;
       if (set) {
-        PhiTypes &= newData;
+        if (AnythingConstant) {
+          PhiTypes = OutermostEntries(PhiTypes);
+        } else if (PhiFromAnythingConstant) {
+          PhiTypes = OutermostEntries(newData);
+        } else {
+          PhiTypes &= newData;
+        }
+        PhiFromAnythingConstant = PhiFromAnythingConstant && AnythingConstant;
         // TODO consider the or of anything (see selectinst)
         // however, this cannot be done yet for risk of turning
         // phi's that add floats into anything
@@ -3255,6 +3283,7 @@ void TypeAnalyzer::visitPHINode(PHINode &phi) {
       } else {
         set = true;
         PhiTypes = newData;
+        PhiFromAnythingConstant = AnythingConstant;
       }
     }
 
