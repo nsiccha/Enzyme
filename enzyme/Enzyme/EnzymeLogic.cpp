@@ -1636,20 +1636,27 @@ struct CacheAnalysis {
   }
 
   // Whether call writes only memory created during it and storage owned by
-  // arguments that are allocations made after callsite, such as Julia's
+  // arguments that are allocations new to callsite, such as Julia's
   // _mapreducedim! filling the result array that reducedim_initarray just
-  // returned. Each such argument must be a fresh allocation the callsite
-  // dominates (getFreshPointerHeaderAllocations) whose fresh field, the one
-  // the callee writes through, is unchanged up to the call. That storage did
-  // not exist when the callsite read its operands. As in
-  // writesToNewOwnedStorage, the callsite must be outside loops. This reads
-  // the callee's body like read-only-or-throw inference
+  // returned. Each such argument must be a fresh allocation
+  // (getFreshPointerHeaderAllocations) whose fresh field, the one the callee
+  // writes through, is unchanged up to the call, and whose storage the
+  // callsite could not read:
+  //  * an allocation a callsite outside loops dominates: the storage did not
+  //    exist when the callsite read its operands (as in
+  //    writesToNewOwnedStorage);
+  //  * or a call to an allocator without a body no use of which can run
+  //    before callsite (allocationUnexposedToCall), such as an array
+  //    allocated where two branches that each hold a callsite join. A
+  //    function with a body that returns a fresh allocation
+  //    (returnsFreshPointerAllocation) may have exposed the storage before
+  //    returning it, so only the first applies to it.
+  // This reads the callee's body like read-only-or-throw inference
   // (DetectReadonlyOrThrowFn), so -enzyme-detect-readthrow=0 disables it too.
   bool writesOnlyStorageOfNewArguments(CallBase *call, CallInst *callsite) {
     if (!EnzymeDetectReadThrow)
       return false;
-    if (OrigLI.getLoopFor(callsite->getParent()))
-      return false;
+    bool callOutsideLoop = !OrigLI.getLoopFor(callsite->getParent());
     auto Callee = call->getCalledFunction();
     if (!Callee || Callee->empty() ||
         Callee->getCallingConv() != call->getCallingConv() ||
@@ -1670,11 +1677,16 @@ struct CacheAnalysis {
       if (!getFreshPointerHeaderAllocations(call->getArgOperand(write.first),
                                             write.second, allocs))
         return false;
-      for (auto alloc : allocs)
-        if (!OrigDT.dominates(callsite, alloc) ||
-            isFreshPointerFieldWrittenBefore(OrigLI, AA, alloc, write.second,
+      for (auto alloc : allocs) {
+        auto allocator = alloc->getCalledFunction();
+        if (!(callOutsideLoop && OrigDT.dominates(callsite, alloc)) &&
+            !(allocator && allocator->empty() &&
+              allocationUnexposedToCall(alloc, callsite)))
+          return false;
+        if (isFreshPointerFieldWrittenBefore(OrigLI, AA, alloc, write.second,
                                              call, writesOnlyItsOwnMemory))
           return false;
+      }
     }
     return true;
   }
