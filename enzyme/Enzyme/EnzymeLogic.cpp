@@ -1655,9 +1655,13 @@ struct CacheAnalysis {
         Callee->getCallingConv() != call->getCallingConv() ||
         hasSretLikeArgument(call))
       return false;
+    // With the analyses of the callee, the query can also show that it writes
+    // an allocation it makes itself, as Base's copyto! does when it fills a new
+    // array through a recursive call to unalias its source.
     ArgumentOwnedWrites writes;
-    if (!getArgumentOwnedStorageWrites(*Callee, TLI, writes,
-                                       argumentOwnedWrites))
+    if (!getArgumentOwnedStorageWrites(
+            *Callee, TLI, writes, argumentOwnedWrites,
+            gutils ? &gutils->Logic.PPC.FAM : nullptr))
       return false;
     for (auto &write : writes) {
       if (write.first >= call->arg_size())

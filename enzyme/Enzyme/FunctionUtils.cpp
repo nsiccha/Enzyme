@@ -3337,6 +3337,48 @@ bool ReadOnlyOrThrowDetector::run(
     return true;
   };
 
+  // Whether the writes of call CI through its sret-like arguments write only
+  // memory writesNewMemory accepts.
+  auto sretLikeWritesAreNew = [&](CallBase *CI) -> bool {
+    for (unsigned i = 0; i < CI->arg_size(); i++) {
+      Value *arg = CI->getArgOperand(i);
+      if (arg->getType()->isPointerTy() && isSretLikeOperand(CI, i) &&
+          !writesNewMemory(getBaseObject(arg)))
+        return false;
+    }
+    return true;
+  };
+
+  // Whether storage owned by the actual argument write.first of call CI, at
+  // offset write.second, is storage F may write: a fresh allocation made in F
+  // whose fresh field is unchanged up to the call, or, in a query, storage
+  // owned by an argument of F, which is recorded.
+  auto ownedWriteIsNew = [&](CallBase *CI,
+                             std::pair<unsigned, int64_t> write) -> bool {
+    if (write.first >= CI->arg_size())
+      return false;
+    Value *actual = CI->getArgOperand(write.first);
+    SmallVector<CallInst *, 2> allocs;
+    if (FAM && getFreshPointerHeaderAllocations(actual, write.second, allocs)) {
+      auto &AA = FAM->getResult<AAManager>(F);
+      auto &LI = FAM->getResult<LoopAnalysis>(F);
+      for (auto alloc : allocs)
+        if (isFreshPointerFieldWrittenBefore(LI, AA, alloc, write.second, CI,
+                                             writesOnlyItsOwnMemory))
+          return false;
+      local = true;
+      return true;
+    }
+    int64_t offset = 0;
+    auto arg = dyn_cast<Argument>(
+        getPointerFieldOwner(actual, offset, F.getParent()->getDataLayout()));
+    if (argOwnedWrites && arg) {
+      recordArgumentOwnedWrite(*argOwnedWrites, arg->getArgNo(),
+                               offset + write.second);
+      return true;
+    }
+    return false;
+  };
   // Whether call CI, to a function that is not read-only-or-throw, still
   // writes no memory that existed before the call to F. An argmemonly call
   // writes only through its pointer arguments not marked read-only (a BLAS
@@ -3399,40 +3441,19 @@ bool ReadOnlyOrThrowDetector::run(
             *Callee, FAM ? FAM->getResult<TargetLibraryAnalysis>(*Callee) : TLI,
             writes, *ownedCache, FAM))
       return false;
-    for (unsigned i = 0; i < CI->arg_size(); i++) {
-      Value *arg = CI->getArgOperand(i);
-      if (arg->getType()->isPointerTy() && isSretLikeOperand(CI, i) &&
-          !writesNewMemory(getBaseObject(arg)))
-        return fail();
-    }
-    const auto &DL = F.getParent()->getDataLayout();
-    for (auto &write : writes) {
-      if (write.first >= CI->arg_size())
-        return fail();
-      Value *actual = CI->getArgOperand(write.first);
-      SmallVector<CallInst *, 2> allocs;
-      if (FAM &&
-          getFreshPointerHeaderAllocations(actual, write.second, allocs)) {
-        auto &AA = FAM->getResult<AAManager>(F);
-        auto &LI = FAM->getResult<LoopAnalysis>(F);
-        for (auto alloc : allocs)
-          if (isFreshPointerFieldWrittenBefore(LI, AA, alloc, write.second, CI,
-                                               writesOnlyItsOwnMemory))
-            return fail();
-        local = true;
-        continue;
-      }
-      int64_t offset = 0;
-      auto arg = dyn_cast<Argument>(getPointerFieldOwner(actual, offset, DL));
-      if (argOwnedWrites && arg) {
-        recordArgumentOwnedWrite(*argOwnedWrites, arg->getArgNo(),
-                                 offset + write.second);
-        continue;
-      }
+    if (!sretLikeWritesAreNew(CI))
       return fail();
-    }
+    for (auto &write : writes)
+      if (!ownedWriteIsNew(CI, write))
+        return fail();
     return true;
   };
+
+  // A recursive call of F in a query writes what F writes (by induction on the
+  // depth of the recursion): memory new to it, and storage owned by its actual
+  // arguments at the offsets recorded for F's own arguments. Such calls are
+  // classified once F's other writes are known, after the loop below.
+  SmallVector<CallBase *, 1> selfCalls;
 
   const auto unreachable = getGuaranteedUnreachable(&F);
   for (auto &BB : F) {
@@ -3578,6 +3599,11 @@ bool ReadOnlyOrThrowDetector::run(
             if (F2 == &F && !argOwnedWrites && !localCandidates &&
                 !argMemoryWrites)
               continue;
+            if (F2 == &F && argOwnedWrites && !localCandidates &&
+                !argMemoryWrites) {
+              selfCalls.push_back(CI);
+              continue;
+            }
             if (isReadOnlyOrThrow(F2))
               continue;
             if (callWritesOnlyNewMemory(CI)) {
@@ -3624,6 +3650,35 @@ bool ReadOnlyOrThrowDetector::run(
                     F.getName(), " to not be marked readonly_or_throw", I);
       }
       return false;
+    }
+  }
+
+  // Each recursive call writes storage owned by its actual arguments at the
+  // offsets recorded so far; one owned by an argument of F records a write,
+  // which the recursive calls make in turn, so this repeats until no write is
+  // added. A fresh allocation the recursive call writes, like Base's copyto!
+  // filling the array it allocates to unalias its source, is memory new to F.
+  if (!selfCalls.empty()) {
+    for (auto CI : selfCalls) {
+      if (!sretLikeWritesAreNew(CI))
+        return false;
+      if (needLocal() && !cannotHoldPointer(CI) && reaches(CI, /*Deep*/ true))
+        local = true;
+    }
+    // An argument a recursive call receives at an offset from one of F's own
+    // could add writes without end; past this many, the query gives up.
+    const size_t maxWrites = 64;
+    for (size_t checked = 0; checked < argOwnedWrites->size();) {
+      size_t known = argOwnedWrites->size();
+      if (known > maxWrites)
+        return false;
+      for (size_t k = checked; k < known; k++) {
+        auto write = (*argOwnedWrites)[k];
+        for (auto CI : selfCalls)
+          if (!ownedWriteIsNew(CI, write))
+            return false;
+      }
+      checked = known;
     }
   }
 
