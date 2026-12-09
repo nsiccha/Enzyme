@@ -2802,6 +2802,30 @@ static inline bool containsOnlyAtMostTopBit(const llvm::Value *V,
   return false;
 }
 
+/// Whether V is a constant that, as the mask of an `and`, clears exactly the
+/// top (sign) bit of every float of type FT it lines up with, as
+/// `x & 0x7FFFFFFFFFFFFFFF` computes fabs of a double held as an integer.
+/// On success vFT, if given, receives FT or the vector of FT V's type spans.
+static inline bool clearsOnlyTopBit(const llvm::Value *V, llvm::Type *FT,
+                                    const llvm::DataLayout &dl,
+                                    llvm::Type **vFT = nullptr) {
+  using namespace llvm;
+  auto C = dyn_cast_or_null<Constant>(V);
+  if (!C || !FT)
+    return false;
+  auto ET = C->getType()->getScalarType();
+  if (!ET->isIntegerTy() ||
+      dl.getTypeSizeInBits(FT) != dl.getTypeSizeInBits(ET))
+    return false;
+  auto VT = dyn_cast<FixedVectorType>(C->getType());
+  auto CI = dyn_cast_or_null<ConstantInt>(VT ? C->getSplatValue() : C);
+  if (!CI || !CI->getValue().isMaxSignedValue())
+    return false;
+  if (vFT)
+    *vFT = VT ? FixedVectorType::get(FT, VT->getNumElements()) : FT;
+  return true;
+}
+
 void addValueToCache(llvm::Value *arg, bool cache_arg, llvm::Type *ty,
                      llvm::SmallVectorImpl<llvm::Value *> &cacheValues,
                      llvm::IRBuilder<> &BuilderZ, const llvm::Twine &name = "");

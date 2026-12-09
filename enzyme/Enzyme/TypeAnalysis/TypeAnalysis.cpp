@@ -4035,14 +4035,21 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
       }
       break;
 
+    case BinaryOperator::And:
     case BinaryOperator::Xor:
       if (direction & UP)
         for (int i = 0; i < 2; ++i) {
           Type *FT = nullptr;
           if (!(FT = Ret.allFloat(origin, dl)))
             continue;
-          // If ^ against 0b10000000000, the result is a float
-          bool validXor = containsOnlyAtMostTopBit(Args[i], FT, dl);
+          // If ^ against 0b10000000000 (negation) or & against 0b01111111111
+          // (fabs) gives a float, the other operand is that float. A float
+          // operand does not make the result of the & one: code masks a
+          // float's bits this way also to use them as an integer, as libm
+          // does to read its exponent.
+          bool validXor = Opcode == BinaryOperator::Xor
+                              ? containsOnlyAtMostTopBit(Args[i], FT, dl)
+                              : clearsOnlyTopBit(Args[i], FT, dl);
           if (validXor) {
             bool Legal = true;
             ((i == 0) ? RHS : LHS)
@@ -4059,7 +4066,9 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
                 llvm::errs() << *fntypeinfo.Function << "\n";
                 dump(ss);
               }
-              ss << "Illegal updateBinop (xor up) Analysis " << *origin << "\n";
+              ss << "Illegal updateBinop ("
+                 << (Opcode == BinaryOperator::Xor ? "xor" : "and")
+                 << " up) Analysis " << *origin << "\n";
               ss << " (i=" << i << ") " << (i == 0 ? "RHS" : "LHS") << " "
                  << ((i == 0) ? RHS : LHS).str() << " FT from ret: " << *FT
                  << "\n";

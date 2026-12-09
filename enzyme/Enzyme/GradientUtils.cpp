@@ -4503,10 +4503,19 @@ BasicBlock *GradientUtils::prepRematerializedLoopEntry(LoopContext &lc) {
                                   /*pointerIntSame*/ true);
                 }
               } else {
-                FT = TR.firstPointer(storeSize, orig_ptr, &I, this,
-                                     /*errifnotfound*/ &NB,
-                                     /*pointerIntSame*/ true)
-                         .isFloat();
+                auto fp = TR.firstPointer(storeSize, orig_ptr, &I, this,
+                                          /*errifnotfound*/ nullptr,
+                                          /*pointerIntSame*/ true);
+                if ((!fp.isKnown() || fp == BaseType::Anything) &&
+                    isa<Constant>(orig_val) &&
+                    cast<Constant>(orig_val)->isNullValue()) {
+                  FT = nullptr;
+                } else {
+                  FT = TR.firstPointer(storeSize, orig_ptr, &I, this,
+                                       /*errifnotfound*/ &NB,
+                                       /*pointerIntSame*/ true)
+                           .isFloat();
+                }
               }
             }
             if (!FT) {
