@@ -9,10 +9,12 @@
 ; static activity, memory reached from a constant argument holds no
 ; differentiable values: activity analysis holds every pointer derived from a
 ; constant argument, or loaded through one, inactive without searching for
-; stores into it. So a later write that stores differentiable data through a
-; differentiable pointer cannot overwrite that memory, and @dot reloads the
-; doubles of %x in its reverse pass instead of caching them. A later write of a
-; constant still makes it cache them.
+; stores into it. So a later write through a differentiable pointer cannot
+; overwrite that memory, whatever it stores (a differentiable value, a
+; constant, a memset or a memcpy, here or in a callee), and @dot reloads the
+; doubles of %x in its reverse pass instead of caching them. A later write
+; through a constant pointer, which may be another constant argument sharing
+; memory with %x, or a volatile one, still makes it cache them.
 
 ; sum(x[i] * w): its derivative with respect to w reads every x[i] again.
 define double @dot(double** %xp, double %w, i64 %n) {
@@ -94,7 +96,7 @@ entry:
   ret double %r
 }
 
-; A later store of a constant into %out, which may overwrite **%xp.
+; A later store of a constant into %out.
 define double @constantstore(double** %xp, double %w, i64 %n, double* %out) {
 entry:
   %r = call double @dot(double** %xp, double %w, i64 %n)
@@ -130,6 +132,62 @@ exit:
   ret double %s.next
 }
 
+; Zeroes n doubles at %out.
+define void @zero(double* %out, i64 %n) {
+entry:
+  %p = bitcast double* %out to i8*
+  %bytes = shl i64 %n, 3
+  call void @llvm.memset.p0i8.i64(i8* %p, i8 0, i64 %bytes, i1 false)
+  ret void
+}
+
+; A later memset of %out.
+define double @memsetafter(double** %xp, double %w, i64 %n, double* %out) {
+entry:
+  %r = call double @dot(double** %xp, double %w, i64 %n)
+  %p = bitcast double* %out to i8*
+  %bytes = shl i64 %n, 3
+  call void @llvm.memset.p0i8.i64(i8* %p, i8 0, i64 %bytes, i1 false)
+  ret double %r
+}
+
+; A later call that zeroes %out with a memset.
+define double @zerocall(double** %xp, double %w, i64 %n, double* %out) {
+entry:
+  %r = call double @dot(double** %xp, double %w, i64 %n)
+  call void @zero(double* %out, i64 %n)
+  ret double %r
+}
+
+; A later memcpy into %out.
+define double @memcpyafter(double** %xp, double %w, i64 %n, double* %out, double* %src) {
+entry:
+  %r = call double @dot(double** %xp, double %w, i64 %n)
+  %p = bitcast double* %out to i8*
+  %q = bitcast double* %src to i8*
+  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %p, i8* %q, i64 8, i1 false)
+  ret double %r
+}
+
+; A later volatile memset of %out.
+define double @volatilememset(double** %xp, double %w, i64 %n, double* %out) {
+entry:
+  %r = call double @dot(double** %xp, double %w, i64 %n)
+  %p = bitcast double* %out to i8*
+  call void @llvm.memset.p0i8.i64(i8* %p, i8 0, i64 8, i1 true)
+  ret double %r
+}
+
+; A later store of a constant through %c, a constant argument that may share
+; memory with **%xp: the caller checks only that constant arguments share no
+; memory with the others.
+define double @constpointerstore(double** %xp, double %w, i64 %n, double* %out, double* %c) {
+entry:
+  %r = call double @dot(double** %xp, double %w, i64 %n)
+  store double 1.000000e+00, double* %c, align 8, !tbaa !6
+  ret double %r
+}
+
 ; A later store of a differentiable value after a call that reads a constant
 ; argument directly.
 define double @directactivestore(double* %x, double %w, i64 %n, double* %out) {
@@ -147,7 +205,7 @@ entry:
   ret double %r
 }
 
-define void @test(double** %xp, double %w, i64 %n, double* %out, double* %dout, double* %x) {
+define void @test(double** %xp, double %w, i64 %n, double* %out, double* %dout, double* %x, double* %src, double* %dsrc, double* %c) {
 entry:
   %r4 = call double (...) @__enzyme_autodiff(double (double*, double, i64, double*)* @directactivestore, metadata !"enzyme_const", double* %x, double %w, i64 %n, metadata !"enzyme_dup", double* %out, double* %dout)
   %r5 = call double (...) @__enzyme_autodiff(double (double*, double, i64, double*)* @directconstantstore, metadata !"enzyme_const", double* %x, double %w, i64 %n, metadata !"enzyme_dup", double* %out, double* %dout)
@@ -157,10 +215,17 @@ entry:
   %r3 = call double (...) @__enzyme_autodiff(double (double**, double, i64, double*)* @constantcall, metadata !"enzyme_const", double** %xp, double %w, i64 %n, metadata !"enzyme_dup", double* %out, double* %dout)
   %r6 = call double (...) @__enzyme_autodiff(double (double**, double, i64, double*)* @activecallpoll, metadata !"enzyme_const", double** %xp, double %w, i64 %n, metadata !"enzyme_dup", double* %out, double* %dout)
   %r7 = call double (...) @__enzyme_autodiff(double (double**, double, i64, double*)* @activestorepoll, metadata !"enzyme_const", double** %xp, double %w, i64 %n, metadata !"enzyme_dup", double* %out, double* %dout)
+  %r8 = call double (...) @__enzyme_autodiff(double (double**, double, i64, double*)* @memsetafter, metadata !"enzyme_const", double** %xp, double %w, i64 %n, metadata !"enzyme_dup", double* %out, double* %dout)
+  %r9 = call double (...) @__enzyme_autodiff(double (double**, double, i64, double*)* @zerocall, metadata !"enzyme_const", double** %xp, double %w, i64 %n, metadata !"enzyme_dup", double* %out, double* %dout)
+  %r10 = call double (...) @__enzyme_autodiff(double (double**, double, i64, double*, double*)* @memcpyafter, metadata !"enzyme_const", double** %xp, double %w, i64 %n, metadata !"enzyme_dup", double* %out, double* %dout, metadata !"enzyme_dup", double* %src, double* %dsrc)
+  %r11 = call double (...) @__enzyme_autodiff(double (double**, double, i64, double*)* @volatilememset, metadata !"enzyme_const", double** %xp, double %w, i64 %n, metadata !"enzyme_dup", double* %out, double* %dout)
+  %r12 = call double (...) @__enzyme_autodiff(double (double**, double, i64, double*, double*)* @constpointerstore, metadata !"enzyme_const", double** %xp, double %w, i64 %n, metadata !"enzyme_dup", double* %out, double* %dout, metadata !"enzyme_const", double* %c)
   ret void
 }
 
 declare double @__enzyme_autodiff(...)
+declare void @llvm.memset.p0i8.i64(i8* nocapture writeonly, i8, i64, i1 immarg)
+declare void @llvm.memcpy.p0i8.p0i8.i64(i8* noalias nocapture writeonly, i8* noalias nocapture readonly, i64, i1 immarg)
 
 @poll = global i8* null
 
@@ -183,12 +248,13 @@ declare double @__enzyme_autodiff(...)
 ; CHECK-LABEL: define internal { double } @diffedotdirect(
 ; CHECK:   %xi_unwrap = load double, double* %xi.ptr_unwrap
 
-; After a later store of a constant it caches every x[i].
+; After a later store of a constant through %out as well (its augmented pass
+; returns nothing, as nothing uses its result).
 ; CHECK-LABEL: define internal { double } @diffedirectconstantstore(
-; CHECK:   %r_augmented = call double* @augmented_dotdirect.1(double* %x, double %w, i64 %n)
-; CHECK-LABEL: define internal double* @augmented_dotdirect.1(
-; CHECK:   %malloccall = tail call noalias nonnull i8* @malloc(
-; CHECK:   store double %xi, double*
+; CHECK:   call void @augmented_dotdirect.1(double* %x, double %w, i64 %n)
+; CHECK-LABEL: define internal void @augmented_dotdirect.1(
+; CHECK-NOT: @malloc
+; CHECK:   ret void
 
 ; The same for doubles read through a pointer loaded from the constant
 ; argument, after a later store and after a later call that stores a
@@ -205,17 +271,15 @@ declare double @__enzyme_autodiff(...)
 ; CHECK:   %r = call fast double @augmented_dot(double** %xp, double %w, i64 %n)
 ; CHECK:   call { double } @diffesetscaled(double* %out, double* %"out'", double %r)
 
-; After a later store or call that writes a constant, every x[i] is cached.
-; The store carries the TBAA tag "double", which may alias x[i]'s; its augmented
-; @dot is keyed by that tag, so the call, which carries none, gets another.
+; After a later store or call that writes a constant through %out, no cache
+; either.
 ; CHECK-LABEL: define internal { double } @diffeconstantstore(
-; CHECK:   %r_augmented = call double* @augmented_dot.3(double** %xp, double %w, i64 %n)
-; CHECK-LABEL: define internal double* @augmented_dot.3(
-; CHECK:   %malloccall = tail call noalias nonnull i8* @malloc(
+; CHECK:   call void @[[DOTVOID:augmented_dot[.0-9]*]](double** %xp, double %w, i64 %n)
+; CHECK: define internal void @[[DOTVOID]](
+; CHECK-NOT: @malloc
+; CHECK:   ret void
 ; CHECK-LABEL: define internal { double } @diffeconstantcall(
-; CHECK:   %r_augmented = call double* @augmented_dot.5(double** %xp, double %w, i64 %n)
-; CHECK-LABEL: define internal double* @augmented_dot.5(
-; CHECK:   %malloccall = tail call noalias nonnull i8* @malloc(
+; CHECK:   call void @[[DOTVOID]](double** %xp, double %w, i64 %n)
 
 ; An atomic load writes nothing, though LLVM counts a monotonic one as a write:
 ; after a later call that polls a safepoint, and after the same poll in this
@@ -224,6 +288,26 @@ declare double @__enzyme_autodiff(...)
 ; CHECK:   %r = call fast double @augmented_dot(double** %xp, double %w, i64 %n)
 ; CHECK-LABEL: define internal { double } @diffeactivestorepoll(
 ; CHECK:   %r = call fast double @augmented_dot(double** %xp, double %w, i64 %n)
+
+; After a later memset of %out, here or in a callee, and after a later memcpy
+; into %out, no cache.
+; CHECK-LABEL: define internal { double } @diffememsetafter(
+; CHECK:   call void @[[DOTVOID]](double** %xp, double %w, i64 %n)
+; CHECK-LABEL: define internal { double } @diffezerocall(
+; CHECK:   call void @[[DOTVOID]](double** %xp, double %w, i64 %n)
+; CHECK-LABEL: define internal { double } @diffememcpyafter(
+; CHECK:   call void @[[DOTVOID]](double** %xp, double %w, i64 %n)
+
+; After a later volatile memset of %out, and after a later store through the
+; constant argument %c, every x[i] is cached.
+; CHECK-LABEL: define internal { double } @diffevolatilememset(
+; CHECK:   %r_augmented = call double* @[[DOTCACHE:augmented_dot[.0-9]*]](double** %xp, double %w, i64 %n)
+; CHECK: define internal double* @[[DOTCACHE]](
+; CHECK:   %malloccall = tail call noalias nonnull i8* @malloc(
+; CHECK-LABEL: define internal { double } @diffeconstpointerstore(
+; CHECK:   %r_augmented = call double* @[[DOTCACHE2:augmented_dot[.0-9]*]](double** %xp, double %w, i64 %n)
+; CHECK: define internal double* @[[DOTCACHE2]](
+; CHECK:   %malloccall = tail call noalias nonnull i8* @malloc(
 
 ; The caching decisions above relied on the caller's check, and the module says
 ; so, so that the caller knows to make it.

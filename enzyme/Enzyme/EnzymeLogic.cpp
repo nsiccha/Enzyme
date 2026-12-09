@@ -320,10 +320,11 @@ writesOnlyUncapturedLocalOrNoaliasArgMemory(Instruction *I,
 // aliasing, and Julia keeps object references only where its garbage
 // collector looks for them, never inside numeric data. Stores of numbers stay
 // Any: Julia may reinterpret floating-point data as integers in place.
-// SubsequentWriteDifferentiable covers writes that store only differentiable
-// floating-point data through differentiable pointers, as activity analysis
-// classifies them under static activity (writesOnlyDifferentiableData). Such a
-// write cannot overwrite memory reached from a constant argument
+// SubsequentWriteDifferentiable covers writes only through differentiable
+// pointers, as activity analysis classifies them under static activity
+// (writesOnlyDifferentiableData), whatever they store: zeros, constants or
+// differentiable data. Such a write cannot overwrite memory reached from a
+// constant argument
 // (isConstantOrigin) when the module carries the flag
 // enzyme_const_args_disjoint: its caller then checks, before each call, that
 // no memory reachable from a constant argument is reachable from the other
@@ -559,11 +560,15 @@ struct CacheAnalysis {
     return false;
   }
 
-  // Whether I, a write that follows a load or a call in this function, stores
-  // only differentiable floating-point data through differentiable pointers
-  // (SubsequentWriteDifferentiable): a store whose value and pointer activity
-  // analysis holds active, or a call that writes such data alone
-  // (calleeStoresOnlyDifferentiableData).
+  // Whether I, a write that follows a load or a call in this function, writes
+  // only through differentiable pointers (SubsequentWriteDifferentiable): a
+  // store, memset, memcpy or memmove whose destination activity analysis
+  // holds active, whatever it writes, or a call that writes that way alone
+  // (calleeStoresOnlyDifferentiableData). A differentiable pointer cannot
+  // reach memory of constant origin, so what the write stores does not
+  // matter: a fill with zeros after a product cannot overwrite the matrix the
+  // product read from a constant argument any more than a store of the
+  // product can.
   std::map<Instruction *, bool> differentiableWrites;
   bool writesOnlyDifferentiableData(Instruction *I) {
     if (!staticActivity())
@@ -579,9 +584,11 @@ struct CacheAnalysis {
       result = true;
     } else if (auto SI = dyn_cast<StoreInst>(I)) {
       result = !SI->isVolatile() &&
-               SI->getValueOperand()->getType()->isFPOrFPVectorTy() &&
-               !gutils->isConstantValue(SI->getValueOperand()) &&
                !gutils->isConstantValue(SI->getPointerOperand());
+    } else if (auto MS = dyn_cast<MemSetInst>(I)) {
+      result = !MS->isVolatile() && !gutils->isConstantValue(MS->getDest());
+    } else if (auto MT = dyn_cast<MemTransferInst>(I)) {
+      result = !MT->isVolatile() && !gutils->isConstantValue(MT->getDest());
     } else if (auto CB = dyn_cast<CallBase>(I)) {
       if (!isa<IntrinsicInst>(CB))
         result = calleeStoresOnlyDifferentiableData(CB);
@@ -589,13 +596,14 @@ struct CacheAnalysis {
     return differentiableWrites[I] = result;
   }
 
-  // Whether every store the callee of call makes outside memory it creates
-  // stores floating-point data through a pointer, both of which the callee's
-  // own activity analysis holds active for the activity of the call's
-  // operands, and the callee calls nothing else that writes memory. Such a call
-  // writes only differentiable data, like finish!(z, y) storing exp.(y) into
-  // z: a pointer the callee's activity analysis holds active derives from an
-  // operand this function's activity analysis holds active.
+  // Whether every store, memset, memcpy or memmove the callee of call makes
+  // outside memory it creates writes through a pointer that the callee's own
+  // activity analysis holds active for the activity of the call's operands,
+  // and the callee calls nothing else that writes memory. Such a call writes
+  // only through differentiable pointers, like finish!(z, y) storing exp.(y)
+  // into z or fill!(z, 0): a pointer the callee's activity analysis holds
+  // active derives from an operand this function's activity analysis holds
+  // active.
   //
   // The callee's type and activity analyses run only for the stores left
   // after its code has been checked for every other way to fail, and only
@@ -622,9 +630,20 @@ struct CacheAnalysis {
         return false;
 
     const auto unreachable = getGuaranteedUnreachable(F);
-    // Stores of floating-point data into memory the callee did not create,
+    // The pointers the callee writes through into memory it did not create,
     // whose activity is checked below.
-    SmallVector<StoreInst *, 4> stores;
+    SmallVector<Value *, 4> written;
+    // A write into memory the callee creates cannot overwrite memory that
+    // existed when it was called.
+    auto writesExistingMemory = [](Value *ptr) {
+      Value *obj = getBaseObject(ptr);
+      if (isa<AllocaInst>(obj))
+        return false;
+      if (auto CB = dyn_cast<CallBase>(obj))
+        if (isNoAlias(CB))
+          return false;
+      return true;
+    };
     for (auto &BB : *F) {
       if (unreachable.count(&BB))
         continue;
@@ -633,18 +652,20 @@ struct CacheAnalysis {
         if (!I.mayWriteToMemory() || isa<FenceInst>(&I) || isa<LoadInst>(&I))
           continue;
         if (auto SI = dyn_cast<StoreInst>(&I)) {
-          // A store into memory the callee creates cannot overwrite memory
-          // that existed when it was called.
-          Value *obj = getBaseObject(SI->getPointerOperand());
-          if (isa<AllocaInst>(obj))
+          if (!writesExistingMemory(SI->getPointerOperand()))
             continue;
-          if (auto CB = dyn_cast<CallBase>(obj))
-            if (isNoAlias(CB))
-              continue;
-          if (SI->isVolatile() ||
-              !SI->getValueOperand()->getType()->isFPOrFPVectorTy())
+          if (SI->isVolatile())
             return false;
-          stores.push_back(SI);
+          written.push_back(SI->getPointerOperand());
+          continue;
+        }
+        if (isa<MemSetInst>(&I) || isa<MemTransferInst>(&I)) {
+          auto MI = cast<MemIntrinsic>(&I);
+          if (!writesExistingMemory(MI->getDest()))
+            continue;
+          if (MI->isVolatile())
+            return false;
+          written.push_back(MI->getDest());
           continue;
         }
         if (auto CB = dyn_cast<CallBase>(&I)) {
@@ -674,11 +695,11 @@ struct CacheAnalysis {
         return false;
       }
     }
-    if (stores.empty())
+    if (written.empty())
       return true;
     // A callee whose derivative is not made from its code (an inactive call
     // or function, a custom derivative or math handler, or custom types) is
-    // not analyzed here either: its stores may overwrite memory of constant
+    // not analyzed here either: its writes may overwrite memory of constant
     // origin, as they may without enzyme_const_args_disjoint.
     if (call->hasFnAttr("enzyme_inactive") ||
         F->hasFnAttribute("enzyme_inactive") ||
@@ -703,9 +724,8 @@ struct CacheAnalysis {
     ActivityAnalyzer calleeActivity(
         gutils->Logic.PPC, gutils->Logic.PPC.getAAResultsFromFunction(F),
         unreachable, TLI, constants, actives, returnActivity);
-    for (auto SI : stores)
-      if (calleeActivity.isConstantValue(calleeTR, SI->getValueOperand()) ||
-          calleeActivity.isConstantValue(calleeTR, SI->getPointerOperand()))
+    for (auto ptr : written)
+      if (calleeActivity.isConstantValue(calleeTR, ptr))
         return false;
     return true;
   }
