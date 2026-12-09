@@ -351,7 +351,18 @@ public:
   /// chooses from, which must then agree.
   ConcreteType declaredPointee(llvm::Value *Ptr);
 
+  /// Type as Anything each integer load that nothing else types and that
+  /// reads only bytes the declared type of a stack object leaves as padding
+  /// (an alloca, a byval argument, or a stack slot that preprocessing moved
+  /// to the heap, marked enzyme_fromstack). Splitting a copy of a record, SROA
+  /// gives such bytes a load of their own, for instance the four bytes
+  /// between the pointer and the int64_t of {double *, int64_t} on wasm32.
+  /// No access types them, and the value moves no derivative. Returns
+  /// whether a type was added.
+  bool considerPaddingLoads();
+
 private:
+  bool paddingLoadsConsidered = false;
   /// What the loads and stores of one pointer declare it to point to, and
   /// the phis, selects and casts that pointer is an operand of.
   struct PointerDeclaration {

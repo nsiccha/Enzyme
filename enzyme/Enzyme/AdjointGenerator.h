@@ -2055,6 +2055,11 @@ public:
         return;
       if (SI.getType()->isPointerTy())
         return;
+      // A value typed Anything, such as a struct's padding bytes, carries no
+      // derivative, so there is nothing to pass back to the operands. The
+      // reverse pass skips a phi of such values the same way.
+      if (TR.query(&SI)[{-1}] == BaseType::Anything)
+        return;
       createSelectInstAdjoint(SI);
       return;
     }

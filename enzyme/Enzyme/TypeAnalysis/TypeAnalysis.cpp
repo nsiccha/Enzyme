@@ -102,6 +102,13 @@ llvm::cl::opt<bool> EnzymeDeclaredPointeeTypes(
     cl::desc("Type a memory copy that nothing else types from the pointee "
              "type its pointers were declared with (pointer TBAA)"));
 
+llvm::cl::opt<bool> EnzymePaddingLoads(
+    "enzyme-padding-loads", cl::init(true), cl::Hidden,
+    cl::desc("Type an integer load that nothing else types as Anything when "
+             "every byte it reads is padding in the declared type of the "
+             "stack object it reads (an alloca, a byval argument, or a stack "
+             "slot moved to the heap)"));
+
 llvm::cl::opt<bool> EnzymeTypeAnalysisRetry(
     "enzyme-type-analysis-retry", cl::init(true), cl::Hidden,
     cl::desc("After a type conflict, analyze again keeping in memory only "
@@ -2095,6 +2102,124 @@ bool TypeAnalyzer::considerDeclaredPointees() {
   return Changed;
 }
 
+/// Whether bytes [Off, Off + Size) of an object of type \p T, which lie
+/// inside it, are all padding in its layout: bytes that no element of a
+/// struct covers, and those of an element past its store size (an x86_fp80
+/// is stored in 10 of its 16 bytes).
+static bool onlyPaddingBytes(Type *T, uint64_t Off, uint64_t Size,
+                             const DataLayout &DL) {
+  if (auto *ST = dyn_cast<StructType>(T)) {
+    if (ST->isOpaque())
+      return false;
+    const StructLayout *SL = DL.getStructLayout(ST);
+    for (unsigned i = 0, e = ST->getNumElements(); i < e; ++i) {
+      Type *ET = ST->getElementType(i);
+      uint64_t Start = SL->getElementOffset(i);
+      uint64_t End = Start + (uint64_t)DL.getTypeAllocSize(ET);
+      uint64_t Lo = std::max(Off, Start);
+      uint64_t Hi = std::min(Off + Size, End);
+      if (Lo < Hi && !onlyPaddingBytes(ET, Lo - Start, Hi - Lo, DL))
+        return false;
+    }
+    return true;
+  }
+  if (auto *AT = dyn_cast<ArrayType>(T)) {
+    Type *ET = AT->getElementType();
+    uint64_t ESize = DL.getTypeAllocSize(ET);
+    if (ESize == 0)
+      return false;
+    for (uint64_t Pos = Off; Pos < Off + Size;) {
+      uint64_t Begin = Pos / ESize * ESize;
+      uint64_t Hi = std::min(Off + Size, Begin + ESize);
+      if (!onlyPaddingBytes(ET, Pos - Begin, Hi - Pos, DL))
+        return false;
+      Pos = Hi;
+    }
+    return true;
+  }
+  return Off >= (uint64_t)DL.getTypeStoreSize(T);
+}
+
+bool TypeAnalyzer::considerPaddingLoads() {
+  // Anything joins with every other type to Anything, so it can only fill in
+  // what every other source of types left unknown, after them: given any
+  // earlier, it would hide the type of data a later access puts there.
+  if (!EnzymePaddingLoads || PHIRecur || Invalid || direction != BOTH ||
+      paddingLoadsConsidered)
+    return false;
+  paddingLoadsConsidered = true;
+
+  auto &DL = fntypeinfo.Function->getParent()->getDataLayout();
+  bool Changed = false;
+
+  for (BasicBlock &BB : *fntypeinfo.Function) {
+    if (notForAnalysis.count(&BB))
+      continue;
+    for (Instruction &I : BB) {
+      auto *Load = dyn_cast<LoadInst>(&I);
+      if (!Load || !Load->getType()->isIntOrIntVectorTy() ||
+          isa<ScalableVectorType>(Load->getType()) ||
+          getAnalysis(Load).isKnown())
+        continue;
+
+      // The object the load reads at a constant offset, and the type it was
+      // declared with. Only a stack object's declaration fixes its layout: a
+      // pointer into the heap or into an argument may point anywhere.
+      int64_t Offset = 0;
+      Value *Base = GetPointerBaseWithConstantOffset(Load->getPointerOperand(),
+                                                     Offset, DL);
+      Type *Declared = nullptr;
+      uint64_t Count = 1;
+      // A stack slot that preprocessing moved to the heap, as it does for a
+      // function differentiated in split mode, records its declared type but
+      // not how many elements it held.
+      bool CountUnknown = false;
+      if (auto *Alloca = dyn_cast<AllocaInst>(Base)) {
+        auto *Len = dyn_cast<ConstantInt>(Alloca->getArraySize());
+        if (!Len)
+          continue;
+        Declared = Alloca->getAllocatedType();
+        Count = Len->getZExtValue();
+      } else if (auto *Arg = dyn_cast<Argument>(Base)) {
+        if (Arg->hasByValAttr())
+          Declared = Arg->getParamByValType();
+      } else if (auto *Call = dyn_cast<CallInst>(Base)) {
+        Declared = fromStackSlotType(hasMetadata(Call, "enzyme_fromstack"));
+        CountUnknown = true;
+      }
+      if (!Declared || !Declared->isSized() || Count == 0)
+        continue;
+      auto DeclaredSize = DL.getTypeAllocSize(Declared);
+      if (DeclaredSize.isScalable())
+        continue;
+      uint64_t ElementSize = DeclaredSize;
+      uint64_t LoadSize = (DL.getTypeSizeInBits(Load->getType()) + 7) / 8;
+      if (Offset < 0 || ElementSize == 0)
+        continue;
+      // Within the object, an access lies in the elements it reaches.
+      if (CountUnknown)
+        Count = ((uint64_t)Offset + LoadSize + ElementSize - 1) / ElementSize;
+      if ((uint64_t)Offset + LoadSize > ElementSize * Count)
+        continue;
+      Type *Object = Count == 1 ? Declared : ArrayType::get(Declared, Count);
+      if (!onlyPaddingBytes(Object, Offset, LoadSize, DL))
+        continue;
+
+      if (EnzymePrintType) {
+        llvm::errs() << "padding load ";
+        if (MST)
+          Load->print(llvm::errs(), *MST);
+        else
+          llvm::errs() << *Load;
+        llvm::errs() << "\n";
+      }
+      updateAnalysis(Load, TypeTree(BaseType::Anything).Only(-1, Load), Load);
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
 void TypeAnalyzer::runPHIHypotheses() {
   if (PHIRecur)
     return;
@@ -2251,8 +2376,10 @@ void TypeAnalyzer::run() {
 
   // Like the hypotheses above, declared pointee types only fill in what every
   // other source of types left unknown, so they come last. They are
-  // considered once: the second run propagates what they added.
-  if (!interprocedural.retryPending && considerDeclaredPointees())
+  // considered once: the second run propagates what they added. Padding
+  // loads come after what declared pointees add has propagated.
+  if (!interprocedural.retryPending &&
+      (considerDeclaredPointees() || considerPaddingLoads()))
     run();
 }
 
