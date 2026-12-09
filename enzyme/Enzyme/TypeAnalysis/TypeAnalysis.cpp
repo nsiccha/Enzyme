@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <optional>
 
 #include <llvm/Config/llvm-config.h>
 
@@ -3112,6 +3113,11 @@ void TypeAnalyzer::visitGEPOperator(GEPOperator &gep) {
     gepData0 = getAnalysis(&gep).Data0();
 
   bool seenIdx = false;
+  // The first of the offsets' trees that does not merge with the ones before
+  // it: two offsets put different types at one place of the pointer operand,
+  // as two boxes of different types in one Julia array of an abstract
+  // element type do.
+  std::optional<TypeTree> upConflict;
 
   for (auto [firstIsZero, off] : offsets) {
     // TODO also allow negative offsets
@@ -3136,17 +3142,31 @@ void TypeAnalyzer::visitGEPOperator(GEPOperator &gep) {
     if (direction & UP) {
       auto shft = gepData0.ShiftIndices(DL, /*init offset*/ 0, /*max size*/ -1,
                                         /*new offset*/ off);
-      if (seenIdx)
-        upTree |= shft;
-      else
+      if (!seenIdx)
         upTree = shft;
+      else if (!upConflict) {
+        TypeTree merged = upTree;
+        bool Legal = true;
+        merged.checkedOrIn(shft, /*PointerIntSame*/ false, Legal);
+        if (Legal)
+          upTree = std::move(merged);
+        else
+          upConflict = std::move(shft);
+      }
     }
     seenIdx = true;
   }
   if (direction & DOWN)
     updateAnalysis(&gep, downTree.Only(-1, inst), &gep);
-  if (direction & UP)
+  if (direction & UP) {
     updateAnalysis(gep.getPointerOperand(), upTree.Only(-1, inst), &gep);
+    // updateAnalysis handles the conflict as any other, where a union here
+    // would abort: an invalid hypothesis, a query that starts again at the
+    // next memory retry step, or at the last step a type analysis error.
+    if (upConflict)
+      updateAnalysis(gep.getPointerOperand(), upConflict->Only(-1, inst),
+                     &gep);
+  }
 }
 
 // Two freshly boxed Julia objects can meet at a control-flow join even when
