@@ -206,12 +206,16 @@ declare double @__enzyme_autodiff(...)
 ; CHECK:   call { double } @diffesetscaled(double* %out, double* %"out'", double %r)
 
 ; After a later store or call that writes a constant, every x[i] is cached.
+; The store carries the TBAA tag "double", which may alias x[i]'s; its augmented
+; @dot is keyed by that tag, so the call, which carries none, gets another.
 ; CHECK-LABEL: define internal { double } @diffeconstantstore(
 ; CHECK:   %r_augmented = call double* @augmented_dot.3(double** %xp, double %w, i64 %n)
 ; CHECK-LABEL: define internal double* @augmented_dot.3(
 ; CHECK:   %malloccall = tail call noalias nonnull i8* @malloc(
 ; CHECK-LABEL: define internal { double } @diffeconstantcall(
-; CHECK:   %r_augmented = call double* @augmented_dot.3(double** %xp, double %w, i64 %n)
+; CHECK:   %r_augmented = call double* @augmented_dot.5(double** %xp, double %w, i64 %n)
+; CHECK-LABEL: define internal double* @augmented_dot.5(
+; CHECK:   %malloccall = tail call noalias nonnull i8* @malloc(
 
 ; An atomic load writes nothing, though LLVM counts a monotonic one as a write:
 ; after a later call that polls a safepoint, and after the same poll in this

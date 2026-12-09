@@ -5,9 +5,10 @@
 ; augmented pass caches what its reverse pass reads from such memory. A store
 ; of a pointer cannot overwrite memory that holds no pointers: here the doubles
 ; that @sumsq reads through a pointer it loads. After a store of a pointer
-; @sumsq reloads them in its reverse pass; after a store of an integer or a
-; double it caches every one of them (Julia may reinterpret doubles as
-; integers).
+; @sumsq reloads them in its reverse pass. So it does after a store of an
+; integer whose TBAA tag ("long") cannot alias theirs ("double"). After a store
+; of a double, or of an integer without a TBAA tag (Julia may reinterpret
+; doubles as integers), it caches every one of them.
 
 define double @sumsq(double** %pp, i64 %n) {
 entry:
@@ -55,11 +56,22 @@ entry:
   ret double %r
 }
 
+; A later store of an integer without a TBAA tag, which may overwrite **%pp.
+define double @untaggedstore(double** %pp, i64 %n, i64* %count) {
+entry:
+  %r = call double @sumsq(double** %pp, i64 %n)
+  %c = load i64, i64* %count, align 8
+  %c1 = add i64 %c, 1
+  store i64 %c1, i64* %count, align 8
+  ret double %r
+}
+
 define void @test(double** %pp, double** %dpp, i64 %n, double** %slot, double* %q, i64* %count, double* %out) {
 entry:
   %r0 = call double (...) @__enzyme_autodiff(double (double**, i64, double**, double*)* @pointerstore, metadata !"enzyme_dup", double** %pp, double** %dpp, i64 %n, metadata !"enzyme_const", double** %slot, metadata !"enzyme_const", double* %q)
   %r1 = call double (...) @__enzyme_autodiff(double (double**, i64, i64*)* @integerstore, metadata !"enzyme_dup", double** %pp, double** %dpp, i64 %n, metadata !"enzyme_const", i64* %count)
   %r2 = call double (...) @__enzyme_autodiff(double (double**, i64, double*)* @floatstore, metadata !"enzyme_dup", double** %pp, double** %dpp, i64 %n, metadata !"enzyme_const", double* %out)
+  %r3 = call double (...) @__enzyme_autodiff(double (double**, i64, i64*)* @untaggedstore, metadata !"enzyme_dup", double** %pp, double** %dpp, i64 %n, metadata !"enzyme_const", i64* %count)
   ret void
 }
 
@@ -94,17 +106,36 @@ declare double @__enzyme_autodiff(...)
 ; CHECK:   %xi.ptr_unwrap = getelementptr inbounds double, double* %p, i64 %"iv'ac.0"
 ; CHECK-NEXT:   %xi_unwrap = load double, double* %xi.ptr_unwrap
 
+; After a store of an integer tagged "long", the tape again holds the pointer
+; and no cache of the doubles, and the reverse pass reloads them.
 ; CHECK: define internal void @diffeintegerstore(
 ; CHECK-NEXT: entry:
 ; CHECK-NEXT:   %r_augmented = call { double*, double* } @augmented_sumsq.1(double** %pp, double** %"pp'", i64 %n)
-
-; After a store of an integer or a double, every double is cached.
 ; CHECK: define internal { double*, double* } @augmented_sumsq.1(double** nocapture readonly %pp, double** nocapture %"pp'", i64 %n)
+; CHECK-NOT: @malloc
+; CHECK:   store double* %p, double** %2
+; CHECK-NOT: @malloc
+; CHECK:   ret { double*, double* }
+; CHECK: define internal void @diffesumsq.2(
+; CHECK:   %p = extractvalue { double*, double* } %tapeArg, 1
+; CHECK:   %xi_unwrap = load double, double* %xi.ptr_unwrap
+
+; After a store of a double, every double is cached.
+; CHECK: define internal void @diffefloatstore(
+; CHECK-NEXT: entry:
+; CHECK-NEXT:   %r_augmented = call { double*, double* } @augmented_sumsq.3(double** %pp, double** %"pp'", i64 %n)
+; CHECK: define internal { double*, double* } @augmented_sumsq.3(double** nocapture readonly %pp, double** nocapture %"pp'", i64 %n)
 ; CHECK:   %malloccall = tail call noalias nonnull i8* @malloc(i64 %mallocsize)
 ; CHECK:   %xi = load double, double* %xi.ptr
 ; CHECK-NEXT:   %3 = getelementptr inbounds double, double* %xi_malloccache, i64 %iv
 ; CHECK-NEXT:   store double %xi, double* %3
 
-; CHECK: define internal void @diffefloatstore(
+; So is every double after a store of an integer without a TBAA tag.
+; CHECK: define internal void @diffeuntaggedstore(
 ; CHECK-NEXT: entry:
-; CHECK-NEXT:   %r_augmented = call { double*, double* } @augmented_sumsq.1(double** %pp, double** %"pp'", i64 %n)
+; CHECK-NEXT:   %r_augmented = call { double*, double* } @augmented_sumsq.5(double** %pp, double** %"pp'", i64 %n)
+; CHECK: define internal { double*, double* } @augmented_sumsq.5(double** nocapture readonly %pp, double** nocapture %"pp'", i64 %n)
+; CHECK:   %malloccall = tail call noalias nonnull i8* @malloc(i64 %mallocsize)
+; CHECK:   %xi = load double, double* %xi.ptr
+; CHECK-NEXT:   %3 = getelementptr inbounds double, double* %xi_malloccache, i64 %iv
+; CHECK-NEXT:   store double %xi, double* %3

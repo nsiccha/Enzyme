@@ -116,6 +116,70 @@ bool getArgumentOwnedStorageWrites(
     ArgumentOwnedWritesCache &cache,
     llvm::FunctionAnalysisManager *FAM = nullptr);
 
+/// Memoized getArgumentMemoryWrites answers for one unchanged module.
+struct ArgumentMemoryWritesCache {
+  /// Finished queries: whether each succeeded, and the arguments it returned.
+  llvm::DenseMap<llvm::Function *,
+                 std::pair<bool, llvm::SmallVector<unsigned, 2>>>
+      results;
+  /// Queries in progress. Meeting one again means recursion, which the query
+  /// answers conservatively.
+  llvm::SmallPtrSet<llvm::Function *, 4> active;
+};
+
+/// Whether F, outside paths that throw, writes only memory that did not exist
+/// before the call (as an enzyme_LocalReadOnlyOrThrow function may) and the
+/// memory of its pointer arguments themselves: memory based on an argument at
+/// any offset, never storage named by a pointer loaded from one. A C or C++
+/// runtime helper that allocates an array, links it into a context object it
+/// receives by reference and returns it has this form, though LLVM gives it no
+/// memory attributes (it stores into the heap blocks it links in, and a
+/// linkonce_odr body gets no inferred attributes at all). The arguments F may
+/// write are returned in args. Freeing memory counts as writing it. Calls F
+/// makes count too: an argmemonly call, a local read-only-or-throw call, and a
+/// call to a function this query accepts, its argument writes mapped onto F.
+bool getArgumentMemoryWrites(llvm::Function &F, llvm::TargetLibraryInfo &TLI,
+                             llvm::SmallVectorImpl<unsigned> &args,
+                             ArgumentMemoryWritesCache &cache);
+
+/// Whether every value F returns, or the pointer at index of the aggregate it
+/// returns (index < 0 for a returned pointer), is null or memory F allocates
+/// in that call: a malloc-like allocation, or such a callee's fresh result, on
+/// every path that returns. Paths that throw do not count. A runtime helper
+/// that allocates an array, links it through a new owner node into a context
+/// it receives and returns it has this form.
+bool returnsFreshAllocation(llvm::Function &F, llvm::TargetLibraryInfo &TLI,
+                            int index);
+
+/// The call that made obj, a base object, if obj is the fresh result of a
+/// callee (returnsFreshAllocation), or extracted from its aggregate result;
+/// null otherwise.
+llvm::CallBase *getFreshResultCall(llvm::Value *obj,
+                                   llvm::TargetLibraryInfo &TLI);
+
+/// Whether no instruction that may run after alloc, an object its function
+/// creates (allocValue: its value, alloc's extracted result for a callee's
+/// fresh aggregate result), and before a later run of before (null: before
+/// the function returns) can put a pointer into it where before (null: the
+/// caller) can read it. Each such instruction writes no memory, only
+/// allocates or frees, writes only objects the function creates, stores a
+/// value that is not loaded from memory and cannot point into alloc, or
+/// stores into memory that before, a load, cannot read by its type-based
+/// access tag; any other call may publish it. reached says whether before may
+/// run after alloc at all; when it cannot, the answer is true. alloc itself is
+/// not checked: for a callee's fresh result, see freshResultStaysUnpublished.
+bool keepsAllocationUnpublished(llvm::Instruction *alloc,
+                                llvm::Value *allocValue,
+                                llvm::Instruction *before,
+                                llvm::TargetLibraryInfo &TLI, bool &reached);
+
+/// Whether obj, a callee's fresh result (getFreshResultCall), is a direct
+/// allocation of that callee which the callee keeps unpublished until it
+/// returns (keepsAllocationUnpublished), such as a runtime helper's new array
+/// that it links into a context only through a new owner node.
+bool freshResultStaysUnpublished(llvm::Value *obj,
+                                 llvm::TargetLibraryInfo &TLI);
+
 class PreProcessCache {
 public:
   PreProcessCache();

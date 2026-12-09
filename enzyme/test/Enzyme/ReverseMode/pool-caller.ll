@@ -4,7 +4,9 @@
 ; `enzyme_pool, pool` takes the memory it owns from that pool, on any target:
 ; the program's own allocation keeps malloc and free, its shadow and the
 ; derivative's cache come from the pool, which the call binds for its length.
-; The module declares the pool's interface, which Enzyme defines.
+; The module declares the pool's interface, which Enzyme defines. The cache
+; holds what the fill loop read from x, which square_sum overwrites at its end
+; (x[0]); its stores into the buffer it allocated cannot overwrite x.
 
 target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128-Fn32"
 target triple = "arm64-apple-macosx14.0.0"
@@ -38,6 +40,7 @@ reduce:
   %jmore = icmp ult i64 %jnext, %n
   br i1 %jmore, label %reduce, label %exit
 exit:
+  store double 0.0, ptr %x
   call void @free(ptr %buf)
   ret double %acc
 }

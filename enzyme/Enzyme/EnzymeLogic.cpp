@@ -79,6 +79,7 @@
 
 #include "llvm/Analysis/BasicAliasAnalysis.h"
 #include "llvm/Analysis/GlobalsModRef.h"
+#include "llvm/Analysis/TypeBasedAliasAnalysis.h"
 
 #include "llvm/Support/AMDGPUMetadata.h"
 #include "llvm/Support/TimeProfiler.h"
@@ -138,17 +139,115 @@ cl::opt<bool> EnzymeAssumeUnknownNoFree(
 LLVMValueRef (*EnzymeFixupReturn)(LLVMBuilderRef, LLVMValueRef) = nullptr;
 }
 
+/// Memoized argumentNotCaptured answers for one unchanged module.
+struct ArgumentCaptureCache {
+  DenseMap<Argument *, bool> results;
+  /// Queries in progress. Meeting one again means recursion, which the query
+  /// answers conservatively.
+  SmallPtrSet<Argument *, 4> active;
+};
+
+static bool notCapturedThroughCalls(Value *V, TargetLibraryInfo &TLI,
+                                    ArgumentCaptureCache *cache);
+
+/// Whether the body of the function owning pointer argument A never captures
+/// it (notCapturedThroughCalls), or A is marked nocapture.
+static bool argumentNotCaptured(Argument *A, TargetLibraryInfo &TLI,
+                                ArgumentCaptureCache &cache) {
+  if (A->hasNoCaptureAttr())
+    return true;
+  auto found = cache.results.find(A);
+  if (found != cache.results.end())
+    return found->second;
+  if (!cache.active.insert(A).second)
+    return false;
+  bool res = notCapturedThroughCalls(A, TLI, &cache);
+  cache.active.erase(A);
+  cache.results[A] = res;
+  return res;
+}
+
+/// Whether V is never captured, as notCaptured decides, except that V passed
+/// to a call without a nocapture attribute is followed into the body of the
+/// called function (with the call's calling convention). LLVM infers no
+/// attributes for a linkonce_odr body, such as the C++ runtime helpers a
+/// static derivative calls; the one-definition rule makes every body that may
+/// replace it at link time behave the same. Without cache, this is notCaptured.
+static bool notCapturedThroughCalls(Value *V, TargetLibraryInfo &TLI,
+                                    ArgumentCaptureCache *cache) {
+  if (!cache)
+    return notCaptured(V, &TLI);
+  if (isa<ConstantPointerNull, UndefValue, PoisonValue>(V))
+    return true;
+  SmallVector<std::pair<Instruction *, Value *>, 4> todo;
+  for (auto U : V->users())
+    if (auto I = dyn_cast<Instruction>(U))
+      todo.emplace_back(I, V);
+  SmallPtrSet<Instruction *, 8> seen;
+  while (!todo.empty()) {
+    auto [UI, prev] = todo.pop_back_val();
+    if (!seen.insert(UI).second)
+      continue;
+    if (isPointerArithmeticInst(UI, /*includephi*/ true,
+                                /*includebin*/ true) ||
+        isa<SelectInst>(UI)) {
+      for (auto U2 : UI->users())
+        if (auto I2 = dyn_cast<Instruction>(U2))
+          todo.emplace_back(I2, UI);
+        else
+          return false;
+      continue;
+    }
+    // Writing or copying the memory V points to does not capture V.
+    if (isa<MemSetInst>(UI) || isa<MemTransferInst>(UI))
+      continue;
+    if (auto CI = dyn_cast<CallBase>(UI)) {
+      // Freeing the memory does not capture it.
+      if (isDeallocationCall(CI, TLI))
+        continue;
+      for (auto &op : CI->operands()) {
+        if (op.get() != prev)
+          continue;
+        // As the callee, or in an operand bundle such as a garbage collector's
+        // roots, V may be kept.
+        if (!CI->isArgOperand(&op))
+          return false;
+        unsigned i = CI->getArgOperandNo(&op);
+        if (isNoCapture(CI, i))
+          continue;
+        auto F = CI->getCalledFunction();
+        if (F && !F->empty() && !F->isInterposable() &&
+            F->getCallingConv() == CI->getCallingConv() && i < F->arg_size() &&
+            argumentNotCaptured(F->getArg(i), TLI, *cache))
+          continue;
+        return false;
+      }
+      continue;
+    }
+    if (isa<CmpInst>(UI) || isa<LoadInst>(UI))
+      continue;
+    // Storing into it.
+    if (auto SI = dyn_cast<StoreInst>(UI))
+      if (SI->getValueOperand() != prev)
+        continue;
+    return false;
+  }
+  return true;
+}
+
 /// Whether obj is an alloca, an allocation made in this function, or a noalias
 /// argument, whose address is never captured. No pointer loaded from memory
 /// can reach such memory while this function runs: a local object's address
 /// was never stored, and accessing a noalias argument's memory through a
-/// pointer not derived from it while it is modified would be undefined.
-static bool isUncapturedLocalOrNoaliasArgMemory(Value *obj,
-                                                TargetLibraryInfo &TLI) {
+/// pointer not derived from it while it is modified would be undefined. Given
+/// cache, calls without a nocapture attribute are followed into their bodies
+/// (notCapturedThroughCalls).
+static bool isUncapturedLocalOrNoaliasArgMemory(
+    Value *obj, TargetLibraryInfo &TLI, ArgumentCaptureCache *cache = nullptr) {
   if (isa<AllocaInst>(obj) || isAllocationCall(obj, TLI))
-    return notCaptured(obj, &TLI);
+    return notCapturedThroughCalls(obj, TLI, cache);
   if (auto arg = dyn_cast<Argument>(obj))
-    return arg->hasNoAliasAttr() && notCaptured(arg, &TLI);
+    return arg->hasNoAliasAttr() && notCapturedThroughCalls(arg, TLI, cache);
   return false;
 }
 
@@ -161,7 +260,9 @@ static bool isUncapturedLocalOrNoaliasArgMemory(Value *obj,
 /// argument is uncaptured local or noalias argument memory.
 static bool
 writesOnlyUncapturedLocalOrNoaliasArgMemory(Instruction *I,
-                                            TargetLibraryInfo &TLI) {
+                                            TargetLibraryInfo &TLI,
+                                            ArgumentCaptureCache *cache =
+                                                nullptr) {
   Value *ptr = nullptr;
   if (auto SI = dyn_cast<StoreInst>(I)) {
     ptr = SI->getPointerOperand();
@@ -198,14 +299,14 @@ writesOnlyUncapturedLocalOrNoaliasArgMemory(Instruction *I,
         continue;
       if (isReadOnly(CB, i))
         continue;
-      if (!isUncapturedLocalOrNoaliasArgMemory(getBaseObject(arg), TLI))
+      if (!isUncapturedLocalOrNoaliasArgMemory(getBaseObject(arg), TLI, cache))
         return false;
     }
     return true;
   }
   if (!ptr)
     return false;
-  return isUncapturedLocalOrNoaliasArgMemory(getBaseObject(ptr), TLI);
+  return isUncapturedLocalOrNoaliasArgMemory(getBaseObject(ptr), TLI, cache);
 }
 
 // What the writes that follow a call in its caller may store
@@ -231,10 +332,20 @@ writesOnlyUncapturedLocalOrNoaliasArgMemory(Instruction *I,
 // origin. Without that check the write may reach it: a constant argument can
 // hold a reference to a buffer that another argument passes as differentiable.
 // It may overwrite any other memory, as Any does.
+// SubsequentWriteTBAA covers stores of non-pointer values that carry a TBAA
+// access tag (subsequentWriteTag), such as a status code a C++ caller stores
+// through an output pointer. Their tags travel beside the kinds as one tuple
+// (subsequent_write_tags). Such a store overwrites only a read whose own
+// access tag TBAA says may alias one of them: LLVM's optimizer already relies
+// on accesses with such tags not overlapping, and a front end that
+// reinterprets memory in place, as Julia does, gives both accesses one tag. A
+// read without a tag is overwritten as by Any, and so is every read when the
+// kind arrives without its tags (normalizedWrites).
 enum : uint8_t {
   SubsequentWriteAny = 1,
   SubsequentWritePointers = 2,
   SubsequentWriteDifferentiable = 4,
+  SubsequentWriteTBAA = 8,
 };
 
 // The kind of subsequent write that I is, before asking whether it writes
@@ -253,6 +364,51 @@ static uint8_t addSubsequentWrite(uint8_t writes, uint8_t kind) {
   return (writes & SubsequentWriteAny) ? SubsequentWriteAny : writes;
 }
 
+// The TBAA access tag of I when I is a store of a non-pointer value that
+// carries one (see SubsequentWriteTBAA), and null otherwise.
+static MDNode *subsequentWriteTag(Instruction *I) {
+  auto SI = dyn_cast<StoreInst>(I);
+  if (!SI || SI->getValueOperand()->getType()->isPtrOrPtrVectorTy())
+    return nullptr;
+  return SI->getMetadata(LLVMContext::MD_tbaa);
+}
+
+// The most distinct tags SubsequentWriteTBAA carries. More make the writes
+// Any, which keeps cache keys and the comparison per read small.
+static constexpr unsigned MaxSubsequentWriteTags = 8;
+
+// tags, a tuple of access tags or null, with tag added, as one uniqued tuple
+// per set so that equal sets make equal cache keys. Null when the set would
+// hold more than MaxSubsequentWriteTags.
+static const MDNode *addSubsequentWriteTag(const MDNode *tags, MDNode *tag) {
+  SmallVector<Metadata *, 4> elts;
+  if (tags)
+    for (auto &op : tags->operands()) {
+      if (op.get() == tag)
+        return tags;
+      elts.push_back(op.get());
+    }
+  if (elts.size() >= MaxSubsequentWriteTags)
+    return nullptr;
+  elts.push_back(tag);
+  llvm::sort(elts, std::less<Metadata *>());
+  return MDTuple::get(tag->getContext(), elts);
+}
+
+// writes as an analysis uses them: SubsequentWriteTBAA without its tags means
+// any write.
+static uint8_t normalizedWrites(uint8_t writes, const MDNode *tags) {
+  if ((writes & SubsequentWriteAny) || ((writes & SubsequentWriteTBAA) && !tags))
+    return writes ? SubsequentWriteAny : 0;
+  return writes;
+}
+
+// The tags that belong with writes (see normalizedWrites).
+static const MDNode *normalizedWriteTags(uint8_t writes, const MDNode *tags) {
+  return (normalizedWrites(writes, tags) & SubsequentWriteTBAA) ? tags
+                                                                : nullptr;
+}
+
 // Whether memory known to hold values of type CT cannot hold a pointer.
 static bool holdsNoPointers(ConcreteType CT) {
   return CT == BaseType::Integer || CT.isFloat();
@@ -260,6 +416,7 @@ static bool holdsNoPointers(ConcreteType CT) {
 
 // Whether writes may overwrite memory read as values of type read. constOrigin
 // says that the memory is reached from a constant argument (isConstantOrigin).
+// SubsequentWriteTBAA needs the read's tag (CacheAnalysis::tbaaMayAliasAny).
 static bool subsequentWritesMayOverwrite(uint8_t writes, ConcreteType read,
                                          bool constOrigin) {
   if (writes == 0)
@@ -288,6 +445,8 @@ struct CacheAnalysis {
   TargetLibraryInfo &TLI;
   const SmallPtrSetImpl<BasicBlock *> &unnecessaryBlocks;
   const uint8_t subsequent_calls_may_write;
+  // With SubsequentWriteTBAA, the access tags of those writes.
+  const MDNode *const subsequent_write_tags;
   const std::vector<bool> &overwritten_args;
   DerivativeMode mode;
   std::map<Value *, bool> seen;
@@ -304,14 +463,17 @@ struct CacheAnalysis {
       TypeResults &TR, AAResults &AA, Function *oldFunc, ScalarEvolution &SE,
       LoopInfo &OrigLI, DominatorTree &OrigDT, TargetLibraryInfo &TLI,
       const SmallPtrSetImpl<BasicBlock *> &unnecessaryBlocks,
-      uint8_t subsequent_calls_may_write,
+      uint8_t subsequent_calls_may_write, const MDNode *subsequent_write_tags,
       const std::vector<bool> &overwritten_args, DerivativeMode mode, bool omp,
       GradientUtils *gutils = nullptr)
       : allocationsWithGuaranteedFree(allocationsWithGuaranteedFree),
         rematerializableAllocations(rematerializableAllocations), TR(TR),
         AA(AA), oldFunc(oldFunc), SE(SE), OrigLI(OrigLI), OrigDT(OrigDT),
         TLI(TLI), unnecessaryBlocks(unnecessaryBlocks),
-        subsequent_calls_may_write(subsequent_calls_may_write),
+        subsequent_calls_may_write(normalizedWrites(subsequent_calls_may_write,
+                                                    subsequent_write_tags)),
+        subsequent_write_tags(normalizedWriteTags(subsequent_calls_may_write,
+                                                  subsequent_write_tags)),
         overwritten_args(overwritten_args), mode(mode), omp(omp),
         gutils(gutils) {}
 
@@ -1173,6 +1335,11 @@ struct CacheAnalysis {
     };
     if (isNewObject(obj))
       return newToCall(cast<Instruction>(obj));
+    // Memory a later call allocated and returned (freshResultCall): like a
+    // malloc result, its storage did not exist at callsite.
+    if (auto fresh = freshResultCall(obj))
+      return isa<CallInst>(fresh) && callOutsideLoop &&
+             OrigDT.dominates(callsite, fresh);
     auto ld = dyn_cast<LoadInst>(obj);
     if (!ld)
       return false;
@@ -1240,6 +1407,85 @@ struct CacheAnalysis {
 
   // getArgumentOwnedStorageWrites answers per callee.
   ArgumentOwnedWritesCache argumentOwnedWrites;
+
+  // getArgumentMemoryWrites answers per callee.
+  ArgumentMemoryWritesCache argumentMemoryWrites;
+
+  // argumentNotCaptured answers per callee argument.
+  ArgumentCaptureCache argumentCaptures;
+
+  // The capture cache, where callee bodies may be read: calls without a
+  // nocapture attribute are then followed into them (notCapturedThroughCalls).
+  // Reading callee bodies is read-only-or-throw inference's
+  // (DetectReadonlyOrThrowFn), so -enzyme-detect-readthrow=0 disables it.
+  ArgumentCaptureCache *captureCache() {
+    return EnzymeDetectReadThrow ? &argumentCaptures : nullptr;
+  }
+
+  // getFreshResultCall answers per object.
+  std::map<Value *, CallBase *> freshResults;
+
+  // The call whose result obj is, or whose aggregate result obj is extracted
+  // from, if that result is memory the callee allocated in that call
+  // (getFreshResultCall), such as a runtime helper's new array that it linked
+  // into a context through a new owner node; null otherwise. This reads the
+  // callee's body, like writesOnlyStorageOfNewArguments.
+  CallBase *freshResultCall(Value *obj) {
+    if (!EnzymeDetectReadThrow)
+      return nullptr;
+    auto found = freshResults.find(obj);
+    if (found == freshResults.end())
+      found = freshResults.emplace(obj, getFreshResultCall(obj, TLI)).first;
+    return found->second;
+  }
+
+  // Whether call, outside paths that throw, writes of memory that existed
+  // before it only memory based on the pointer operands it puts in written,
+  // at any offset: per its memory attributes (argument and inaccessible
+  // memory only), or per its body (getArgumentMemoryWrites), such as a runtime
+  // helper that allocates an array and links it into the context object it
+  // receives. The body is read only as read-only-or-throw inference reads it.
+  bool writesOnlyArgumentMemory(CallBase *call,
+                                SmallVectorImpl<Value *> &written) {
+    written.clear();
+    if (call->hasOperandBundles() || isa<InlineAsm>(call->getCalledOperand()))
+      return false;
+    auto Callee = call->getCalledFunction();
+    if (!Callee || Callee->getCallingConv() != call->getCallingConv())
+      return false;
+    if (call->onlyAccessesArgMemory() ||
+        call->onlyAccessesInaccessibleMemOrArgMem()) {
+      for (unsigned i = 0; i < call->arg_size(); i++) {
+        auto arg = call->getArgOperand(i);
+        if (arg->getType()->isPointerTy() && !isReadOnly(call, i))
+          written.push_back(arg);
+      }
+      return true;
+    }
+    if (!EnzymeDetectReadThrow)
+      return false;
+    SmallVector<unsigned, 2> args;
+    if (!getArgumentMemoryWrites(*Callee, TLI, args, argumentMemoryWrites))
+      return false;
+    for (auto i : args) {
+      if (i >= call->arg_size()) {
+        written.clear();
+        return false;
+      }
+      written.push_back(call->getArgOperand(i));
+    }
+    return true;
+  }
+
+  // Whether the object ptr points into may be the object one of ptrs points
+  // into, at any offsets.
+  bool mayAliasAnyObject(Value *ptr, ArrayRef<Value *> ptrs) {
+    for (auto other : ptrs)
+      if (!AA.isNoAlias(MemoryLocation::getBeforeOrAfter(ptr),
+                        MemoryLocation::getBeforeOrAfter(other)))
+        return true;
+    return false;
+  }
 
   // Whether call writes only memory created during it and storage owned by
   // arguments that are allocations made after callsite, such as Julia's
@@ -1334,6 +1580,74 @@ struct CacheAnalysis {
     return call && isNoAlias(call);
   }
 
+  // keepsAllocationUnpublished (with freshResultStaysUnpublished for a
+  // callee's fresh result) answers per allocation and pointer load.
+  std::map<std::pair<Value *, Instruction *>, bool> unpublishedAllocations;
+
+  // Whether write stores only into objects this function creates that load
+  // li cannot read, so it cannot overwrite what li read. li reads memory an
+  // argument points to, which existed before any object this function
+  // creates, or memory a pointer it loaded from such memory points to (a C++
+  // view's data pointer). That pointer cannot point into a created object
+  // either when it was loaded before the object existed, or when nothing that
+  // may run between the object's creation and the load can put a pointer
+  // into the object where the load can read it (keepsAllocationUnpublished):
+  // the object is then reachable only through other created objects, such as
+  // a new owner node linked into a context, or through memory the load's
+  // type-based access tag says it cannot read, such as the context's own
+  // list head. A callee's fresh result must also stay unpublished during its
+  // call (freshResultStaysUnpublished). Created objects include the results
+  // of functions registered with __enzyme_allocation_like, such as a
+  // workspace's allocator. This assumes nothing about which memory the
+  // arguments share beyond what the type-based access tags state.
+  bool writesOnlyStorageUnreadBy(Instruction *write, Instruction &li) {
+    auto load = dyn_cast<LoadInst>(&li);
+    if (!load)
+      return false;
+    Value *ptr = nullptr;
+    if (auto SI = dyn_cast<StoreInst>(write))
+      ptr = SI->getPointerOperand();
+    else if (auto MI = dyn_cast<MemIntrinsic>(write))
+      ptr = MI->getRawDest();
+    if (!ptr)
+      return false;
+    Value *readObj = getBaseObject(load->getPointerOperand());
+    LoadInst *readPtr = nullptr;
+    if (!isReceivedPointer(readObj)) {
+      readPtr = dyn_cast<LoadInst>(readObj);
+      if (!readPtr ||
+          !isReceivedPointer(getBaseObject(readPtr->getPointerOperand())))
+        return false;
+    }
+    for (auto obj : getBaseObjects(ptr)) {
+      if (isa<ConstantPointerNull, UndefValue>(obj))
+        continue;
+      Instruction *alloc = nullptr;
+      CallBase *fresh = nullptr;
+      if (isNewObject(obj) || isAllocationCall(obj, TLI))
+        alloc = cast<Instruction>(obj);
+      else if ((fresh = freshResultCall(obj)))
+        alloc = fresh;
+      else
+        return false;
+      if (!readPtr)
+        continue;
+      auto key = std::make_pair(obj, (Instruction *)readPtr);
+      auto found = unpublishedAllocations.find(key);
+      if (found == unpublishedAllocations.end()) {
+        bool reached = false;
+        bool unpublished =
+            keepsAllocationUnpublished(alloc, obj, readPtr, TLI, reached);
+        if (unpublished && reached && fresh)
+          unpublished = freshResultStaysUnpublished(obj, TLI);
+        found = unpublishedAllocations.emplace(key, unpublished).first;
+      }
+      if (!found->second)
+        return false;
+    }
+    return true;
+  }
+
   /// Whether the memory at obj, read as values of type read, may be
   /// overwritten after this function returns. Unknown writes
   /// (subsequent_calls_may_write) may overwrite any memory not local to this
@@ -1342,18 +1656,55 @@ struct CacheAnalysis {
   /// overwrite memory reached from a constant argument. Otherwise the caller
   /// only wrote to its own uncaptured memory, which this function can only
   /// reach through an argument, so only an argument marked overwritten can be.
-  bool is_origin_overwritten(Value *obj,
-                             ConcreteType read = BaseType::Unknown) {
+  bool is_origin_overwritten(Value *obj, ConcreteType read = BaseType::Unknown,
+                             const MDNode *readTag = nullptr) {
     bool constOrigin = false;
     if (subsequent_calls_may_write & SubsequentWriteDifferentiable)
       constOrigin = isConstantOrigin(obj);
     if (subsequentWritesMayOverwrite(subsequent_calls_may_write, read,
-                                     constOrigin))
+                                     constOrigin) ||
+        ((subsequent_calls_may_write & SubsequentWriteTBAA) &&
+         tbaaMayAliasAny(readTag, obj)))
       return is_value_mustcache_from_origin(obj);
     if (constOrigin &&
         subsequentWritesMayOverwrite(subsequent_calls_may_write, read, false))
       reliesOnDisjointConstantArguments();
     return is_overwritten_argument(obj);
+  }
+
+  /// Whether TBAA allows a store with one of subsequent_write_tags to write
+  /// memory that an access with tag read, through ptr, reads. Without a tag
+  /// for the read it does. TBAA compares only the tags, not ptr.
+  bool tbaaMayAliasAny(const MDNode *read, Value *ptr) {
+    if (!read || !subsequent_write_tags)
+      return true;
+#if LLVM_VERSION_MAJOR >= 20
+    TypeBasedAAResult TBAA(/*UsingTypeSanitizer*/ false);
+#else
+    TypeBasedAAResult TBAA;
+#endif
+#if LLVM_VERSION_MAJOR >= 16
+    SimpleAAQueryInfo AAQI(AA);
+#else
+    SimpleAAQueryInfo AAQI;
+#endif
+    AAMDNodes readInfo;
+    readInfo.TBAA = const_cast<MDNode *>(read);
+    const MemoryLocation readLoc(ptr, LocationSize::beforeOrAfterPointer(),
+                                 readInfo);
+    for (auto &op : subsequent_write_tags->operands()) {
+      AAMDNodes writeInfo;
+      writeInfo.TBAA = cast<MDNode>(op.get());
+      const MemoryLocation writeLoc(ptr, LocationSize::beforeOrAfterPointer(),
+                                    writeInfo);
+#if LLVM_VERSION_MAJOR >= 16
+      if (TBAA.alias(readLoc, writeLoc, AAQI, nullptr) != AliasResult::NoAlias)
+#else
+      if (TBAA.alias(readLoc, writeLoc, AAQI) != AliasResult::NoAlias)
+#endif
+        return true;
+    }
+    return false;
   }
 
   /// The one type of all memory that pointer p points to, or Unknown when
@@ -1561,7 +1912,9 @@ struct CacheAnalysis {
       return false;
 
     // Check if pointer operand is overwritten after this function returns.
-    bool can_modref = is_origin_overwritten(obj, TR.query(&li)[{-1}]);
+    bool can_modref = is_origin_overwritten(
+        obj, TR.query(&li)[{-1}],
+        isa<LoadInst>(li) ? li.getMetadata(LLVMContext::MD_tbaa) : nullptr);
 
     // Writes of differentiable data alone cannot overwrite memory reached from
     // a constant argument (SubsequentWriteDifferentiable).
@@ -1578,6 +1931,11 @@ struct CacheAnalysis {
         if (unnecessaryBlocks.count(inst2->getParent())) {
           return false;
         }
+
+        // Checked before the constant-origin rule, which then need not be
+        // relied on for such writes.
+        if (writesOnlyStorageUnreadBy(inst2, li))
+          return false;
 
         if (constOrigin && writesOnlyDifferentiableData(inst2)) {
           reliesOnDisjointConstantArguments();
@@ -1806,6 +2164,7 @@ struct CacheAnalysis {
 
     CallOverwriteInfo info;
     info.subsequentWrites = info.unclassifiedWrites = subsequent_calls_may_write;
+    info.subsequentWriteTags = subsequent_write_tags;
     const bool custom = customCallHandlers.count(funcName) != 0;
 
     // Second, we check for memory modifications that can occur in the
@@ -1882,17 +2241,50 @@ struct CacheAnalysis {
       if (kind == SubsequentWriteAny && reads_constant_memory &&
           writesOnlyDifferentiableData(inst2))
         kind = SubsequentWriteDifferentiable;
+      // A store of a number with a TBAA tag overwrites only what the callee
+      // reads with a tag that may alias it (SubsequentWriteTBAA).
+      MDNode *tag = nullptr;
+      if (kind == SubsequentWriteAny && (tag = subsequentWriteTag(inst2)))
+        kind = SubsequentWriteTBAA;
+
+      // A call that writes, of memory that existed before it, only memory of
+      // its pointer operands argWrites (writesOnlyArgumentMemory).
+      SmallVector<Value *, 2> argWrites;
+      const bool argMemoryOnly =
+          isa<CallBase>(inst2) &&
+          writesOnlyArgumentMemory(cast<CallBase>(inst2), argWrites);
 
       // A write to uncaptured local memory is not an unknown write: the callee
       // can only reach that memory through an argument, which is marked
       // overwritten below. An unknown write adds its kind: after stores of
       // pointers only, the callee may keep numbers it reads.
-      if (!writesOnlyUncapturedLocalOrNoaliasArgMemory(inst2, TLI)) {
+      bool localWrite = writesOnlyUncapturedLocalOrNoaliasArgMemory(
+          inst2, TLI, captureCache());
+      if (!localWrite && argMemoryOnly) {
+        localWrite = true;
+        for (auto arg : argWrites)
+          for (auto obj : getBaseObjects(arg))
+            if (!isUncapturedLocalOrNoaliasArgMemory(obj, TLI,
+                                                     captureCache())) {
+              localWrite = false;
+              break;
+            }
+      }
+      if (!localWrite) {
         uint8_t next = addSubsequentWrite(info.subsequentWrites, kind);
+        const MDNode *nextTags = info.subsequentWriteTags;
+        if (kind == SubsequentWriteTBAA && !(next & SubsequentWriteAny)) {
+          nextTags = addSubsequentWriteTag(nextTags, tag);
+          if (!nextTags)
+            next = SubsequentWriteAny;
+        }
+        if (next & SubsequentWriteAny)
+          nextTags = nullptr;
         if (next != info.subsequentWrites &&
             !(info.subsequentWrites & SubsequentWriteAny))
           emitUnknownWrite(callsite_op, inst2);
         info.subsequentWrites = next;
+        info.subsequentWriteTags = nextTags;
         if (custom && isa<StoreInst>(inst2))
           info.stores.emplace_back(inst2);
         else
@@ -1928,7 +2320,9 @@ struct CacheAnalysis {
             ((!writesCreatedObject || !isReceivedPointer(objs[i])) &&
              writesToMemoryReadBy(
                  AA, TLI, MemoryLocation::getForArgument(callsite_op, i, TLI),
-                 inst2))) {
+                 inst2) &&
+             (!argMemoryOnly ||
+              mayAliasAnyObject(callsite_op->getArgOperand(i), argWrites)))) {
           if (!isa<ConstantInt>(callsite_op->getArgOperand(i)) &&
               !isa<UndefValue>(callsite_op->getArgOperand(i)))
             EmitWarning("UncacheableArg", *callsite_op, "Callsite ",
@@ -3733,7 +4127,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
     const std::vector<bool> _overwritten_args,
     const std::vector<bool> &nowrite_shadows, bool forceAnonymousTape,
     bool runtimeActivity, bool strongZero, unsigned width, bool AtomicAdd,
-    bool omp, bool callerProvidesStorage) {
+    bool omp, bool callerProvidesStorage, const MDNode *subsequent_write_tags) {
 
   TimeTraceScope timeScope("CreateAugmentedPrimal", todiff->getName());
 
@@ -3762,7 +4156,8 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
                            width,
                            runtimeActivity,
                            strongZero,
-                           callerProvidesStorage};
+                           callerProvidesStorage,
+                           subsequent_write_tags};
 
   if (_overwritten_args.size() != todiff->arg_size()) {
     std::string s;
@@ -3907,7 +4302,8 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
           context, todiff, retType, next_constant_args, TA, returnUsed,
           shadowReturnUsed, oldTypeInfo_, subsequent_calls_may_write,
           _overwritten_args, nowrite_shadows, forceAnonymousTape,
-          runtimeActivity, strongZero, width, AtomicAdd, omp);
+          runtimeActivity, strongZero, width, AtomicAdd, omp,
+          /*callerProvidesStorage*/ false, subsequent_write_tags);
 
       FunctionType *FTy =
           FunctionType::get(aug.fn->getReturnType(), dupargs,
@@ -4278,8 +4674,9 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
                    *gutils->OrigAA, gutils->oldFunc,
                    PPC.FAM.getResult<ScalarEvolutionAnalysis>(*gutils->oldFunc),
                    *gutils->OrigLI, *gutils->OrigDT, TLI, guaranteedUnreachable,
-                   subsequent_calls_may_write, _overwritten_argsPP,
-                   DerivativeMode::ReverseModePrimal, omp, gutils);
+                   subsequent_calls_may_write, subsequent_write_tags,
+                   _overwritten_argsPP, DerivativeMode::ReverseModePrimal, omp,
+                   gutils);
   const CallOverwriteMap overwritten_args_map =
       CA.compute_overwritten_args_for_callsites();
   gutils->overwritten_args_map_ptr = &overwritten_args_map;
@@ -5788,7 +6185,8 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
           key.returnUsed, key.shadowReturnUsed, key.typeInfo,
           key.subsequent_calls_may_write, key.overwritten_args, nowrite_shadows,
           /*forceAnonymousTape*/ false, key.runtimeActivity, key.strongZero,
-          key.width, key.AtomicAdd, omp);
+          key.width, key.AtomicAdd, omp, /*callerProvidesStorage*/ false,
+          key.subsequent_write_tags);
 
       SmallVector<Value *, 4> fwdargs;
       for (auto &a : NewF->args())
@@ -6490,8 +6888,8 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
                    *gutils->OrigAA, gutils->oldFunc,
                    PPC.FAM.getResult<ScalarEvolutionAnalysis>(*gutils->oldFunc),
                    *gutils->OrigLI, *gutils->OrigDT, TLI, guaranteedUnreachable,
-                   key.subsequent_calls_may_write, _overwritten_argsPP,
-                   key.mode, omp, gutils);
+                   key.subsequent_calls_may_write, key.subsequent_write_tags,
+                   _overwritten_argsPP, key.mode, omp, gutils);
   const CallOverwriteMap overwritten_args_map =
       augmenteddata ? augmenteddata->overwritten_args_map
                     : CA.compute_overwritten_args_for_callsites();
@@ -6898,7 +7296,8 @@ Function *EnzymeLogic::CreateForwardDiff(
     unsigned width, llvm::Type *additionalArg, const FnTypeInfo &oldTypeInfo_,
     uint8_t subsequent_calls_may_write,
     const std::vector<bool> _overwritten_args,
-    const AugmentedReturn *augmenteddata, bool omp) {
+    const AugmentedReturn *augmenteddata, bool omp,
+    const MDNode *subsequent_write_tags) {
 
   TimeTraceScope timeScope("CreateForwardDiff", todiff->getName());
 
@@ -6931,7 +7330,8 @@ Function *EnzymeLogic::CreateForwardDiff(
                          additionalArg,
                          oldTypeInfo,
                          runtimeActivity,
-                         strongZero};
+                         strongZero,
+                         subsequent_write_tags};
 
   if (ForwardCachedFunctions.find(tup) != ForwardCachedFunctions.end()) {
     return ForwardCachedFunctions.find(tup)->second;
@@ -7216,7 +7616,8 @@ Function *EnzymeLogic::CreateForwardDiff(
         gutils->oldFunc,
         PPC.FAM.getResult<ScalarEvolutionAnalysis>(*gutils->oldFunc),
         *gutils->OrigLI, *gutils->OrigDT, TLI, guaranteedUnreachable,
-        subsequent_calls_may_write, _overwritten_argsPP, mode, omp, gutils);
+        subsequent_calls_may_write, subsequent_write_tags, _overwritten_argsPP,
+        mode, omp, gutils);
     const CallOverwriteMap overwritten_args_map =
         CA.compute_overwritten_args_for_callsites();
     gutils->overwritten_args_map_ptr = &overwritten_args_map;

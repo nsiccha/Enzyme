@@ -32,6 +32,7 @@
 
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
@@ -2194,10 +2195,16 @@ public:
         canHandBack(!cannotHandBackPointer(F)) {}
 
   // Returns if newly legal, subject to the pending calls.
+  //
+  // Given argMemoryWrites, answers getArgumentMemoryWrites instead: writes to
+  // the memory of F's own pointer arguments are allowed and recorded there,
+  // as are frees, and calls to functions that query accepts (memoryCache).
   bool run(FunctionAnalysisManager *FAM = nullptr,
            SmallVectorImpl<std::pair<unsigned, int64_t>> *argOwnedWrites = nullptr,
            ArgumentOwnedWritesCache *ownedCache = nullptr,
-           const SmallPtrSetImpl<Function *> *localCandidates = nullptr);
+           const SmallPtrSetImpl<Function *> *localCandidates = nullptr,
+           SmallVectorImpl<unsigned> *argMemoryWrites = nullptr,
+           ArgumentMemoryWritesCache *memoryCache = nullptr);
   void mark() {
     if (local) {
       F.addFnAttr("enzyme_LocalReadOnlyOrThrow");
@@ -3064,18 +3071,117 @@ static bool onlyReadsArgument(const CallBase *call, unsigned i) {
           Callee->hasParamAttribute(i, Attribute::ReadNone));
 }
 
+// The values integer V can take when arg takes only values in argRange: any
+// value where that does not tell, looking at most depth operations deep.
+static ConstantRange rangeGiven(Value *V, Argument *arg,
+                                const ConstantRange &argRange, unsigned depth) {
+  const unsigned bits = V->getType()->getIntegerBitWidth();
+  if (V == arg)
+    return argRange;
+  if (auto C = dyn_cast<ConstantInt>(V))
+    return ConstantRange(C->getValue());
+  auto I = dyn_cast<Instruction>(V);
+  if (!I || depth == 0)
+    return ConstantRange::getFull(bits);
+  auto range = [&](Value *Op) {
+    return rangeGiven(Op, arg, argRange, depth - 1);
+  };
+  if (auto BO = dyn_cast<BinaryOperator>(I))
+    return range(BO->getOperand(0))
+        .binaryOp(BO->getOpcode(), range(BO->getOperand(1)));
+  if (auto CI = dyn_cast<CastInst>(I))
+    if (CI->getSrcTy()->isIntegerTy())
+      return range(CI->getOperand(0)).castOp(CI->getOpcode(), bits);
+  if (auto SI = dyn_cast<SelectInst>(I))
+    return range(SI->getTrueValue()).unionWith(range(SI->getFalseValue()));
+  if (auto II = dyn_cast<IntrinsicInst>(I)) {
+    switch (II->getIntrinsicID()) {
+    case Intrinsic::smin:
+      return range(II->getArgOperand(0)).smin(range(II->getArgOperand(1)));
+    case Intrinsic::smax:
+      return range(II->getArgOperand(0)).smax(range(II->getArgOperand(1)));
+    case Intrinsic::umin:
+      return range(II->getArgOperand(0)).umin(range(II->getArgOperand(1)));
+    case Intrinsic::umax:
+      return range(II->getArgOperand(0)).umax(range(II->getArgOperand(1)));
+    default:
+      break;
+    }
+  }
+  return ConstantRange::getFull(bits);
+}
+
+// Whether every execution of F that takes the edge from Pred to BB cannot reach
+// I. Pred's branch compares a noundef integer argument of F with a constant, so
+// the edge fixes the argument's range, which no execution changes, and a branch
+// on every path to I cannot go the path's way when the argument is in that
+// range: an integer comparison whose operands' ranges decide it the other way
+// (rangeGiven). An array's elements, for example, are written only in a loop
+// that runs when its length is not 0, while the edge taken for length 0
+// gives the array's storage pointer a constant.
+static bool edgeExcludes(BasicBlock *Pred, BasicBlock *BB, Instruction *I,
+                         std::unique_ptr<DominatorTree> &DT) {
+  auto BI = dyn_cast<BranchInst>(Pred->getTerminator());
+  if (!BI || !BI->isConditional() || BI->getSuccessor(0) == BI->getSuccessor(1))
+    return false;
+  auto Cmp = dyn_cast<ICmpInst>(BI->getCondition());
+  if (!Cmp)
+    return false;
+  CmpInst::Predicate pred = BI->getSuccessor(0) == BB
+                                ? Cmp->getPredicate()
+                                : Cmp->getInversePredicate();
+  Value *X = Cmp->getOperand(0);
+  auto K = dyn_cast<ConstantInt>(Cmp->getOperand(1));
+  if (!K) {
+    X = Cmp->getOperand(1);
+    K = dyn_cast<ConstantInt>(Cmp->getOperand(0));
+    pred = CmpInst::getSwappedPredicate(pred);
+  }
+  auto arg = dyn_cast<Argument>(X);
+  if (!K || !arg || !arg->getType()->isIntegerTy() ||
+      !arg->getParent()->hasParamAttribute(arg->getArgNo(), Attribute::NoUndef))
+    return false;
+  const auto argRange = ConstantRange::makeExactICmpRegion(pred, K->getValue());
+  if (!DT)
+    DT = std::make_unique<DominatorTree>(*I->getFunction());
+  BasicBlock *target = I->getParent();
+  for (auto node = DT->getNode(target); node; node = node->getIDom()) {
+    auto Branch = dyn_cast<BranchInst>(node->getBlock()->getTerminator());
+    if (!Branch || !Branch->isConditional() ||
+        Branch->getSuccessor(0) == Branch->getSuccessor(1))
+      continue;
+    auto Cond = dyn_cast<ICmpInst>(Branch->getCondition());
+    if (!Cond || !Cond->getOperand(0)->getType()->isIntegerTy())
+      continue;
+    for (unsigned s = 0; s < 2; s++) {
+      if (!DT->dominates(
+              BasicBlockEdge(node->getBlock(), Branch->getSuccessor(s)),
+              target))
+        continue;
+      // What holds whenever the branch does not go to successor s.
+      auto other = s == 0 ? Cond->getInversePredicate() : Cond->getPredicate();
+      if (rangeGiven(Cond->getOperand(0), arg, argRange, 8)
+              .icmp(other, rangeGiven(Cond->getOperand(1), arg, argRange, 8)))
+        return true;
+    }
+  }
+  return false;
+}
+
 bool ReadOnlyOrThrowDetector::run(
     FunctionAnalysisManager *FAM,
     SmallVectorImpl<std::pair<unsigned, int64_t>> *argOwnedWrites,
     ArgumentOwnedWritesCache *ownedCache,
-    const SmallPtrSetImpl<Function *> *localCandidates) {
+    const SmallPtrSetImpl<Function *> *localCandidates,
+    SmallVectorImpl<unsigned> *argMemoryWrites,
+    ArgumentMemoryWritesCache *memoryCache) {
   if (isReadOnlyOrThrow(&F))
     return false;
   if (F.empty())
     return false;
 
   // Diagnostics belong to the module pass; a query repeats them per call.
-  const bool printPerf = EnzymePrintPerf && !argOwnedWrites;
+  const bool printPerf = EnzymePrintPerf && !argOwnedWrites && !argMemoryWrites;
   DenseMap<LoadInst *, bool> freshStorage;
 
   // Whether call CB writes only memory created during it and stack slots, so
@@ -3120,6 +3226,14 @@ bool ReadOnlyOrThrowDetector::run(
         local = true;
       return true;
     }
+    // A callee's fresh result (getFreshResultCall), such as an array that a
+    // runtime helper allocates and returns. It may reach the return value
+    // through the aggregate it came in, so F is local then.
+    if (getFreshResultCall(Obj, TLI)) {
+      if (needLocal())
+        local = true;
+      return true;
+    }
     if (auto fields = freshFields(Obj)) {
       if (needLocal() && freshReaches(Obj, *fields))
         local = true;
@@ -3132,12 +3246,87 @@ bool ReadOnlyOrThrowDetector::run(
     }
     if (argOwnedWrites && recordArgumentOwnedStorage(Obj, *argOwnedWrites))
       return true;
+    // The memory of an argument itself, in a getArgumentMemoryWrites query.
+    if (argMemoryWrites)
+      if (auto arg = dyn_cast<Argument>(Obj)) {
+        if (!llvm::is_contained(*argMemoryWrites, arg->getArgNo()))
+          argMemoryWrites->push_back(arg->getArgNo());
+        return true;
+      }
     if (auto arg = dyn_cast<Argument>(Obj))
       if (isSretLikeArgument(arg)) {
         local = true;
         return true;
       }
     return false;
+  };
+
+  // writesNewMemory for a write I through Ptr. A pointer that selects among
+  // several objects (a phi or select, such as an array's storage that is
+  // allocated only when the array is nonempty and null otherwise) writes new
+  // memory if every object it may be does. Null, where it is no valid address,
+  // and undef are no object: a write through a pointer based on them is
+  // undefined. Neither is a phi's incoming value from an edge that no
+  // execution reaching I takes (edgeExcludes). A pointer taken from a phi or
+  // select of aggregates, such as the results of two calls to a runtime
+  // helper, writes new memory if each of them is a callee's fresh result
+  // (returnsFreshAllocation) or undef.
+  std::unique_ptr<DominatorTree> DT;
+  auto writesNewMemoryThrough = [&](Value *Ptr, Instruction *I) -> bool {
+    Value *Obj = getBaseObject(Ptr);
+    if (auto EV = dyn_cast<ExtractValueInst>(Obj)) {
+      Value *Agg = EV->getAggregateOperand();
+      if (EV->getNumIndices() == 1 &&
+          (isa<PHINode>(Agg) || isa<SelectInst>(Agg))) {
+        const int index = EV->getIndices()[0];
+        for (auto Base : getBaseObjects(Agg, /*offsetAllowed*/ false)) {
+          if (isa<UndefValue>(Base))
+            continue;
+          auto CB = dyn_cast<CallBase>(Base);
+          auto Callee = CB ? CB->getCalledFunction() : nullptr;
+          if (!Callee || Callee->getCallingConv() != CB->getCallingConv() ||
+              !returnsFreshAllocation(*Callee, TLI, index))
+            return false;
+          if (needLocal())
+            local = true;
+        }
+        return true;
+      }
+    }
+    if (!isa<PHINode>(Obj) && !isa<SelectInst>(Obj))
+      return writesNewMemory(Obj);
+    const unsigned AS = Ptr->getType()->getPointerAddressSpace();
+    // Each value, with the phi edge it last came through (none at first).
+    SmallVector<std::tuple<Value *, BasicBlock *, BasicBlock *>, 4> todo = {
+        {Obj, nullptr, nullptr}};
+    SmallPtrSet<Value *, 4> seen;
+    while (!todo.empty()) {
+      auto [V, Pred, BB] = todo.pop_back_val();
+      V = getBaseObject(V);
+      if (auto PN = dyn_cast<PHINode>(V)) {
+        if (seen.insert(PN).second)
+          for (unsigned i = 0; i < PN->getNumIncomingValues(); i++)
+            todo.emplace_back(PN->getIncomingValue(i), PN->getIncomingBlock(i),
+                              PN->getParent());
+        continue;
+      }
+      if (auto SI = dyn_cast<SelectInst>(V)) {
+        if (seen.insert(SI).second) {
+          todo.emplace_back(SI->getTrueValue(), Pred, BB);
+          todo.emplace_back(SI->getFalseValue(), Pred, BB);
+        }
+        continue;
+      }
+      if (isa<UndefValue>(V) ||
+          (isa<ConstantPointerNull>(V) && !NullPointerIsDefined(&F, AS)))
+        continue;
+      if (writesNewMemory(V))
+        continue;
+      if (Pred && edgeExcludes(Pred, BB, I, DT))
+        continue;
+      return false;
+    }
+    return true;
   };
 
   // Whether call CI, to a function that is not read-only-or-throw, still
@@ -3160,10 +3349,13 @@ bool ReadOnlyOrThrowDetector::run(
       return false;
     const bool prevLocal = local;
     const size_t prevWrites = argOwnedWrites ? argOwnedWrites->size() : 0;
+    const size_t prevArgWrites = argMemoryWrites ? argMemoryWrites->size() : 0;
     auto fail = [&]() {
       local = prevLocal;
       if (argOwnedWrites)
         argOwnedWrites->resize(prevWrites);
+      if (argMemoryWrites)
+        argMemoryWrites->resize(prevArgWrites);
       return false;
     };
     if (onlyAccessesArgMemory(CI)) {
@@ -3175,6 +3367,22 @@ bool ReadOnlyOrThrowDetector::run(
           return fail();
       }
       return true;
+    }
+    // In a getArgumentMemoryWrites query, a callee that writes only memory
+    // new to it and its own arguments' memory writes, of what existed before
+    // F, only what its arguments name here.
+    if (argMemoryWrites && memoryCache && !Callee->empty()) {
+      SmallVector<unsigned, 2> calleeArgs;
+      if (getArgumentMemoryWrites(
+              *Callee,
+              FAM ? FAM->getResult<TargetLibraryAnalysis>(*Callee) : TLI,
+              calleeArgs, *memoryCache)) {
+        for (auto i : calleeArgs)
+          if (i >= CI->arg_size() ||
+              !writesNewMemory(getBaseObject(CI->getArgOperand(i))))
+            return fail();
+        return true;
+      }
     }
     if (!ownedCache || Callee->empty())
       return false;
@@ -3248,10 +3456,10 @@ bool ReadOnlyOrThrowDetector::run(
         continue;
 
       if (auto MTI = dyn_cast<MemTransferInst>(&I))
-        if (writesNewMemory(getBaseObject(MTI->getOperand(0))))
+        if (writesNewMemoryThrough(MTI->getOperand(0), MTI))
           continue;
       if (auto MSI = dyn_cast<MemSetInst>(&I))
-        if (writesNewMemory(getBaseObject(MSI->getOperand(0))))
+        if (writesNewMemoryThrough(MSI->getOperand(0), MSI))
           continue;
 
       if (auto CI = dyn_cast<CallBase>(&I)) {
@@ -3323,6 +3531,13 @@ bool ReadOnlyOrThrowDetector::run(
         if (isAllocationCall(CI, TLI)) {
           continue;
         }
+        // In a getArgumentMemoryWrites query, freeing memory F allocated, or
+        // memory of its own arguments (recorded), counts as writing it.
+        if (argMemoryWrites && isDeallocationCall(CI, TLI) &&
+            CI->arg_size() > 0 &&
+            CI->getArgOperand(0)->getType()->isPointerTy() &&
+            writesNewMemory(getBaseObject(CI->getArgOperand(0))))
+          continue;
         if (getFuncNameFromCall(CI) == "enzyme_zerotype")
           if (writesNewMemory(getBaseObject(CI->getArgOperand(0))))
             continue;
@@ -3352,7 +3567,8 @@ bool ReadOnlyOrThrowDetector::run(
               isRustNoAllocShimFunction(F2->getName()))
             continue;
           if (F2->getCallingConv() == CI->getCallingConv()) {
-            if (F2 == &F && !argOwnedWrites && !localCandidates)
+            if (F2 == &F && !argOwnedWrites && !localCandidates &&
+                !argMemoryWrites)
               continue;
             if (isReadOnlyOrThrow(F2))
               continue;
@@ -3377,7 +3593,7 @@ bool ReadOnlyOrThrowDetector::run(
         }
       }
       if (auto SI = dyn_cast<StoreInst>(&I))
-        if (writesNewMemory(getBaseObject(SI->getPointerOperand())))
+        if (writesNewMemoryThrough(SI->getPointerOperand(), SI))
           continue;
       // ignore atomic load impacts
       if (isa<LoadInst>(&I))
@@ -3403,7 +3619,8 @@ bool ReadOnlyOrThrowDetector::run(
     }
   }
 
-  if (calls_todo.empty() && !argOwnedWrites && !localCandidates)
+  if (calls_todo.empty() && !argOwnedWrites && !localCandidates &&
+      !argMemoryWrites)
     mark();
   return true;
 }
@@ -3431,6 +3648,330 @@ bool getArgumentOwnedStorageWrites(
   }
   writes.append(found->second.second.begin(), found->second.second.end());
   return found->second.first;
+}
+
+bool getArgumentMemoryWrites(Function &F, TargetLibraryInfo &TLI,
+                             SmallVectorImpl<unsigned> &args,
+                             ArgumentMemoryWritesCache &cache) {
+  args.clear();
+  auto found = cache.results.find(&F);
+  if (found == cache.results.end()) {
+    // A definition the linker may replace by one that behaves differently.
+    if (F.empty() || F.isInterposable())
+      return false;
+    // F is reached again while its own query is still running: a recursive
+    // call, whose writes this query does not resolve.
+    if (!cache.active.insert(&F).second)
+      return false;
+    SmallVector<unsigned, 2> found_args;
+    bool ok = true;
+    // run answers only whether F is newly read-only-or-throw.
+    if (!isReadOnlyOrThrow(&F)) {
+      SmallPtrSet<Function *, 1> calls_todo;
+      bool local = false;
+      ok = ReadOnlyOrThrowDetector(F, calls_todo, TLI, local)
+               .run(nullptr, nullptr, nullptr, nullptr, &found_args, &cache) &&
+           calls_todo.empty();
+    }
+    cache.active.erase(&F);
+    if (!ok)
+      found_args.clear();
+    found = cache.results.try_emplace(&F, ok, std::move(found_args)).first;
+  }
+  args.append(found->second.second.begin(), found->second.second.end());
+  return found->second.first;
+}
+
+// The value at index of the aggregate V, followed through insertvalue chains
+// (index < 0 names V itself); null if it cannot be found.
+static Value *returnedElement(Value *V, int index) {
+  if (index < 0)
+    return V;
+  while (auto IV = dyn_cast<InsertValueInst>(V)) {
+    if (IV->getNumIndices() == 1 && IV->getIndices()[0] == (unsigned)index)
+      return IV->getInsertedValueOperand();
+    V = IV->getAggregateOperand();
+  }
+  return nullptr;
+}
+
+static bool returnsFreshAllocation(Function &F, TargetLibraryInfo &TLI,
+                                   int index,
+                                   SmallPtrSetImpl<Function *> &active);
+
+// The call that made obj, a base object, if obj is a callee's fresh result
+// (returnsFreshAllocation; an extractvalue for an aggregate result).
+static CallBase *freshResultCall(Value *obj, TargetLibraryInfo &TLI,
+                                 SmallPtrSetImpl<Function *> &active) {
+  CallBase *call = dyn_cast<CallBase>(obj);
+  int index = -1;
+  if (auto EV = dyn_cast<ExtractValueInst>(obj)) {
+    if (EV->getNumIndices() != 1)
+      return nullptr;
+    call = dyn_cast<CallBase>(EV->getAggregateOperand());
+    index = EV->getIndices()[0];
+  }
+  if (!call)
+    return nullptr;
+  auto Callee = call->getCalledFunction();
+  if (!Callee || Callee->getCallingConv() != call->getCallingConv() ||
+      !returnsFreshAllocation(*Callee, TLI, index, active))
+    return nullptr;
+  return call;
+}
+
+static bool returnsFreshAllocation(Function &F, TargetLibraryInfo &TLI,
+                                   int index,
+                                   SmallPtrSetImpl<Function *> &active) {
+  if (F.empty() || F.isInterposable() || !active.insert(&F).second)
+    return false;
+  const auto unreachable = getGuaranteedUnreachable(&F);
+  bool returns = false;
+  bool fresh = true;
+  for (auto &BB : F) {
+    if (!fresh)
+      break;
+    if (unreachable.count(&BB))
+      continue;
+    auto RI = dyn_cast<ReturnInst>(BB.getTerminator());
+    if (!RI)
+      continue;
+    returns = true;
+    SmallVector<Value *, 2> todo;
+    if (index < 0) {
+      todo.push_back(RI->getReturnValue());
+    } else if (RI->getReturnValue()) {
+      // A returned aggregate may itself merge several insertvalue chains.
+      for (auto agg : getBaseObjects(RI->getReturnValue(),
+                                     /*offsetAllowed*/ false))
+        todo.push_back(returnedElement(agg, index));
+    }
+    for (auto V : todo) {
+      if (!V || !V->getType()->isPointerTy()) {
+        fresh = false;
+        break;
+      }
+      for (auto obj : getBaseObjects(V))
+        if (!isa<ConstantPointerNull, UndefValue>(obj) &&
+            !isAllocationCall(obj, TLI) &&
+            !freshResultCall(obj, TLI, active)) {
+          fresh = false;
+          break;
+        }
+      if (!fresh)
+        break;
+    }
+  }
+  active.erase(&F);
+  return returns && fresh;
+}
+
+bool returnsFreshAllocation(Function &F, TargetLibraryInfo &TLI, int index) {
+  SmallPtrSet<Function *, 4> active;
+  return returnsFreshAllocation(F, TLI, index, active);
+}
+
+CallBase *getFreshResultCall(Value *obj, TargetLibraryInfo &TLI) {
+  SmallPtrSet<Function *, 4> active;
+  return freshResultCall(obj, TLI, active);
+}
+
+// Whether V is an object its function creates: a stack slot, an allocation,
+// the result of a noalias call, or a callee's fresh result (freshResultCall).
+// No pointer to memory that existed when the function began points into it.
+static bool isCreatedObject(Value *V, TargetLibraryInfo &TLI,
+                            SmallPtrSetImpl<Function *> &active) {
+  if (isa<AllocaInst>(V) || isAllocationCall(V, TLI))
+    return true;
+  if (auto CB = dyn_cast<CallBase>(V))
+    if (isNoAlias(CB))
+      return true;
+  return freshResultCall(V, TLI, active) != nullptr;
+}
+
+// Whether every object ptr may point into is one its function creates
+// (isCreatedObject), or null.
+static bool pointsOnlyIntoCreatedObjects(Value *ptr, TargetLibraryInfo &TLI,
+                                         SmallPtrSetImpl<Function *> &active) {
+  for (auto obj : getBaseObjects(ptr))
+    if (!isa<ConstantPointerNull, UndefValue>(obj) &&
+        !isCreatedObject(obj, TLI, active))
+      return false;
+  return true;
+}
+
+// Whether V, a stored value, cannot be a pointer into alloc, an object its
+// function creates: a constant, a floating-point value, or a pointer into
+// null, a global, memory an argument points to, or another object the function
+// creates. A pointer loaded from memory may be alloc read back, and an integer
+// may be its address, so neither is accepted.
+static bool cannotPointInto(Value *V, Value *alloc, TargetLibraryInfo &TLI,
+                            SmallPtrSetImpl<Function *> &active) {
+  if (isa<Constant>(V) || V->getType()->isFPOrFPVectorTy())
+    return true;
+  if (!V->getType()->isPointerTy())
+    return false;
+  for (auto obj : getBaseObjects(V)) {
+    if (obj == alloc)
+      return false;
+    if (!isa<Constant, Argument>(obj) && !isCreatedObject(obj, TLI, active))
+      return false;
+  }
+  return true;
+}
+
+// Whether the type-based access tags of store SI and of before, a load, say
+// that SI cannot write memory that before reads: a C++ program may not read
+// through before's type what SI wrote through its own, and clang encodes that
+// rule in these tags. Without a tag on either, SI may.
+static bool cannotWriteWhatLoads(StoreInst *SI, Instruction *before,
+                                 TargetLibraryInfo &TLI) {
+  auto LI = dyn_cast_or_null<LoadInst>(before);
+  if (!LI || !SI->getMetadata(LLVMContext::MD_tbaa) ||
+      !LI->getMetadata(LLVMContext::MD_tbaa))
+    return false;
+#if LLVM_VERSION_MAJOR >= 20
+  TypeBasedAAResult TBAA(/*UsingTypeSanitizer*/ false);
+#else
+  TypeBasedAAResult TBAA;
+#endif
+  AAResults AA(TLI);
+#if LLVM_VERSION_MAJOR >= 16
+  SimpleAAQueryInfo AAQI(AA);
+  return TBAA.alias(MemoryLocation::get(SI), MemoryLocation::get(LI), AAQI,
+                    nullptr) == AliasResult::NoAlias;
+#else
+  SimpleAAQueryInfo AAQI;
+  return TBAA.alias(MemoryLocation::get(SI), MemoryLocation::get(LI), AAQI) ==
+         AliasResult::NoAlias;
+#endif
+}
+
+// Whether I cannot put a pointer into alloc, an object its function creates,
+// where before (null: the function's caller) can read it: it writes no
+// memory, only allocates or frees, writes only objects the function creates,
+// stores a value that cannot point into alloc (cannotPointInto), or stores
+// into memory that before cannot read (cannotWriteWhatLoads). Any other call
+// may.
+static bool cannotPublishAllocation(Instruction *I, Value *alloc,
+                                    Instruction *before, TargetLibraryInfo &TLI,
+                                    SmallPtrSetImpl<Function *> &active) {
+  if (!I->mayWriteToMemory() || isa<FenceInst>(I))
+    return true;
+  if (auto SI = dyn_cast<StoreInst>(I))
+    return pointsOnlyIntoCreatedObjects(SI->getPointerOperand(), TLI, active) ||
+           cannotPointInto(SI->getValueOperand(), alloc, TLI, active) ||
+           cannotWriteWhatLoads(SI, before, TLI);
+  if (auto MS = dyn_cast<MemSetInst>(I))
+    return isa<Constant>(MS->getValue()) ||
+           pointsOnlyIntoCreatedObjects(MS->getRawDest(), TLI, active);
+  if (auto MT = dyn_cast<MemTransferInst>(I))
+    return pointsOnlyIntoCreatedObjects(MT->getRawDest(), TLI, active);
+  if (auto II = dyn_cast<IntrinsicInst>(I))
+    switch (II->getIntrinsicID()) {
+    case Intrinsic::lifetime_start:
+    case Intrinsic::lifetime_end:
+    case Intrinsic::assume:
+      return true;
+    default:
+      return false;
+    }
+  return isa<CallBase>(I) &&
+         (isAllocationCall(I, TLI) || isDeallocationCall(I, TLI));
+}
+
+bool keepsAllocationUnpublished(Instruction *alloc, Value *allocValue,
+                                Instruction *before, TargetLibraryInfo &TLI,
+                                bool &reached) {
+  BasicBlock *from = alloc->getParent();
+  // Blocks that may run after alloc: those reachable from its block's
+  // successors (alloc's own block too, when it is in a cycle).
+  SmallPtrSet<BasicBlock *, 16> after;
+  SmallVector<BasicBlock *, 16> todo(succ_begin(from), succ_end(from));
+  while (!todo.empty()) {
+    auto BB = todo.pop_back_val();
+    if (after.insert(BB).second)
+      todo.append(succ_begin(BB), succ_end(BB));
+  }
+  BasicBlock *to = before ? before->getParent() : nullptr;
+  reached =
+      !before || (to == from && alloc->comesBefore(before)) || after.count(to);
+  if (!reached)
+    return true;
+  // Blocks that may run before a later run of before: those from which
+  // before's block is reachable through one of its predecessors.
+  SmallPtrSet<BasicBlock *, 16> leadsTo;
+  if (before) {
+    todo.assign(pred_begin(to), pred_end(to));
+    while (!todo.empty()) {
+      auto BB = todo.pop_back_val();
+      if (leadsTo.insert(BB).second)
+        todo.append(pred_begin(BB), pred_end(BB));
+    }
+  }
+  SmallPtrSet<Function *, 4> active;
+  auto check = [&](Instruction &I) {
+    return &I == alloc ||
+           cannotPublishAllocation(&I, allocValue, before, TLI, active);
+  };
+  // Every instruction that may run between alloc and a later run of before,
+  // overapproximated: the rest of alloc's block, the start of before's block,
+  // and every block that may run after alloc and before before.
+  for (auto I = std::next(alloc->getIterator()); I != from->end(); ++I)
+    if (!check(*I))
+      return false;
+  if (before)
+    for (auto I = to->begin(); &*I != before; ++I)
+      if (!check(*I))
+        return false;
+  for (auto BB : after) {
+    if (before && !leadsTo.count(BB))
+      continue;
+    for (auto &I : *BB)
+      if (!check(I))
+        return false;
+  }
+  return true;
+}
+
+bool freshResultStaysUnpublished(Value *obj, TargetLibraryInfo &TLI) {
+  auto call = getFreshResultCall(obj, TLI);
+  if (!call)
+    return false;
+  int index = -1;
+  if (auto EV = dyn_cast<ExtractValueInst>(obj))
+    index = EV->getIndices()[0];
+  Function &F = *call->getCalledFunction();
+  const auto unreachable = getGuaranteedUnreachable(&F);
+  for (auto &BB : F) {
+    if (unreachable.count(&BB))
+      continue;
+    auto RI = dyn_cast<ReturnInst>(BB.getTerminator());
+    if (!RI || !RI->getReturnValue())
+      continue;
+    SmallVector<Value *, 2> returned;
+    if (index < 0)
+      returned.push_back(RI->getReturnValue());
+    else
+      for (auto agg : getBaseObjects(RI->getReturnValue(),
+                                     /*offsetAllowed*/ false))
+        returned.push_back(returnedElement(agg, index));
+    for (auto V : returned) {
+      if (!V)
+        return false;
+      for (auto base : getBaseObjects(V)) {
+        if (isa<ConstantPointerNull, UndefValue>(base))
+          continue;
+        // A callee's fresh result in turn would need its own callee read.
+        auto alloc = dyn_cast<CallBase>(base);
+        bool reached;
+        if (!alloc || !isAllocationCall(alloc, TLI) ||
+            !keepsAllocationUnpublished(alloc, alloc, nullptr, TLI, reached))
+          return false;
+      }
+    }
+  }
+  return true;
 }
 
 // Whether every return of F, outside paths that throw, is a fresh allocation

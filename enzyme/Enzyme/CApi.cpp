@@ -660,9 +660,11 @@ static const CallOverwriteInfo *lookupCallWrites(GradientUtils *gutils,
 /// SubsequentWritePointers = 2) as callers of this API know them. A write of
 /// differentiable data alone (SubsequentWriteDifferentiable = 4) misses only
 /// memory reached from a constant argument, which a caller cannot tell from
-/// the rest, so it is reported as any write.
+/// the rest, so it is reported as any write. So is a store of a number with a
+/// TBAA tag (SubsequentWriteTBAA = 8), which misses only reads whose tags TBAA
+/// keeps apart from it: the caller does not receive the tags.
 static uint8_t reportedWriteKinds(uint8_t writes) {
-  if (writes & 4)
+  if (writes & (4 | 8))
     return 1;
   return writes;
 }

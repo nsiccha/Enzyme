@@ -5595,7 +5595,8 @@ public:
             subsequent_calls_may_write, overwritten_args, nowrite_shadows,
             false, gutils->runtimeActivity, gutils->strongZero,
             gutils->getWidth(), /*AtomicAdd*/ true,
-            /*OpenMP*/ true);
+            /*OpenMP*/ true, /*callerProvidesStorage*/ false,
+            subsequentWriteTags(call, subsequent_calls_may_write));
         if (Mode == DerivativeMode::ReverseModePrimal) {
           assert(augmentedReturn);
           auto subaugmentations =
@@ -5820,7 +5821,9 @@ public:
                 .forceAnonymousTape = false,
                 .typeInfo = nextTypeInfo,
                 .runtimeActivity = gutils->runtimeActivity,
-                .strongZero = gutils->strongZero},
+                .strongZero = gutils->strongZero,
+                .subsequent_write_tags =
+                    subsequentWriteTags(call, subsequent_calls_may_write)},
             TR.analyzer->interprocedural, subdata,
             /*omp*/ true);
 
@@ -6174,6 +6177,19 @@ public:
     }
   }
 
+  // The TBAA access tags that belong with writes, the write kinds after call
+  // (CallOverwriteInfo::subsequentWriteTags), so that the augmented forward
+  // pass and the reverse pass of its callee see the same writes. Null when
+  // writes are not that record's kinds, as in forward mode.
+  const llvm::MDNode *subsequentWriteTags(llvm::CallInst &call,
+                                          uint8_t writes) const {
+    auto found = overwritten_args_map.find(&call);
+    if (found == overwritten_args_map.end() ||
+        found->second.subsequentWrites != writes)
+      return nullptr;
+    return found->second.subsequentWriteTags;
+  }
+
   void recursivelyHandleSubfunction(llvm::CallInst &call,
                                     llvm::Function *called,
                                     uint8_t subsequent_calls_may_write,
@@ -6416,7 +6432,8 @@ public:
             gutils->strongZero, gutils->getWidth(),
             tape ? tape->getType() : nullptr, nextTypeInfo,
             subsequent_calls_may_write, overwritten_args,
-            /*augmented*/ subdata);
+            /*augmented*/ subdata, /*omp*/ false,
+            subsequentWriteTags(call, subsequent_calls_may_write));
         FT = cast<Function>(newcalled)->getFunctionType();
       } else {
         auto callval = call.getCalledOperand();
@@ -6883,7 +6900,8 @@ public:
               subsequent_calls_may_write, overwritten_args, nowrite_shadows,
               false, gutils->runtimeActivity, gutils->strongZero,
               gutils->getWidth(), gutils->AtomicAdd, /*omp*/ false,
-              callerProvidesStorage);
+              callerProvidesStorage,
+              subsequentWriteTags(call, subsequent_calls_may_write));
           if (Mode == DerivativeMode::ReverseModePrimal) {
             assert(augmentedReturn);
             auto subaugmentations =
@@ -7361,7 +7379,9 @@ public:
               .forceAnonymousTape = tapeByRef,
               .typeInfo = nextTypeInfo,
               .runtimeActivity = gutils->runtimeActivity,
-              .strongZero = gutils->strongZero},
+              .strongZero = gutils->strongZero,
+              .subsequent_write_tags =
+                  subsequentWriteTags(call, subsequent_calls_may_write)},
           TR.analyzer->interprocedural, subdata);
       if (!newcalled)
         return;

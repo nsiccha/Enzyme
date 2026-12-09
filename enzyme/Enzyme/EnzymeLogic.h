@@ -102,6 +102,9 @@ static inline llvm::raw_ostream &operator<<(llvm::raw_ostream &o, CacheType c) {
 // reached through references held by those operands.
 struct CallOverwriteInfo {
   uint8_t subsequentWrites = 0;
+  // The TBAA access tags of the writes subsequentWrites counts as
+  // SubsequentWriteTBAA, as one uniqued tuple, or null.
+  const llvm::MDNode *subsequentWriteTags = nullptr;
   std::vector<bool> overwrittenArgs;
   // Stores available to a custom rule for more precise alias analysis. All
   // other writes, including those inherited from callers, remain unclassified.
@@ -190,6 +193,8 @@ public:
 ///  \p subsequent_calls_may_write denotes whether some followup call may
 ///     write to accessible memory (and thus can potentially overwrite a load
 ///     made in this function).
+///  \p subsequent_write_tags are the TBAA access tags of such writes that are
+///     stores of tagged numbers (CallOverwriteInfo::subsequentWriteTags).
 ///  \p overwritten_args marks whether an argument may be overwritten
 ///  before loads in the generated function (and thus cannot be cached).
 ///  \p returnValue is whether the primal's return should also be returned.
@@ -219,6 +224,7 @@ struct ReverseCacheKey {
   bool strongZero;
 
   const AugmentedReturn *callerStorageLayout = nullptr;
+  const llvm::MDNode *subsequent_write_tags = nullptr;
 
   ReverseCacheKey replaceTypeInfo(const FnTypeInfo &newTypeInfo) const {
     return {todiff,
@@ -237,7 +243,8 @@ struct ReverseCacheKey {
             newTypeInfo,
             runtimeActivity,
             strongZero,
-            callerStorageLayout};
+            callerStorageLayout,
+            subsequent_write_tags};
   }
   /*
   inline bool operator==(const ReverseCacheKey& rhs) const {
@@ -282,6 +289,10 @@ struct ReverseCacheKey {
       return true;
     if (rhs.subsequent_calls_may_write < subsequent_calls_may_write)
       return false;
+
+    if (subsequent_write_tags != rhs.subsequent_write_tags)
+      return std::less<const llvm::MDNode *>()(subsequent_write_tags,
+                                                rhs.subsequent_write_tags);
 
     if (std::lexicographical_compare(
             overwritten_args.begin(), overwritten_args.end(),
@@ -561,6 +572,7 @@ public:
     bool strongZero;
 
     bool callerProvidesStorage;
+    const llvm::MDNode *subsequent_write_tags = nullptr;
 
     inline bool operator<(const AugmentedCacheKey &rhs) const {
       if (callerProvidesStorage != rhs.callerProvidesStorage)
@@ -588,6 +600,10 @@ public:
         return true;
       if (rhs.subsequent_calls_may_write < subsequent_calls_may_write)
         return false;
+
+      if (subsequent_write_tags != rhs.subsequent_write_tags)
+        return std::less<const llvm::MDNode *>()(subsequent_write_tags,
+                                                  rhs.subsequent_write_tags);
 
       if (std::lexicographical_compare(
               overwritten_args.begin(), overwritten_args.end(),
@@ -687,7 +703,8 @@ public:
       const std::vector<bool> _overwritten_args,
       const std::vector<bool> &nowrite_shadows, bool forceAnonymousTape,
       bool runtimeActivity, bool strongZero, unsigned width, bool AtomicAdd,
-      bool omp = false, bool callerProvidesStorage = false);
+      bool omp = false, bool callerProvidesStorage = false,
+      const llvm::MDNode *subsequent_write_tags = nullptr);
 
   std::map<ReverseCacheKey, llvm::Function *> ReverseCachedFunctions;
 
@@ -704,6 +721,7 @@ public:
     const FnTypeInfo typeInfo;
     bool runtimeActivity;
     bool strongZero;
+    const llvm::MDNode *subsequent_write_tags = nullptr;
 
     inline bool operator<(const ForwardCacheKey &rhs) const {
       if (todiff < rhs.todiff)
@@ -729,6 +747,10 @@ public:
         return true;
       if (rhs.subsequent_calls_may_write < subsequent_calls_may_write)
         return false;
+
+      if (subsequent_write_tags != rhs.subsequent_write_tags)
+        return std::less<const llvm::MDNode *>()(subsequent_write_tags,
+                                                  rhs.subsequent_write_tags);
 
       if (std::lexicographical_compare(
               overwritten_args.begin(), overwritten_args.end(),
@@ -830,7 +852,8 @@ public:
                     llvm::Type *additionalArg, const FnTypeInfo &typeInfo,
                     uint8_t subsequent_calls_may_write,
                     const std::vector<bool> _overwritten_args,
-                    const AugmentedReturn *augmented, bool omp = false);
+                    const AugmentedReturn *augmented, bool omp = false,
+                    const llvm::MDNode *subsequent_write_tags = nullptr);
 
   /// Create a function batched in its inputs.
   ///  \p context the instruction which requested this batch (or null).
