@@ -2158,8 +2158,13 @@ bool TypeAnalyzer::considerPaddingLoads() {
     for (Instruction &I : BB) {
       auto *Load = dyn_cast<LoadInst>(&I);
       if (!Load || !Load->getType()->isIntOrIntVectorTy() ||
-          isa<ScalableVectorType>(Load->getType()) ||
-          getAnalysis(Load).isKnown())
+          isa<ScalableVectorType>(Load->getType()))
+        continue;
+      // A load may also read data, such as an int and the padding after it
+      // as one i64: its data bytes keep their type, and only the bytes that
+      // nothing typed are considered.
+      TypeTree Known = getAnalysis(Load);
+      if (Known[{-1}] != BaseType::Unknown)
         continue;
 
       // The object the load reads at a constant offset, and the type it was
@@ -2202,8 +2207,19 @@ bool TypeAnalyzer::considerPaddingLoads() {
       if ((uint64_t)Offset + LoadSize > ElementSize * Count)
         continue;
       Type *Object = Count == 1 ? Declared : ArrayType::get(Declared, Count);
-      if (!onlyPaddingBytes(Object, Offset, LoadSize, DL))
+      TypeTree Padding;
+      bool AllPadding = true;
+      for (uint64_t B = 0; B < LoadSize; ++B) {
+        if (Known[{(int)B}] == BaseType::Unknown &&
+            onlyPaddingBytes(Object, Offset + B, 1, DL))
+          Padding.insert({(int)B}, BaseType::Anything);
+        else
+          AllPadding = false;
+      }
+      if (!Padding.isKnown())
         continue;
+      if (AllPadding)
+        Padding = TypeTree(BaseType::Anything).Only(-1, Load);
 
       if (EnzymePrintType) {
         llvm::errs() << "padding load ";
@@ -2211,9 +2227,11 @@ bool TypeAnalyzer::considerPaddingLoads() {
           Load->print(llvm::errs(), *MST);
         else
           llvm::errs() << *Load;
+        if (!AllPadding)
+          llvm::errs() << " bytes " << Padding.str();
         llvm::errs() << "\n";
       }
-      updateAnalysis(Load, TypeTree(BaseType::Anything).Only(-1, Load), Load);
+      updateAnalysis(Load, Padding, Load);
       Changed = true;
     }
   }

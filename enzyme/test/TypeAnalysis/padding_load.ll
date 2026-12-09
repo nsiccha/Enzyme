@@ -3,6 +3,7 @@
 ; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %OPnewLoadEnzyme -passes="print-type-analysis" -type-analysis-func=elements -S -o /dev/null | FileCheck %s --check-prefix=ELEMENTS; fi
 ; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %OPnewLoadEnzyme -passes="print-type-analysis" -type-analysis-func=byval -S -o /dev/null | FileCheck %s --check-prefix=BYVAL; fi
 ; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %OPnewLoadEnzyme -passes="print-type-analysis" -type-analysis-func=data -S -o /dev/null | FileCheck %s --check-prefix=DATA; fi
+; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %OPnewLoadEnzyme -passes="print-type-analysis" -type-analysis-func=lane -S -o /dev/null | FileCheck %s --check-prefix=LANE; fi
 ; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %OPnewLoadEnzyme -passes="print-type-analysis" -type-analysis-func=written -S -o /dev/null | FileCheck %s --check-prefix=WRITTEN; fi
 ; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %OPnewLoadEnzyme -passes="print-type-analysis" -type-analysis-func=moved -S -o /dev/null | FileCheck %s --check-prefix=MOVED; fi
 
@@ -12,7 +13,9 @@
 ; so the load, a phi merging two of them and the stores of that phi had no
 ; type, and Reverse stopped with "Cannot deduce type of phi". Bytes that the
 ; declared type of a stack object leaves as padding hold no value: a load
-; that reads only those, and that nothing else types, is typed Anything.
+; that reads only those, and that nothing else types, is typed Anything. A
+; load that also reads data has only its padding bytes that nothing types
+; typed Anything.
 
 target datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"
 target triple = "wasm32-unknown-unknown"
@@ -89,7 +92,8 @@ entry:
 
 ; Bytes that hold data in the declared type stay untyped: the second i32 of
 ; {i32, i32, i64}, the pointer of %rec read together with the padding after
-; it, and bytes of a pointer argument, whose object may have any layout.
+; it, whose padding alone is typed, and bytes of a pointer argument, whose
+; object may have any layout.
 define void @data(ptr %arg) {
 entry:
   %ints = alloca { i32, i32, i64 }, align 8
@@ -104,8 +108,33 @@ entry:
 
 ; DATA: data
 ; DATA: %v = load i32, ptr %p, align 4: {}
-; DATA: %w = load i64, ptr %tmp, align 8: {}
+; DATA: %w = load i64, ptr %tmp, align 8: {[4]:Anything, [5]:Anything, [6]:Anything, [7]:Anything}
 ; DATA: %x = load i32, ptr %q, align 4: {}
+
+; An int32_t and the four bytes of padding after it in {int32_t, int64_t},
+; read as one i64 or as <2 x i32>, as SROA and the SLP vectorizer read them
+; when they split a copy of the record. The int keeps its type and the
+; padding is typed Anything.
+define void @lane(i1 %c) {
+entry:
+  %tmp = alloca { i32, i64 }, align 8
+  store i32 7, ptr %tmp, align 8
+  br i1 %c, label %read, label %join
+
+read:
+  %w = load i64, ptr %tmp, align 8
+  %v = load <2 x i32>, ptr %tmp, align 8
+  br label %join
+
+join:
+  %m = phi i64 [ 4294967295, %entry ], [ %w, %read ]
+  %n = phi <2 x i32> [ <i32 -1, i32 0>, %entry ], [ %v, %read ]
+  ret void
+}
+
+; LANE: lane
+; LANE: %w = load i64, ptr %tmp, align 8: {[0]:Integer, [1]:Integer, [2]:Integer, [3]:Integer, [4]:Anything, [5]:Anything, [6]:Anything, [7]:Anything}
+; LANE: %v = load <2 x i32>, ptr %tmp, align 8: {[0]:Integer, [1]:Integer, [2]:Integer, [3]:Integer, [4]:Anything, [5]:Anything, [6]:Anything, [7]:Anything}
 
 ; Bytes of the padding that something writes keep the type written there.
 define void @written(float %f) {
