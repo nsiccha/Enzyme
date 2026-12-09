@@ -4227,6 +4227,118 @@ bool freshResultStaysUnpublished(Value *obj, TargetLibraryInfo &TLI) {
   return true;
 }
 
+// Whether the integer value V, loaded from memory, stays a number: no use of
+// it, through arithmetic, casts other than to a pointer, phis and selects,
+// turns it into a pointer, leaves the function, or reaches memory or a call.
+static bool staysNumber(Value *V) {
+  SmallVector<Value *, 4> todo = {V};
+  SmallPtrSet<Value *, 8> seen;
+  while (!todo.empty()) {
+    Value *cur = todo.pop_back_val();
+    if (!seen.insert(cur).second)
+      continue;
+    for (User *U : cur->users()) {
+      if (isa<ICmpInst, FCmpInst, SIToFPInst, UIToFPInst>(U))
+        continue;
+      if (auto GEP = dyn_cast<GetElementPtrInst>(U))
+        if (GEP->getPointerOperand() != cur)
+          continue;
+      if (isa<BinaryOperator, TruncInst, ZExtInst, SExtInst, FreezeInst,
+              PHINode, SelectInst>(U)) {
+        todo.push_back(U);
+        continue;
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+// getArgumentReadTags, adding to tags. active holds the functions whose scan
+// is running, so that a recursive call fails instead of looping.
+static bool collectArgumentReadTags(Function &F, unsigned argNo,
+                                    SmallVectorImpl<MDNode *> &tags,
+                                    SmallPtrSetImpl<Function *> &active) {
+  // A definition the linker may replace by one that behaves differently, or
+  // a function whose derivative is a custom rule or call handler rather than
+  // its body.
+  if (F.empty() || F.isInterposable() || argNo >= F.arg_size() ||
+      hasMetadata(&F, "enzyme_augment") || hasMetadata(&F, "enzyme_gradient") ||
+      hasMetadata(&F, "enzyme_derivative") ||
+      hasMetadata(&F, "enzyme_splitderivative") ||
+      customCallHandlers.count(getFuncName(&F)))
+    return false;
+  Argument *A = F.getArg(argNo);
+  if (!A->getType()->isPointerTy() || !active.insert(&F).second)
+    return false;
+  SmallVector<Value *, 8> todo = {A};
+  SmallPtrSet<Value *, 8> seen;
+  while (!todo.empty()) {
+    Value *V = todo.pop_back_val();
+    if (!seen.insert(V).second)
+      continue;
+    for (Use &U : V->uses()) {
+      auto I = dyn_cast<Instruction>(U.getUser());
+      if (!I)
+        return false;
+      if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst, PHINode,
+              SelectInst>(I)) {
+        todo.push_back(I);
+        continue;
+      }
+      // A comparison reads no memory.
+      if (isa<ICmpInst>(I))
+        continue;
+      // A load of numbers. A loaded pointer, or a loaded integer that may
+      // become one, reaches further memory.
+      if (auto LI = dyn_cast<LoadInst>(I)) {
+        auto tag = LI->getMetadata(LLVMContext::MD_tbaa);
+        Type *T = LI->getType()->getScalarType();
+        if (!tag || !(T->isFloatingPointTy() ||
+                      (T->isIntegerTy() && staysNumber(LI))))
+          return false;
+        if (!llvm::is_contained(tags, tag))
+          tags.push_back(tag);
+        continue;
+      }
+      // A store through the pointer reads nothing; storing the pointer
+      // itself captures it.
+      if (auto SI = dyn_cast<StoreInst>(I)) {
+        if (SI->getValueOperand() != V)
+          continue;
+        return false;
+      }
+      // An argument of a direct call to a function that reads through it as
+      // this function may.
+      if (auto CB = dyn_cast<CallBase>(I)) {
+        auto Callee = CB->getCalledFunction();
+        if (!Callee || !CB->isArgOperand(&U) || CB->hasOperandBundles() ||
+            Callee->getCallingConv() != CB->getCallingConv() ||
+            customCallHandlers.count(getFuncNameFromCall(CB)))
+          return false;
+        unsigned calleeArg = CB->getArgOperandNo(&U);
+        if (calleeArg >= Callee->arg_size() || CB->isByValArgument(calleeArg) ||
+            !collectArgumentReadTags(*Callee, calleeArg, tags, active))
+          return false;
+        continue;
+      }
+      return false;
+    }
+  }
+  active.erase(&F);
+  return true;
+}
+
+bool getArgumentReadTags(Function &F, unsigned argNo,
+                         SmallVectorImpl<MDNode *> &tags) {
+  tags.clear();
+  SmallPtrSet<Function *, 4> active;
+  if (collectArgumentReadTags(F, argNo, tags, active))
+    return true;
+  tags.clear();
+  return false;
+}
+
 // Whether every return of F, outside paths that throw, is a fresh allocation
 // made in F (getFreshPointerHeaderAllocations) whose fresh field still holds
 // the allocator's pointer, and all declare one field offset: F then makes the

@@ -1,0 +1,167 @@
+; RUN: if [ %llvmver -ge 15 ]; then %opt < %s %OPnewLoadEnzyme -passes="preserve-nvvm,enzyme,function(mem2reg,instsimplify,%simplifycfg)" -enzyme-preopt=false -S | FileCheck %s; fi
+
+; As cache-fresh-array-byval-view.ll, but matvec records the address of its
+; copy of the view in a global before it takes the block: the allocator, or
+; any code it runs, could then store the block's address into the copy before
+; matvec loads the data pointer from it. That load carries no type-based
+; access tag, so the tags cannot rule this out either, and the augmented
+; matvec keeps a copy of the matrix. body receives the view as a constant
+; argument instead of building it: on LLVM 16, the store of the constant
+; matrix pointer into a view that a call may capture is a mixed-activity error.
+
+%view = type { ptr, i64, i64 }
+
+@.free = private unnamed_addr constant [5 x i8] c"free\00"
+@.dealloc = private unnamed_addr constant [5 x i8] c"-1,0\00"
+@__enzyme_function_like_give = internal global [2 x ptr] [ptr @give, ptr @.free]
+@__enzyme_allocation_like_take = internal global [4 x ptr] [ptr @take, ptr inttoptr (i64 1 to ptr), ptr @.dealloc, ptr @give]
+@llvm.compiler.used = appending global [2 x ptr] [ptr @__enzyme_function_like_give, ptr @__enzyme_allocation_like_take], section "llvm.metadata"
+
+@last_view = global ptr null
+
+declare void @__enzyme_autodiff(...)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+
+; A block of at least n bytes from the workspace ws, and its return.
+declare ptr @take(ptr, i64)
+declare void @give(ptr, ptr)
+
+; r = m * x in a block {data, next, elements...} linked into the context
+; {error, first, workspace} before m.data is loaded.
+define linkonce_odr { ptr, i64 } @matvec(ptr %ctx, ptr readonly byval(%view) %m, ptr %x) {
+entry:
+  %rowsp = getelementptr inbounds i8, ptr %m, i64 8
+  %rows = load i64, ptr %rowsp, !tbaa !13
+  %err = load i32, ptr %ctx, !tbaa !14
+  %ok = icmp eq i32 %err, 0
+  br i1 %ok, label %alloc, label %exit
+alloc:
+  %bytes = shl i64 %rows, 3
+  %size = add i64 %bytes, 16
+  %wsp = getelementptr inbounds i8, ptr %ctx, i64 16
+  %ws = load ptr, ptr %wsp, !tbaa !15
+  store ptr %m, ptr @last_view, !tbaa !12
+  %block = call ptr @take(ptr %ws, i64 %size)
+  %none = icmp eq ptr %block, null
+  br i1 %none, label %fail, label %start
+fail:
+  store i32 5, ptr %ctx, !tbaa !14
+  br label %exit
+start:
+  %r = getelementptr inbounds i8, ptr %block, i64 16
+  store ptr %r, ptr %block, !tbaa !16
+  %firstp = getelementptr inbounds i8, ptr %ctx, i64 8
+  %first = load ptr, ptr %firstp, !tbaa !10
+  %nextp = getelementptr inbounds i8, ptr %block, i64 8
+  store ptr %first, ptr %nextp, !tbaa !17
+  store ptr %block, ptr %firstp, !tbaa !10
+  call void @llvm.memset.p0.i64(ptr %r, i8 0, i64 %bytes, i1 false)
+  %colsp = getelementptr inbounds i8, ptr %m, i64 16
+  %cols = load i64, ptr %colsp, !tbaa !18
+  %a = load ptr, ptr %m
+  %xd = load ptr, ptr %x, !tbaa !19
+  br label %outer
+outer:
+  %j = phi i64 [ 0, %start ], [ %j.next, %latch ]
+  %xjp = getelementptr inbounds double, ptr %xd, i64 %j
+  %xj = load double, ptr %xjp, !tbaa !20
+  %off = mul i64 %j, %rows
+  %col = getelementptr inbounds double, ptr %a, i64 %off
+  br label %inner
+inner:
+  %i = phi i64 [ 0, %outer ], [ %i.next, %inner ]
+  %cp = getelementptr inbounds double, ptr %col, i64 %i
+  %c = load double, ptr %cp, !tbaa !20
+  %rp = getelementptr inbounds double, ptr %r, i64 %i
+  %rv = load double, ptr %rp, !tbaa !20
+  %prod = fmul double %c, %xj
+  %sum = fadd double %rv, %prod
+  store double %sum, ptr %rp, !tbaa !20
+  %i.next = add nuw nsw i64 %i, 1
+  %idone = icmp eq i64 %i.next, %rows
+  br i1 %idone, label %latch, label %inner
+latch:
+  %j.next = add nuw nsw i64 %j, 1
+  %jdone = icmp eq i64 %j.next, %cols
+  br i1 %jdone, label %exit, label %outer
+exit:
+  %res = phi ptr [ null, %entry ], [ null, %fail ], [ %r, %latch ]
+  %agg = insertvalue { ptr, i64 } poison, ptr %res, 0
+  %agg2 = insertvalue { ptr, i64 } %agg, i64 %rows, 1
+  ret { ptr, i64 } %agg2
+}
+
+define double @body(ptr %m, i64 %rows, i64 %cols, ptr %x, ptr %ws) {
+entry:
+  %xa = alloca { ptr, i64 }
+  %ctx = alloca { i32, ptr, ptr }
+  store ptr %x, ptr %xa
+  %xnp = getelementptr inbounds i8, ptr %xa, i64 8
+  store i64 %cols, ptr %xnp
+  store i32 0, ptr %ctx
+  %firstp = getelementptr inbounds i8, ptr %ctx, i64 8
+  store ptr null, ptr %firstp
+  %wsp = getelementptr inbounds i8, ptr %ctx, i64 16
+  store ptr %ws, ptr %wsp
+  %y = call { ptr, i64 } @matvec(ptr %ctx, ptr byval(%view) %m, ptr %xa)
+  %yd = extractvalue { ptr, i64 } %y, 0
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %s = phi double [ 0.0, %entry ], [ %s.next, %loop ]
+  %yp = getelementptr inbounds double, ptr %yd, i64 %i
+  %yv = load double, ptr %yp
+  %sq = fmul double %yv, %yv
+  %s.next = fadd double %s, %sq
+  %i.next = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %i.next, %rows
+  br i1 %done, label %release, label %loop
+release:
+  %first = load ptr, ptr %firstp
+  %empty = icmp eq ptr %first, null
+  br i1 %empty, label %exit, label %free
+free:
+  %node = phi ptr [ %first, %release ], [ %next, %free ]
+  %nextp = getelementptr inbounds i8, ptr %node, i64 8
+  %next = load ptr, ptr %nextp
+  call void @give(ptr %node, ptr %ws)
+  %last = icmp eq ptr %next, null
+  br i1 %last, label %exit, label %free
+exit:
+  ret double %s.next
+}
+
+define void @test(ptr %m, i64 %rows, i64 %cols, ptr %x, ptr %dx, ptr %ws) {
+entry:
+  call void (...) @__enzyme_autodiff(ptr @body, metadata !"enzyme_const", ptr %m, i64 %rows, i64 %cols, ptr %x, ptr %dx, metadata !"enzyme_const", ptr %ws)
+  ret void
+}
+
+!0 = !{!"Simple C++ TBAA"}
+!1 = !{!"omnipotent char", !0, i64 0}
+!2 = !{!"any pointer", !1, i64 0}
+!3 = !{!"p1 owner", !2, i64 0}
+!4 = !{!"p1 double", !2, i64 0}
+!5 = !{!"int", !1, i64 0}
+!6 = !{!"p1 workspace", !2, i64 0}
+!7 = !{!"context", !5, i64 0, !3, i64 8, !6, i64 16}
+!8 = !{!"long", !1, i64 0}
+!9 = !{!"matrix_view", !4, i64 0, !8, i64 8, !8, i64 16}
+!10 = !{!7, !3, i64 8}
+!11 = !{!9, !4, i64 0}
+!12 = !{!2, !2, i64 0}
+!13 = !{!9, !8, i64 8}
+!14 = !{!7, !5, i64 0}
+!15 = !{!7, !6, i64 16}
+!21 = !{!"owner", !4, i64 0, !3, i64 8}
+!16 = !{!21, !4, i64 0}
+!17 = !{!21, !3, i64 8}
+!18 = !{!9, !8, i64 16}
+!22 = !{!"array", !4, i64 0, !8, i64 8}
+!19 = !{!22, !4, i64 0}
+!23 = !{!"double", !1, i64 0}
+!20 = !{!23, !23, i64 0}
+
+; CHECK: define internal {{.*}} @augmented_matvec{{.*}}(
+; CHECK-NOT: {{^}}}{{$}}
+; CHECK: call {{.*}}@malloc

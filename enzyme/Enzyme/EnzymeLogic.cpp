@@ -1571,6 +1571,21 @@ struct CacheAnalysis {
     return isa<Argument>(obj);
   }
 
+  // Whether nothing writes the memory obj points to while this function
+  // runs, so that a pointer loaded from it held its value when the function
+  // began, like a pointer the function received: obj is a pointer argument
+  // the function only reads through, and either noalias says no other pointer
+  // writes that memory during the call, or it is a byval copy made for this
+  // call whose address the function does not capture. clang passes a C++
+  // struct such as an array view by value this way once the arguments no
+  // longer fit in registers.
+  static bool isUnchangedArgumentMemory(Value *obj) {
+    auto arg = dyn_cast<Argument>(obj);
+    return arg && arg->getType()->isPointerTy() && arg->onlyReadsMemory() &&
+           (arg->hasNoAliasAttr() ||
+            (arg->hasByValAttr() && arg->hasNoCaptureAttr()));
+  }
+
   // Whether I writes only an object this function creates: a stack slot, or
   // the result of a noalias call such as an allocation. A pointer the
   // function received (isReceivedPointer) cannot point to it.
@@ -1607,8 +1622,12 @@ struct CacheAnalysis {
   // list head. A callee's fresh result must also stay unpublished during its
   // call (freshResultStaysUnpublished). Created objects include the results
   // of functions registered with __enzyme_allocation_like, such as a
-  // workspace's allocator. This assumes nothing about which memory the
-  // arguments share beyond what the type-based access tags state.
+  // workspace's allocator. A pointer loaded from argument memory that nothing
+  // writes during the call (isUnchangedArgumentMemory), such as the data
+  // pointer of an array view passed by value, held its value when the
+  // function began, so it is treated as a pointer the function received.
+  // This assumes nothing about which memory the arguments share beyond what
+  // the type-based access tags state.
   bool writesOnlyStorageUnreadBy(Instruction *write, Instruction &li) {
     auto load = dyn_cast<LoadInst>(&li);
     if (!load)
@@ -1627,6 +1646,9 @@ struct CacheAnalysis {
       if (!readPtr ||
           !isReceivedPointer(getBaseObject(readPtr->getPointerOperand())))
         return false;
+      if (isUnchangedArgumentMemory(
+              getBaseObject(readPtr->getPointerOperand())))
+        readPtr = nullptr;
     }
     for (auto obj : getBaseObjects(ptr)) {
       if (isa<ConstantPointerNull, UndefValue>(obj))
@@ -1681,12 +1703,10 @@ struct CacheAnalysis {
     return is_overwritten_argument(obj);
   }
 
-  /// Whether TBAA allows a store with one of subsequent_write_tags to write
-  /// memory that an access with tag read, through ptr, reads. Without a tag
-  /// for the read it does. TBAA compares only the tags, not ptr.
-  bool tbaaMayAliasAny(const MDNode *read, Value *ptr) {
-    if (!read || !subsequent_write_tags)
-      return true;
+  /// Whether TBAA allows a store with access tag write to write memory that
+  /// an access with tag read, through ptr, reads. TBAA compares only the
+  /// tags, not ptr.
+  bool tbaaTagsMayAlias(const MDNode *read, const MDNode *write, Value *ptr) {
 #if LLVM_VERSION_MAJOR >= 20
     TypeBasedAAResult TBAA(/*UsingTypeSanitizer*/ false);
 #else
@@ -1697,23 +1717,58 @@ struct CacheAnalysis {
 #else
     SimpleAAQueryInfo AAQI;
 #endif
-    AAMDNodes readInfo;
+    AAMDNodes readInfo, writeInfo;
     readInfo.TBAA = const_cast<MDNode *>(read);
+    writeInfo.TBAA = const_cast<MDNode *>(write);
     const MemoryLocation readLoc(ptr, LocationSize::beforeOrAfterPointer(),
                                  readInfo);
-    for (auto &op : subsequent_write_tags->operands()) {
-      AAMDNodes writeInfo;
-      writeInfo.TBAA = cast<MDNode>(op.get());
-      const MemoryLocation writeLoc(ptr, LocationSize::beforeOrAfterPointer(),
-                                    writeInfo);
+    const MemoryLocation writeLoc(ptr, LocationSize::beforeOrAfterPointer(),
+                                  writeInfo);
 #if LLVM_VERSION_MAJOR >= 16
-      if (TBAA.alias(readLoc, writeLoc, AAQI, nullptr) != AliasResult::NoAlias)
+    return TBAA.alias(readLoc, writeLoc, AAQI, nullptr) != AliasResult::NoAlias;
 #else
-      if (TBAA.alias(readLoc, writeLoc, AAQI) != AliasResult::NoAlias)
+    return TBAA.alias(readLoc, writeLoc, AAQI) != AliasResult::NoAlias;
 #endif
+  }
+
+  /// Whether TBAA allows a store with one of subsequent_write_tags to write
+  /// memory that an access with tag read, through ptr, reads. Without a tag
+  /// for the read it does. TBAA compares only the tags, not ptr.
+  bool tbaaMayAliasAny(const MDNode *read, Value *ptr) {
+    if (!read || !subsequent_write_tags)
+      return true;
+    for (auto &op : subsequent_write_tags->operands())
+      if (tbaaTagsMayAlias(read, cast<MDNode>(op.get()), ptr))
         return true;
-    }
     return false;
+  }
+
+  // getArgumentReadTags answers per callee argument: the tags, or none when
+  // the callee may read through the argument otherwise.
+  std::map<std::pair<Function *, unsigned>,
+           std::optional<SmallVector<MDNode *, 2>>>
+      argumentReadTags;
+
+  // The type-based access tags with which call's callee reads through its
+  // argument i (getArgumentReadTags), or null when that is not known or it
+  // reads nothing through it. A callee with a custom call handler is
+  // differentiated by the handler, not its body, so its body says nothing.
+  const SmallVectorImpl<MDNode *> *calleeReadTags(CallBase *call, unsigned i) {
+    auto Callee = call->getCalledFunction();
+    if (!Callee || Callee->getCallingConv() != call->getCallingConv() ||
+        call->hasOperandBundles() || i >= Callee->arg_size() ||
+        customCallHandlers.count(getFuncNameFromCall(call)))
+      return nullptr;
+    auto key = std::make_pair(Callee, i);
+    auto found = argumentReadTags.find(key);
+    if (found == argumentReadTags.end()) {
+      SmallVector<MDNode *, 2> tags;
+      std::optional<SmallVector<MDNode *, 2>> result;
+      if (getArgumentReadTags(*Callee, i, tags) && !tags.empty())
+        result = tags;
+      found = argumentReadTags.emplace(key, std::move(result)).first;
+    }
+    return found->second ? &*found->second : nullptr;
   }
 
   /// The one type of all memory that pointer p points to, or Unknown when
@@ -2157,6 +2212,19 @@ struct CacheAnalysis {
         reads_constant_memory = true;
 
       bool init_safe = !is_origin_overwritten(obj, read);
+      // The callee reads through this argument only with tagged loads
+      // (calleeReadTags): writes after this function returns whose tags
+      // cannot alias any of them, such as a status code its caller stores,
+      // cannot change what it read.
+      if (!init_safe && callsite_op->getArgOperand(i)->getType()->isPointerTy())
+        if (auto readTags = calleeReadTags(callsite_op, i)) {
+          init_safe = true;
+          for (auto tag : *readTags)
+            if (is_origin_overwritten(obj, read, tag)) {
+              init_safe = false;
+              break;
+            }
+        }
       if (!init_safe) {
         if (!TR.anyPointer(obj))
           init_safe = true;
@@ -2324,6 +2392,23 @@ struct CacheAnalysis {
           reliesOnDisjointConstantArguments();
           continue;
         }
+
+        // A store whose access tag cannot alias any tag the callee reads
+        // through this argument with (calleeReadTags) cannot change what the
+        // callee read through it (see SubsequentWriteTBAA).
+        if (kind == SubsequentWriteTBAA &&
+            callsite_op->getArgOperand(i)->getType()->isPointerTy())
+          if (auto readTags = calleeReadTags(callsite_op, i)) {
+            bool mayAlias = false;
+            for (auto readTag : *readTags)
+              if (tbaaTagsMayAlias(readTag, tag,
+                                   callsite_op->getArgOperand(i))) {
+                mayAlias = true;
+                break;
+              }
+            if (!mayAlias)
+              continue;
+          }
 
         if (!callsite_op->getArgOperand(i)->getType()->isPointerTy() ||
             ((!writesCreatedObject || !isReceivedPointer(objs[i])) &&

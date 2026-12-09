@@ -198,6 +198,20 @@ bool keepsAllocationUnpublished(llvm::Instruction *alloc,
 bool freshResultStaysUnpublished(llvm::Value *obj,
                                  llvm::TargetLibraryInfo &TLI);
 
+/// Whether F reads through pointers based on its argument argNo only with
+/// loads of numbers that carry a type-based access tag, collecting those tags
+/// into tags. Pointers based on the argument may be compared, stored through
+/// and passed to a direct call of a function that reads through them in the
+/// same way, but not stored themselves or passed on otherwise, and a loaded
+/// integer must not become a pointer or leave the function. F then reads no
+/// memory beyond the argument's through it, and a write after a call to F
+/// whose own tag TBAA says cannot alias any of tags cannot change what F read
+/// through that argument. False for a body the linker may replace, for a
+/// function whose derivative is a custom rule or call handler rather than its
+/// body, and for a recursive call.
+bool getArgumentReadTags(llvm::Function &F, unsigned argNo,
+                         llvm::SmallVectorImpl<llvm::MDNode *> &tags);
+
 class PreProcessCache {
 public:
   PreProcessCache();
