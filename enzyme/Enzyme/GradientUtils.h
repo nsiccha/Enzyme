@@ -978,6 +978,16 @@ public:
   /// Returns nullptr otherwise.
   llvm::Loop *getWholeAllocationCacheLoop(const llvm::Value *V) const;
 
+  /// Whether `load` reads an allocation that is rematerialized in each
+  /// iteration of a loop which does not contain the block `BB`. Such a load is
+  /// reloadable only within that loop, where the allocation holds the
+  /// contents of the current iteration. Recomputed at `BB` it would read the
+  /// contents of another iteration, or memory not yet written (e.g. a loop
+  /// limit hoisted to the preheader of an enclosing loop). `BB` may be an
+  /// original or reverse block of the new function.
+  bool isRematerializedLoadOutsideLoop(const llvm::LoadInst *load,
+                                       llvm::BasicBlock *BB) const;
+
   /// Given an original allocation, set Counts to the original values whose
   /// product, multiplied by EltSize, is the number of bytes allocated, and set
   /// Alignment to the known alignment of the allocation. Returns false if the

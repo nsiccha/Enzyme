@@ -1794,6 +1794,11 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
             legalRecompute(load, available, &BuilderM, /*reverse*/ false,
                            /*legalRecomputeCache*/ false);
       }
+      // legalRecompute treats every load of a rematerializable allocation as
+      // reloadable, which holds only within the loop that rematerializes it.
+      if (legalMove &&
+          isRematerializedLoadOutsideLoop(load, BuilderM.GetInsertBlock()))
+        legalMove = false;
     }
     if (!legalMove) {
       auto &warnMap = UnwrappedWarnings[load];
@@ -12547,6 +12552,29 @@ GradientUtils::getWholeAllocationCacheLoop(const llvm::Value *V) const {
   if (!needsCacheWholeAllocation(V))
     return nullptr;
   return L;
+}
+
+bool GradientUtils::isRematerializedLoadOutsideLoop(const LoadInst *load,
+                                                    BasicBlock *BB) const {
+  const LoadInst *orig = load;
+  if (load->getParent()->getParent() == newFunc)
+    orig = dyn_cast_or_null<LoadInst>(isOriginal(load));
+  else if (load->getParent()->getParent() != oldFunc)
+    return false;
+  if (!orig)
+    return false;
+  auto found = rematerializableAllocations.find(
+      const_cast<Value *>(getBaseObject(orig->getPointerOperand())));
+  if (found == rematerializableAllocations.end() || !found->second.LI)
+    return false;
+  auto rfound = reverseBlockToPrimal.find(BB);
+  if (rfound != reverseBlockToPrimal.end())
+    BB = rfound->second;
+  if (BB->getParent() != oldFunc)
+    BB = isOriginal(BB);
+  if (!BB)
+    return false;
+  return !found->second.LI->contains(BB);
 }
 
 bool GradientUtils::getOrigAllocationSize(Instruction *orig,
