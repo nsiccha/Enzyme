@@ -157,6 +157,24 @@ bool returnsFreshAllocation(llvm::Function &F, llvm::TargetLibraryInfo &TLI,
 llvm::CallBase *getFreshResultCall(llvm::Value *obj,
                                    llvm::TargetLibraryInfo &TLI);
 
+/// Whether obj, a base object, is a pointer loaded from a field of a stack
+/// slot of its function (an alloca, or the allocation marked enzyme_fromstack
+/// that replaces one) that only ever holds null or memory allocated during
+/// that function's call: each write into the field is a call returning such a
+/// pointer through the slot as its sret result (a callee's fresh result, as
+/// getFreshResultCall finds it for a result returned by value), a store of
+/// such a pointer, or a copy of another such field, and the slot's address is
+/// not passed on otherwise. A C++ helper returning a { ptr, i64 } array on a
+/// 32-bit target, such as wasm32, returns it this way. With createdAfter, each
+/// instruction of obj's function that creates such memory (an allocation, a
+/// call returning a fresh result by value, or a call writing the field as its
+/// sret result) must also satisfy createdAfter, so that the memory is new
+/// relative to a point of that function, as the cache analysis requires of a
+/// later write into new storage.
+bool loadsFreshSretResult(
+    llvm::Value *obj, llvm::TargetLibraryInfo &TLI,
+    llvm::function_ref<bool(llvm::Instruction *)> createdAfter = nullptr);
+
 /// Whether no instruction that may run after alloc, an object its function
 /// creates (allocValue: its value, alloc's extracted result for a callee's
 /// fresh aggregate result), and before a later run of before (null: before

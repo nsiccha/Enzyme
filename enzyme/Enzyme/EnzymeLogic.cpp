@@ -1340,6 +1340,15 @@ struct CacheAnalysis {
     if (auto fresh = freshResultCall(obj))
       return isa<CallInst>(fresh) && callOutsideLoop &&
              OrigDT.dominates(callsite, fresh);
+    // The same memory returned through a stack slot as a later call's sret
+    // result, as C++ returns a { ptr, i64 } array on a 32-bit target such as
+    // wasm32 (loadsFreshSretResult): every allocation or call of this function
+    // that puts memory into the slot's field follows callsite.
+    if (EnzymeDetectReadThrow && callOutsideLoop &&
+        loadsFreshSretResult(obj, TLI, [&](Instruction *created) {
+          return isa<CallInst>(created) && OrigDT.dominates(callsite, created);
+        }))
+      return true;
     auto ld = dyn_cast<LoadInst>(obj);
     if (!ld)
       return false;

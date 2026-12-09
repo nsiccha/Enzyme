@@ -3234,6 +3234,14 @@ bool ReadOnlyOrThrowDetector::run(
         local = true;
       return true;
     }
+    // The same fresh result returned through a stack slot as the callee's
+    // sret result (loadsFreshSretResult), as C++ returns a { ptr, i64 } array
+    // on a 32-bit target such as wasm32.
+    if (loadsFreshSretResult(Obj, TLI)) {
+      if (needLocal())
+        local = true;
+      return true;
+    }
     if (auto fields = freshFields(Obj)) {
       if (needLocal() && freshReaches(Obj, *fields))
         local = true;
@@ -3774,6 +3782,251 @@ bool returnsFreshAllocation(Function &F, TargetLibraryInfo &TLI, int index) {
 CallBase *getFreshResultCall(Value *obj, TargetLibraryInfo &TLI) {
   SmallPtrSet<Function *, 4> active;
   return freshResultCall(obj, TLI, active);
+}
+
+namespace {
+// The state of one loadsFreshSretResult query.
+struct FreshSretQuery {
+  TargetLibraryInfo &TLI;
+  // The function of the queried load and, if set, what its instructions that
+  // create memory stored into a field must satisfy (createdAfter).
+  Function *top;
+  function_ref<bool(Instruction *)> createdAfter;
+  // Functions whose fresh result is being decided (freshResultCall), and
+  // slots or sret arguments whose field is being checked.
+  SmallPtrSet<Function *, 4> active;
+  SmallPtrSet<Value *, 4> visiting;
+
+  // Whether I, which creates memory, satisfies createdAfter where it applies.
+  bool createdInTime(Instruction *I) const {
+    return !createdAfter || I->getFunction() != top || createdAfter(I);
+  }
+};
+} // namespace
+
+static bool fieldHoldsOnlyFreshPointers(Value *start, int64_t field,
+                                        int64_t width, FreshSretQuery &Q);
+
+// Whether V is a stack slot of its function: an alloca, or the allocation that
+// replaces one in a function Enzyme differentiates as a callee, marked
+// enzyme_fromstack (UpgradeAllocasToMallocs).
+static bool isStackSlot(Value *V) {
+  if (isa<AllocaInst>(V))
+    return true;
+  auto CI = dyn_cast<CallInst>(V);
+  return CI && hasMetadata(CI, "enzyme_fromstack");
+}
+
+// Whether obj is a pointer loaded from a field of a stack slot of its function
+// that holds only fresh pointers (fieldHoldsOnlyFreshPointers), such as the
+// data pointer of an array a C++ helper returned through the slot as its sret
+// result, where a 64-bit target returns the same { ptr, i64 } by value.
+static bool loadsFreshSretResult(Value *obj, FreshSretQuery &Q) {
+  auto LI = dyn_cast<LoadInst>(obj);
+  if (!LI || !LI->isSimple() || !LI->getType()->isPointerTy())
+    return false;
+  auto &DL = LI->getModule()->getDataLayout();
+  Value *ptr = LI->getPointerOperand();
+  APInt offset(DL.getIndexTypeSizeInBits(ptr->getType()), 0);
+  ptr = ptr->stripAndAccumulateConstantOffsets(DL, offset,
+                                               /*AllowNonInbounds*/ true);
+  if (!isStackSlot(ptr))
+    return false;
+  return fieldHoldsOnlyFreshPointers(
+      ptr, offset.getSExtValue(), (int64_t)DL.getTypeStoreSize(LI->getType()),
+      Q);
+}
+
+// Whether V, a pointer stored into a result field, is, for every object it
+// may be, null, undef, or memory allocated during the call of its function:
+// an allocation, a callee's fresh result (freshResultCall), or a pointer
+// loaded from a slot field that holds only such pointers
+// (loadsFreshSretResult). An allocation or call of the queried function must
+// satisfy the query's createdAfter.
+static bool isFreshPointerValue(Value *V, FreshSretQuery &Q) {
+  for (auto obj : getBaseObjects(V)) {
+    if (isa<ConstantPointerNull, UndefValue>(obj))
+      continue;
+    if (isAllocationCall(obj, Q.TLI)) {
+      if (!Q.createdInTime(cast<Instruction>(obj)))
+        return false;
+      continue;
+    }
+    if (auto call = freshResultCall(obj, Q.TLI, Q.active)) {
+      if (!Q.createdInTime(call))
+        return false;
+      continue;
+    }
+    if (!loadsFreshSretResult(obj, Q))
+      return false;
+  }
+  return true;
+}
+
+// Whether the field of width bytes at offset field of start, a stack slot or
+// an sret argument, holds while start's function runs only what it held
+// before (nothing, for a slot; for an sret argument, what the caller's slot
+// held, which the caller's check covers), null, or fresh pointers
+// (isFreshPointerValue). Every use of start's address must be one through
+// which nothing else can be written there: a load, a comparison, a lifetime
+// marker, a copy out of it, a call that receives a byval copy of it or only
+// reads it without capturing it, a store or memset that misses the field, a
+// store of a fresh pointer exactly into it, a memset to zero (null), a copy
+// into it of another field that holds only fresh pointers, or a call that
+// takes start as its sret result and in turn writes only fresh pointers there
+// (this check on its sret argument). An address that is stored, merged in a
+// phi or select, returned or passed on in any other way may let other code
+// write the field, so it is refused. A field reached again while it is being
+// checked is refused too.
+static bool fieldHoldsOnlyFreshPointers(Value *start, int64_t field,
+                                        int64_t width, FreshSretQuery &Q) {
+  Function *F = nullptr;
+  if (auto arg = dyn_cast<Argument>(start))
+    F = arg->getParent();
+  else if (auto I = dyn_cast<Instruction>(start))
+    F = I->getFunction();
+  if (!F || !Q.visiting.insert(start).second)
+    return false;
+  auto &DL = F->getParent()->getDataLayout();
+  auto overlaps = [&](std::optional<int64_t> off, std::optional<int64_t> size) {
+    return !off || !size || ((*off < field + width) && (field < *off + *size));
+  };
+  bool ok = true;
+  // Pointers derived from start, with their offset from it if constant.
+  SmallVector<std::pair<Value *, std::optional<int64_t>>, 4> todo;
+  SmallPtrSet<Value *, 8> seen;
+  todo.emplace_back(start, 0);
+  while (ok && !todo.empty()) {
+    auto [V, off] = todo.pop_back_val();
+    if (!seen.insert(V).second)
+      continue;
+    for (auto &U : V->uses()) {
+      auto I = dyn_cast<Instruction>(U.getUser());
+      if (!I) {
+        ok = false;
+        break;
+      }
+      if (isa<LoadInst>(I) || isa<ICmpInst>(I))
+        continue;
+      if (auto GEP = dyn_cast<GetElementPtrInst>(I)) {
+        if (GEP->getPointerOperand() != V) {
+          ok = false;
+          break;
+        }
+        std::optional<int64_t> gepOff;
+        APInt gepOffset(DL.getIndexSizeInBits(GEP->getPointerAddressSpace()),
+                        0);
+        if (off && GEP->accumulateConstantOffset(DL, gepOffset))
+          gepOff = *off + gepOffset.getSExtValue();
+        todo.emplace_back(GEP, gepOff);
+        continue;
+      }
+      if (isa<BitCastInst>(I) || isa<AddrSpaceCastInst>(I)) {
+        todo.emplace_back(I, off);
+        continue;
+      }
+      if (auto SI = dyn_cast<StoreInst>(I)) {
+        Value *val = SI->getValueOperand();
+        if (val == V || !SI->isSimple()) {
+          ok = false;
+          break;
+        }
+        int64_t size = DL.getTypeStoreSize(val->getType());
+        if (!overlaps(off, size))
+          continue;
+        if (!off || *off != field || size != width ||
+            !val->getType()->isPointerTy() || !isFreshPointerValue(val, Q)) {
+          ok = false;
+          break;
+        }
+        continue;
+      }
+      if (auto MS = dyn_cast<MemSetInst>(I)) {
+        auto len = dyn_cast<ConstantInt>(MS->getLength());
+        std::optional<int64_t> size;
+        if (len)
+          size = (int64_t)len->getZExtValue();
+        if (MS->getRawDest() != V || !overlaps(off, size))
+          continue;
+        auto val = dyn_cast<ConstantInt>(MS->getValue());
+        if (!val || !val->isZero()) {
+          ok = false;
+          break;
+        }
+        continue;
+      }
+      if (auto MT = dyn_cast<MemTransferInst>(I)) {
+        if (MT->getRawDest() != V)
+          continue;
+        auto len = dyn_cast<ConstantInt>(MT->getLength());
+        std::optional<int64_t> size;
+        if (len)
+          size = (int64_t)len->getZExtValue();
+        if (!overlaps(off, size))
+          continue;
+        // The copy must carry the whole field, from a field of a slot that
+        // holds only fresh pointers.
+        if (!off || !size || MT->getRawSource() == V || field < *off ||
+            field + width > *off + *size) {
+          ok = false;
+          break;
+        }
+        Value *src = MT->getRawSource();
+        APInt srcOffset(DL.getIndexTypeSizeInBits(src->getType()), 0);
+        src = src->stripAndAccumulateConstantOffsets(DL, srcOffset,
+                                                     /*AllowNonInbounds*/ true);
+        if (!isStackSlot(src) ||
+            !fieldHoldsOnlyFreshPointers(
+                src, srcOffset.getSExtValue() + field - *off, width, Q)) {
+          ok = false;
+          break;
+        }
+        continue;
+      }
+      if (auto CB = dyn_cast<CallBase>(I)) {
+        if (CB->isLifetimeStartOrEnd() ||
+            isDebugFunction(CB->getCalledFunction()))
+          continue;
+        if (!CB->isArgOperand(&U)) {
+          ok = false;
+          break;
+        }
+        unsigned i = CB->getArgOperandNo(&U);
+        // The callee receives a copy.
+        if (CB->paramHasAttr(i, Attribute::ByVal))
+          continue;
+        if (isSretLikeOperand(CB, i)) {
+          auto Callee = CB->getCalledFunction();
+          // The memory the callee stores there is created during the call.
+          if (off && Callee && !Callee->empty() && !Callee->isInterposable() &&
+              Callee->getCallingConv() == CB->getCallingConv() &&
+              i < Callee->arg_size() && Q.createdInTime(CB) &&
+              fieldHoldsOnlyFreshPointers(Callee->getArg(i), field - *off,
+                                          width, Q))
+            continue;
+          ok = false;
+          break;
+        }
+        if (isNoCapture(CB, i) && onlyReadsArgument(CB, i))
+          continue;
+        ok = false;
+        break;
+      }
+      ok = false;
+      break;
+    }
+  }
+  Q.visiting.erase(start);
+  return ok;
+}
+
+bool loadsFreshSretResult(Value *obj, TargetLibraryInfo &TLI,
+                          function_ref<bool(Instruction *)> createdAfter) {
+  auto I = dyn_cast<Instruction>(obj);
+  if (!I)
+    return false;
+  FreshSretQuery Q{TLI, I->getFunction(), createdAfter, {}, {}};
+  return loadsFreshSretResult(obj, Q);
 }
 
 // Whether V is an object its function creates: a stack slot, an allocation,
