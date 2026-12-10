@@ -3209,6 +3209,26 @@ static TypeTree OutermostEntries(const TypeTree &T) {
   return Result;
 }
 
+/// Intersect facts about a finite value using the same outer offsets on both
+/// sides. Separate updates can give a vector {0:double, 8:double} while another
+/// value has {-1:double}; a constant such as <1.0, 0.0> also has explicit offsets.
+/// An exact-key intersection would lose the float facts in either case.
+static void IntersectValueTypes(TypeTree &LHS, const TypeTree &RHS, Type *Ty,
+                                const DataLayout &DL) {
+  if (LHS.getMapping().empty() || RHS.getMapping().empty() ||
+      ((LHS.getMapping().rbegin()->first.empty() ||
+        LHS.getMapping().rbegin()->first.front() == -1) &&
+       (RHS.getMapping().rbegin()->first.empty() ||
+        RHS.getMapping().rbegin()->first.front() == -1))) {
+    LHS &= RHS;
+    return;
+  }
+  auto RegSize = (DL.getTypeSizeInBits(Ty) + 7) / 8;
+  LHS = LHS.ShiftIndices(DL, 0, RegSize);
+  LHS &= RHS.ShiftIndices(DL, 0, RegSize);
+  LHS.CanonicalizeInPlace(RegSize, DL);
+}
+
 void TypeAnalyzer::visitPHINode(PHINode &phi) {
   if (direction & UP) {
     TypeTree upVal = getAnalysis(&phi);
@@ -3408,7 +3428,8 @@ void TypeAnalyzer::visitPHINode(PHINode &phi) {
         } else if (PhiFromAnythingConstant) {
           PhiTypes = OutermostEntries(newData);
         } else {
-          PhiTypes &= newData;
+          auto &DL = fntypeinfo.Function->getParent()->getDataLayout();
+          IntersectValueTypes(PhiTypes, newData, phi.getType(), DL);
         }
         PhiFromAnythingConstant = PhiFromAnythingConstant && AnythingConstant;
         // TODO consider the or of anything (see selectinst)
@@ -3723,7 +3744,9 @@ void TypeAnalyzer::visitSelectInst(SelectInst &I) {
     // If getTrueValue and getFalseValue are the same type (per the and)
     // it is safe to assume the result is as well
     TypeTree vd = getAnalysis(I.getTrueValue()).PurgeAnything();
-    vd &= getAnalysis(I.getFalseValue()).PurgeAnything();
+    auto &DL = fntypeinfo.Function->getParent()->getDataLayout();
+    IntersectValueTypes(vd, getAnalysis(I.getFalseValue()).PurgeAnything(),
+                       I.getType(), DL);
 
     // A regular and operation, however is not sufficient. One of the operands
     // could be anything whereas the other is concrete, resulting in the
@@ -3733,7 +3756,8 @@ void TypeAnalyzer::visitSelectInst(SelectInst &I) {
     // TODO this should be propagated elsewhere as well (specifically returns,
     // phi)
     TypeTree any = getAnalysis(I.getTrueValue()).JustAnything();
-    any &= getAnalysis(I.getFalseValue()).JustAnything();
+    IntersectValueTypes(any, getAnalysis(I.getFalseValue()).JustAnything(),
+                       I.getType(), DL);
     vd |= any;
     updateAnalysis(&I, vd, &I);
   }
