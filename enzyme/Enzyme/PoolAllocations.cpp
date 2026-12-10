@@ -82,7 +82,7 @@ static llvm::cl::opt<PoolMode> EnzymePoolAllocations(
              "blocks for the next gradient, instead of one malloc and free "
              "each: a per-thread pool emitted into the module (Linux), or "
              "with =caller the pool the program gives each derivative call "
-             "(any target)"),
+             "(32- and 64-bit targets)"),
     cl::values(
         clEnumValN(PoolMode::Caller, "caller",
                    "The pool a program creates with __enzyme_pool_create and "
@@ -126,7 +126,7 @@ constexpr const char *PoolInit = "__enzyme_pool1_init";
 constexpr const char *PoolRelease = "__enzyme_pool1_release";
 constexpr const char *PoolFamily = "__enzyme_pool1";
 
-// The caller's pool. Its state has the layout of the per-thread pool's.
+// The caller's pool. Its state has one pointer per list, then a size_t count.
 constexpr const char *CallerCurrent = "__enzyme_pool2_current";
 constexpr const char *CallerAlloc = "__enzyme_pool2_alloc";
 constexpr const char *CallerCalloc = "__enzyme_pool2_calloc";
@@ -136,13 +136,12 @@ constexpr const char *CallerSwap = "__enzyme_pool2_swap";
 constexpr const char *CallerFamily = "__enzyme_pool2";
 constexpr const char *PoolCreate = "__enzyme_pool_create";
 constexpr const char *PoolDestroy = "__enzyme_pool_destroy";
-// A block's header: its tag, then its link while a free list holds it (a
-// block of a class) or its size (a larger block).
+// A block's header: a size_t tag, then its pointer link while a free list
+// holds it or its size_t size for a larger block. Pad to 16 bytes to preserve
+// malloc alignment on both 32- and 64-bit targets.
 constexpr uint64_t HeaderBytes = 16;
 // The tag is this word with the class in its low bits ("EnzymePo").
 constexpr uint64_t HeaderTag = 0x456e7a796d65506fULL;
-// The class a tag names for a block of no class.
-constexpr uint64_t LargeClass = 64;
 // The smallest class: the header alone.
 constexpr uint64_t CallerMinClass = 4;
 
@@ -150,8 +149,7 @@ uint64_t poolLimit() { return EnzymePoolThreadBytes; }
 
 // The largest class a request is rounded up to, the largest power of two
 // within the limit: a larger request is a block of its own size.
-uint64_t poolMaxBlock() {
-  uint64_t limit = poolLimit();
+uint64_t poolMaxBlock(uint64_t limit = poolLimit()) {
   if (limit < PoolMinBlock)
     return 0;
   uint64_t block = PoolMinBlock;
@@ -161,11 +159,39 @@ uint64_t poolMaxBlock() {
 }
 
 // The class of poolMaxBlock: the largest list a request takes a block from.
-uint64_t poolMaxClass() {
+uint64_t poolMaxClass(uint64_t block = poolMaxBlock()) {
   uint64_t k = 0;
-  for (uint64_t block = poolMaxBlock(); block > 1; block >>= 1)
+  for (; block > 1; block >>= 1)
     k++;
   return k;
+}
+
+// The caller runtime uses the target's size_t for allocation sizes, tags and
+// byte counts. The Linux runtime is still restricted to 64-bit targets.
+IntegerType *poolSizeType(Module &M) {
+  return M.getDataLayout().getIntPtrType(M.getContext());
+}
+
+IntegerType *poolSizeType(IRBuilder<> &B) {
+  return poolSizeType(*B.GetInsertBlock()->getModule());
+}
+
+ConstantInt *poolSize(IRBuilder<> &B, uint64_t Value) {
+  return ConstantInt::get(poolSizeType(B), Value);
+}
+
+uint64_t callerPoolLimit(Module &M) {
+  return std::min(
+      poolLimit(),
+      APInt::getMaxValue(poolSizeType(M)->getBitWidth()).getZExtValue());
+}
+
+uint64_t poolBytesOffset(Module &M) {
+  return PoolClasses * M.getDataLayout().getPointerSize();
+}
+
+uint64_t poolStateBytes(Module &M) {
+  return poolBytesOffset(M) + M.getDataLayout().getPointerSize();
 }
 
 struct PoolRuntime {
@@ -251,8 +277,10 @@ Value *listAddress(IRBuilder<> &B, Value *S, Value *K) {
 
 Value *bytesAddress(IRBuilder<> &B, Value *S) {
   return B.CreatePointerCast(
-      B.CreateInBoundsGEP(B.getInt8Ty(), S, B.getInt64(PoolBytesOffset)),
-      getUnqual(B.getInt64Ty()));
+      B.CreateInBoundsGEP(
+          B.getInt8Ty(), S,
+          poolSize(B, poolBytesOffset(*B.GetInsertBlock()->getModule()))),
+      getUnqual(poolSizeType(B)));
 }
 
 // The address the link of a free block is kept at: its first word.
@@ -270,7 +298,7 @@ Value *sizeAddress(IRBuilder<> &B, Value *Block) {
 Value *ctlz(IRBuilder<> &B, Value *V) {
   auto &M = *B.GetInsertBlock()->getModule();
   return B.CreateCall(
-      getIntrinsicDeclaration(&M, Intrinsic::ctlz, {B.getInt64Ty()}),
+      getIntrinsicDeclaration(&M, Intrinsic::ctlz, {V->getType()}),
       {V, B.getTrue()});
 }
 
@@ -430,7 +458,7 @@ void defineCalloc(Module &M, Function *F, Function *Alloc) {
   IRBuilder<> B(entry);
   auto product =
       B.CreateCall(getIntrinsicDeclaration(&M, Intrinsic::umul_with_overflow,
-                                           {B.getInt64Ty()}),
+                                           {F->getArg(0)->getType()}),
                    {F->getArg(0), F->getArg(1)});
   auto total = B.CreateExtractValue(product, 0, "bytes");
   B.CreateCondBr(B.CreateExtractValue(product, 1), failed, take);
@@ -644,8 +672,9 @@ std::optional<PoolRuntime> getPoolRuntime(Module &M) {
 // into a shared object from a module compiled for an executable.
 //  - A common symbol on ELF and Mach-O, where it is a weak definition, and a
 //    C backend prints it as a declaration and one weak definition.
-//  - On COFF, where a weak definition of each module would collide, a
-//    linkonce_odr one in a comdat of its own name.
+//  - On COFF, where a weak definition of each module would collide, and on
+//    WebAssembly, which does not support common symbols, a linkonce_odr one
+//    in a comdat of its own name.
 GlobalVariable *getCallerCurrent(Module &M) {
   auto ptrTy = getInt8PtrTy(M.getContext());
   if (auto G = M.getNamedGlobal(CallerCurrent)) {
@@ -653,15 +682,16 @@ GlobalVariable *getCallerCurrent(Module &M) {
       return nullptr;
     return G;
   }
-  bool coff = Triple(M.getTargetTriple()).isOSBinFormatCOFF();
-  auto G = new GlobalVariable(
-      M, ptrTy, /*isConstant*/ false,
-      coff ? GlobalValue::LinkOnceODRLinkage : GlobalValue::CommonLinkage,
-      ConstantPointerNull::get(ptrTy), CallerCurrent, nullptr,
-      GlobalValue::GeneralDynamicTLSModel);
-  if (coff)
+  Triple T(M.getTargetTriple());
+  bool comdat = T.isOSBinFormatCOFF() || T.isOSBinFormatWasm();
+  auto G = new GlobalVariable(M, ptrTy, /*isConstant*/ false,
+                              comdat ? GlobalValue::LinkOnceODRLinkage
+                                     : GlobalValue::CommonLinkage,
+                              ConstantPointerNull::get(ptrTy), CallerCurrent,
+                              nullptr, GlobalValue::GeneralDynamicTLSModel);
+  if (comdat)
     G->setComdat(M.getOrInsertComdat(CallerCurrent));
-  G->setAlignment(Align(8));
+  G->setAlignment(M.getDataLayout().getABITypeAlign(ptrTy));
   return G;
 }
 
@@ -689,41 +719,44 @@ Function *callerPoolFunction(Module &M, StringRef Name, FunctionType *FT,
 // The header of a block: the tag in its first word, and its link or its size
 // in its second.
 Value *headerTagAddress(IRBuilder<> &B, Value *Raw) {
-  return B.CreatePointerCast(Raw, getUnqual(B.getInt64Ty()));
+  return B.CreatePointerCast(Raw, getUnqual(poolSizeType(B)));
 }
 
 Value *headerLinkAddress(IRBuilder<> &B, Value *Raw) {
   return B.CreatePointerCast(
-      B.CreateInBoundsGEP(B.getInt8Ty(), Raw, B.getInt64(8)),
+      B.CreateInBoundsGEP(B.getInt8Ty(), Raw,
+                          poolSize(B, poolSizeType(B)->getBitWidth() / 8)),
       getUnqual(getInt8PtrTy(B.getContext())));
 }
 
 Value *headerSizeAddress(IRBuilder<> &B, Value *Raw) {
   return B.CreatePointerCast(
-      B.CreateInBoundsGEP(B.getInt8Ty(), Raw, B.getInt64(8)),
-      getUnqual(B.getInt64Ty()));
+      B.CreateInBoundsGEP(B.getInt8Ty(), Raw,
+                          poolSize(B, poolSizeType(B)->getBitWidth() / 8)),
+      getUnqual(poolSizeType(B)));
 }
 
 // The address the derivative gets for a block, and back.
 Value *userAddress(IRBuilder<> &B, Value *Raw) {
-  return B.CreateInBoundsGEP(B.getInt8Ty(), Raw, B.getInt64(HeaderBytes));
+  return B.CreateInBoundsGEP(B.getInt8Ty(), Raw, poolSize(B, HeaderBytes));
 }
 
 Value *rawAddress(IRBuilder<> &B, Value *P) {
-  return B.CreateGEP(B.getInt8Ty(), P, B.getInt64(-(int64_t)HeaderBytes),
+  return B.CreateGEP(B.getInt8Ty(), P, poolSize(B, -(int64_t)HeaderBytes),
                      "raw");
 }
 
-// The class a block's header names: CallerMinClass up to 63 for a block of a
-// class, LargeClass for a larger one, anything else where there is no header.
+// Classes run from CallerMinClass up to one less than the size_t width.
+// The width itself marks a larger block; anything else has no pool header.
 Value *headerClass(IRBuilder<> &B, Value *Raw) {
-  return B.CreateXor(B.CreateLoad(B.getInt64Ty(), headerTagAddress(B, Raw)),
-                     B.getInt64(HeaderTag), "class");
+  return B.CreateXor(B.CreateLoad(poolSizeType(B), headerTagAddress(B, Raw)),
+                     poolSize(B, HeaderTag), "class");
 }
 
 Value *isForeign(IRBuilder<> &B, Value *K) {
-  return B.CreateICmpUGT(B.CreateSub(K, B.getInt64(CallerMinClass)),
-                         B.getInt64(LargeClass - CallerMinClass));
+  return B.CreateICmpUGT(
+      B.CreateSub(K, poolSize(B, CallerMinClass)),
+      poolSize(B, poolSizeType(B)->getBitWidth() - CallerMinClass));
 }
 
 void emitForeign(IRBuilder<> &B) {
@@ -748,15 +781,17 @@ void defineCallerAlloc(Module &M, Function *F, GlobalVariable *Current,
   auto failed = BasicBlock::Create(C, "failed", F);
   IRBuilder<> B(entry);
   auto n = F->getArg(0);
-  B.CreateCondBr(B.CreateICmpUGT(n, B.getInt64(poolMaxBlock() - HeaderBytes)),
-                 large, sized);
+  B.CreateCondBr(
+      B.CreateICmpUGT(
+          n, poolSize(B, poolMaxBlock(callerPoolLimit(M)) - HeaderBytes)),
+      large, sized);
 
   // The smallest power of two that holds the header and the request.
   B.SetInsertPoint(sized);
-  auto total = B.CreateAdd(n, B.getInt64(HeaderBytes), "total");
-  auto k = B.CreateSub(B.getInt64(64),
-                       ctlz(B, B.CreateSub(total, B.getInt64(1))), "class");
-  auto size = B.CreateShl(B.getInt64(1), k, "size");
+  auto total = B.CreateAdd(n, poolSize(B, HeaderBytes), "total");
+  auto k = B.CreateSub(poolSize(B, poolSizeType(B)->getBitWidth()),
+                       ctlz(B, B.CreateSub(total, poolSize(B, 1))), "class");
+  auto size = B.CreateShl(poolSize(B, 1), k, "size");
   auto S = B.CreateLoad(ptrTy, Current, "pool");
   B.CreateCondBr(B.CreateIsNull(S), fresh, look);
 
@@ -768,7 +803,7 @@ void defineCallerAlloc(Module &M, Function *F, GlobalVariable *Current,
   B.SetInsertPoint(pop);
   B.CreateStore(B.CreateLoad(ptrTy, headerLinkAddress(B, head)), list);
   auto bytes = bytesAddress(B, S);
-  B.CreateStore(B.CreateSub(B.CreateLoad(B.getInt64Ty(), bytes), size), bytes);
+  B.CreateStore(B.CreateSub(B.CreateLoad(poolSizeType(B), bytes), size), bytes);
   B.CreateRet(userAddress(B, head));
 
   B.SetInsertPoint(fresh);
@@ -776,22 +811,22 @@ void defineCallerAlloc(Module &M, Function *F, GlobalVariable *Current,
   B.CreateCondBr(B.CreateIsNull(raw), failed, tag);
 
   B.SetInsertPoint(tag);
-  B.CreateStore(B.CreateXor(k, B.getInt64(HeaderTag)),
+  B.CreateStore(B.CreateXor(k, poolSize(B, HeaderTag)),
                 headerTagAddress(B, raw));
   B.CreateRet(userAddress(B, raw));
 
   // A block above the largest class, which no pool keeps, records its size.
   B.SetInsertPoint(large);
-  B.CreateCondBr(B.CreateICmpUGT(n, B.getInt64(~HeaderBytes)), failed,
+  B.CreateCondBr(B.CreateICmpUGT(n, poolSize(B, ~HeaderBytes)), failed,
                  largeAlloc);
 
   B.SetInsertPoint(largeAlloc);
-  auto largeTotal = B.CreateAdd(n, B.getInt64(HeaderBytes), "total");
+  auto largeTotal = B.CreateAdd(n, poolSize(B, HeaderBytes), "total");
   auto largeRaw = B.CreateCall(Malloc, {largeTotal}, "raw");
   B.CreateCondBr(B.CreateIsNull(largeRaw), failed, largeTag);
 
   B.SetInsertPoint(largeTag);
-  B.CreateStore(B.getInt64(LargeClass ^ HeaderTag),
+  B.CreateStore(poolSize(B, poolSizeType(B)->getBitWidth() ^ HeaderTag),
                 headerTagAddress(B, largeRaw));
   B.CreateStore(largeTotal, headerSizeAddress(B, largeRaw));
   B.CreateRet(userAddress(B, largeRaw));
@@ -824,8 +859,9 @@ void defineCallerFree(Module &M, Function *F, GlobalVariable *Current,
 
   // A larger block, or one of a class this module's pool does not keep.
   B.SetInsertPoint(known);
-  B.CreateCondBr(B.CreateICmpUGT(k, B.getInt64(poolMaxClass())), release,
-                 state);
+  B.CreateCondBr(B.CreateICmpUGT(k, poolSize(B, poolMaxClass(poolMaxBlock(
+                                                    callerPoolLimit(M))))),
+                 release, state);
 
   B.SetInsertPoint(state);
   auto S = B.CreateLoad(ptrTy, Current, "pool");
@@ -833,10 +869,12 @@ void defineCallerFree(Module &M, Function *F, GlobalVariable *Current,
 
   B.SetInsertPoint(room);
   auto bytes = bytesAddress(B, S);
-  auto kept = B.CreateAdd(B.CreateLoad(B.getInt64Ty(), bytes),
-                          B.CreateShl(B.getInt64(1), k));
-  B.CreateCondBr(B.CreateICmpUGT(kept, B.getInt64(poolLimit())), release,
-                 push);
+  auto previous = B.CreateLoad(poolSizeType(B), bytes);
+  auto kept = B.CreateAdd(previous, B.CreateShl(poolSize(B, 1), k));
+  B.CreateCondBr(
+      B.CreateOr(B.CreateICmpUGT(kept, poolSize(B, callerPoolLimit(M))),
+                 B.CreateICmpULT(kept, previous)),
+      release, push);
 
   B.SetInsertPoint(push);
   auto list = listAddress(B, S, k);
@@ -890,24 +928,24 @@ void defineCallerRealloc(Module &M, Function *F, Function *Alloc,
   B.CreateCondBr(isForeign(B, k), foreign, known);
 
   B.SetInsertPoint(known);
-  B.CreateCondBr(B.CreateICmpEQ(k, B.getInt64(LargeClass)), largeCap,
-                 classCap);
+  B.CreateCondBr(B.CreateICmpEQ(k, poolSize(B, poolSizeType(B)->getBitWidth())),
+                 largeCap, classCap);
 
   // What the block holds after its header.
   B.SetInsertPoint(classCap);
-  auto ofClass = B.CreateSub(B.CreateShl(B.getInt64(1), k),
-                             B.getInt64(HeaderBytes));
+  auto ofClass =
+      B.CreateSub(B.CreateShl(poolSize(B, 1), k), poolSize(B, HeaderBytes));
   B.CreateBr(decide);
 
   B.SetInsertPoint(largeCap);
-  auto ofLarge = B.CreateSub(
-      B.CreateLoad(B.getInt64Ty(), headerSizeAddress(B, raw)),
-      B.getInt64(HeaderBytes));
+  auto ofLarge =
+      B.CreateSub(B.CreateLoad(poolSizeType(B), headerSizeAddress(B, raw)),
+                  poolSize(B, HeaderBytes));
   B.CreateBr(decide);
 
   // A block that already holds the request stays, as realloc may keep it.
   B.SetInsertPoint(decide);
-  auto capacity = B.CreatePHI(B.getInt64Ty(), 2, "capacity");
+  auto capacity = B.CreatePHI(poolSizeType(B), 2, "capacity");
   capacity->addIncoming(ofClass, classCap);
   capacity->addIncoming(ofLarge, largeCap);
   B.CreateCondBr(B.CreateICmpULE(n, capacity), same, move);
@@ -938,17 +976,17 @@ void defineCallerRealloc(Module &M, Function *F, Function *Alloc,
 std::optional<PoolRuntime> getCallerPoolRuntime(Module &M) {
   auto &C = M.getContext();
   auto ptrTy = getInt8PtrTy(C);
-  auto i64 = Type::getInt64Ty(C);
+  auto sizeTy = poolSizeType(M);
   auto voidTy = Type::getVoidTy(C);
 
   bool defineAlloc_, defineCalloc_, defineRealloc_, defineFree_;
   auto Alloc = callerPoolFunction(
-      M, CallerAlloc, FunctionType::get(ptrTy, {i64}, false), defineAlloc_);
+      M, CallerAlloc, FunctionType::get(ptrTy, {sizeTy}, false), defineAlloc_);
   auto Calloc = callerPoolFunction(
-      M, CallerCalloc, FunctionType::get(ptrTy, {i64, i64}, false),
+      M, CallerCalloc, FunctionType::get(ptrTy, {sizeTy, sizeTy}, false),
       defineCalloc_);
   auto Realloc = callerPoolFunction(
-      M, CallerRealloc, FunctionType::get(ptrTy, {ptrTy, i64}, false),
+      M, CallerRealloc, FunctionType::get(ptrTy, {ptrTy, sizeTy}, false),
       defineRealloc_);
   auto Free = callerPoolFunction(
       M, CallerFree, FunctionType::get(voidTy, {ptrTy}, false), defineFree_);
@@ -956,7 +994,7 @@ std::optional<PoolRuntime> getCallerPoolRuntime(Module &M) {
   if (!Alloc || !Calloc || !Realloc || !Free || !Current)
     return std::nullopt;
 
-  auto Malloc = M.getOrInsertFunction("malloc", ptrTy, i64);
+  auto Malloc = M.getOrInsertFunction("malloc", ptrTy, sizeTy);
   auto FreeF = M.getOrInsertFunction("free", voidTy, ptrTy);
 
   if (defineAlloc_) {
@@ -992,7 +1030,7 @@ std::optional<PoolRuntime> getCallerPoolRuntime(Module &M) {
     FunctionCallee ReallocF =
         EnzymePoolTrapForeign
             ? FunctionCallee()
-            : M.getOrInsertFunction("realloc", ptrTy, ptrTy, i64);
+            : M.getOrInsertFunction("realloc", ptrTy, ptrTy, sizeTy);
     defineCallerRealloc(M, Realloc, Alloc, Free, ReallocF);
   }
   return PoolRuntime{Alloc, Calloc, Realloc, Free};
@@ -1022,21 +1060,22 @@ Function *poolInterfaceFunction(Module &M, StringRef Name, FunctionType *FT,
 // them or one of its derivative calls was given a pool. A pool is the state
 // of the per-thread pool: one free list per class, then the bytes they hold.
 bool defineCallerPoolInterface(Module &M) {
-  if (M.getDataLayout().getPointerSizeInBits() != 64)
+  auto pointerBits = M.getDataLayout().getPointerSizeInBits();
+  if (pointerBits != 32 && pointerBits != 64)
     return false;
   auto &C = M.getContext();
   auto ptrTy = getInt8PtrTy(C);
-  auto i64 = Type::getInt64Ty(C);
+  auto sizeTy = poolSizeType(M);
   auto voidTy = Type::getVoidTy(C);
   bool bound = M.getNamedGlobal(CallerCurrent) != nullptr;
   bool changed = false;
 
   if (auto Create = poolInterfaceFunction(
           M, PoolCreate, FunctionType::get(ptrTy, {}, false), bound)) {
-    auto CallocF = M.getOrInsertFunction("calloc", ptrTy, i64, i64);
+    auto CallocF = M.getOrInsertFunction("calloc", ptrTy, sizeTy, sizeTy);
     IRBuilder<> B(BasicBlock::Create(C, "entry", Create));
-    B.CreateRet(
-        B.CreateCall(CallocF, {B.getInt64(1), B.getInt64(PoolStateBytes)}));
+    B.CreateRet(B.CreateCall(CallocF,
+                             {poolSize(B, 1), poolSize(B, poolStateBytes(M))}));
     changed = true;
   }
 
@@ -1055,8 +1094,8 @@ bool defineCallerPoolInterface(Module &M) {
     B.CreateCondBr(B.CreateIsNull(S), done, list);
 
     B.SetInsertPoint(list);
-    auto k = B.CreatePHI(i64, 2, "class");
-    k->addIncoming(B.getInt64(0), entry);
+    auto k = B.CreatePHI(sizeTy, 2, "class");
+    k->addIncoming(poolSize(B, 0), entry);
     auto head = B.CreateLoad(ptrTy, listAddress(B, S, k));
     B.CreateBr(walk);
 
@@ -1072,9 +1111,9 @@ bool defineCallerPoolInterface(Module &M) {
     B.CreateBr(walk);
 
     B.SetInsertPoint(next);
-    auto k1 = B.CreateAdd(k, B.getInt64(1));
+    auto k1 = B.CreateAdd(k, poolSize(B, 1));
     k->addIncoming(k1, next);
-    B.CreateCondBr(B.CreateICmpEQ(k1, B.getInt64(PoolClasses)), end, list);
+    B.CreateCondBr(B.CreateICmpEQ(k1, poolSize(B, PoolClasses)), end, list);
 
     B.SetInsertPoint(end);
     B.CreateCall(FreeF, {S});
@@ -1149,12 +1188,14 @@ bool canUsePoolAllocations(const Module &M) {
   // A derivative that a later derivative differentiates again keeps malloc
   // and free, which that one knows, as it keeps them in place of the tape
   // arena.
-  if (M.getDataLayout().getPointerSizeInBits() != 64 ||
-      M.getModuleFlag("enzyme_no_tape_arena"))
+  if (M.getModuleFlag("enzyme_no_tape_arena"))
     return false;
   // The caller's pool asks the C library for malloc and free alone.
+  auto pointerBits = M.getDataLayout().getPointerSizeInBits();
   if (isCallerMode())
-    return true;
+    return pointerBits == 32 || pointerBits == 64;
+  if (pointerBits != 64)
+    return false;
   Triple T(M.getTargetTriple());
   auto arch = T.getArch();
   // The per-thread pool asks the C library for a block's usable size and
