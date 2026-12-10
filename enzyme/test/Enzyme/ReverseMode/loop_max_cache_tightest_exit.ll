@@ -132,7 +132,7 @@ run:
   ret i32 0
 }
 
-; CHECK-LABEL: define internal { double } @differow_products(
+; CHECK-LABEL: define internal { double } @differow_products.stackargs(
 ; CHECK-NOT: @realloc
 ; CHECK: call i64 @llvm.umin.i64(
 ; CHECK-NOT: @realloc

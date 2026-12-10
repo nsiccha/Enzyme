@@ -104,7 +104,7 @@ attributes #6 = { nounwind }
 !6 = !{!7, !7, i64 0}
 !7 = !{!"int", !4, i64 0}
 
-; CHECK: define internal { double } @diffecompute_loops(double %x, i8* nocapture %out, i8* nocapture %"out'")
+; CHECK: define internal { double } @diffecompute_loops.stackargs(double %x, i8* noalias nocapture %out, i8* nocapture %"out'")
 ; CHECK-NEXT: entry:
 ; CHECK-NEXT:   %"'ipc" = bitcast i8* %"out'" to double*
 ; CHECK-NEXT:   %0 = bitcast i8* %out to double*

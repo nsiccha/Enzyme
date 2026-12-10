@@ -100,7 +100,7 @@ bb:
 
 declare void @_Z17__enzyme_autodiffPFddPdEz(double (double, double*)*, ...)
 
-; CHECK: define internal { double } @diffe_Z15integrate_imagedPd(double %arg, double* nocapture %arg1, double* nocapture %"arg1'", double %differeturn)
+; CHECK: define internal { double } @diffe_Z15integrate_imagedPd.stackargs(double %arg, double* noalias nocapture %arg1, double* nocapture %"arg1'", double %differeturn)
 ; CHECK-NEXT: bb:
 ; CHECK-NEXT:   %malloccall = tail call noalias nonnull dereferenceable(80) dereferenceable_or_null(80) i8* @malloc(i64 80)
 ; CHECK-NEXT:   %i7_malloccache = bitcast i8* %malloccall to double*

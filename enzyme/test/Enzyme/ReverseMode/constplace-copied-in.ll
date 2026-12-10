@@ -24,7 +24,7 @@
 
 ; CHECK: define internal {{.*}} @diffeonce.constplaces(
 ; CHECK: define internal {{.*}} @diffetwice.constplaces(
-; CHECK: define internal {{.*}} @diffeheld.constplaces(
+; CHECK: define internal {{.*}} @diffeheld.stackargs.constplaces(
 ;
 ; extern int enzyme_dup, enzyme_const;
 ; double __enzyme_autodiff(void *, ...);

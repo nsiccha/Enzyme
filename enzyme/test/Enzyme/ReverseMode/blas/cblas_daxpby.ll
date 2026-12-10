@@ -160,7 +160,7 @@ entry:
   ret i32 0
 }
 
-; CHECK-LABEL: define internal { double, double } @diffetest_axpby(
+; CHECK-LABEL: define internal { double, double } @diffetest_axpby.stackargs(
 ; CHECK: call void @cblas_dcopy(i32 %n, ptr %y, i32 %incy, ptr %[[CACHEY:.+]], i32 1)
 ; CHECK: call fast double @cblas_ddot(i32 %n, ptr %[[DY:.+]], i32 %incy, ptr %x, i32 %incx)
 ; CHECK: call void @cblas_daxpy(i32 %n, double %alpha, ptr %[[DY]], i32 %incy, ptr %[[DX:.+]], i32 %incx)

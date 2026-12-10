@@ -131,7 +131,7 @@ call2:
 ; EVAL: 0 0 0 0 10 12 14 16 18 20 22 24 27 29 31 33
 ; EVAL-NEXT: 10 19
 
-; CHECK-LABEL: define internal void @diffenested_loop(
+; CHECK-LABEL: define internal void @diffenested_loop.stackargs(
 ; CHECK-SAME: ptr {{.*}}%A, ptr {{.*}}%"A'", i64 %K, i64 %N)
 ; CHECK: entry:
 ; CHECK:   %[[CACHE1:.+]] = tail call noalias nonnull ptr @malloc(i64 %mallocsize), !enzyme_cache_alloc
@@ -145,7 +145,7 @@ call2:
 ; CHECK:   %[[REVSLOT1:.+]] = getelementptr inbounds double, ptr %[[CACHE1]], i64 %{{.+}}
 ; CHECK:   %[[CACHED1:.+]] = load double, ptr %[[REVSLOT1]], align 8
 
-; CHECK-LABEL: define internal void @diffeunrolled_inner(
+; CHECK-LABEL: define internal void @diffeunrolled_inner.stackargs(
 ; CHECK-SAME: ptr {{.*}}%A, ptr {{.*}}%"A'", i64 %K, i64 %N)
 ; CHECK: entry:
 ; CHECK:   %[[CACHE2:.+]] = tail call noalias nonnull ptr @malloc(i64 %mallocsize), !enzyme_cache_alloc

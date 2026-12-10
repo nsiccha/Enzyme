@@ -95,4 +95,4 @@ done:
 ; CLEANUP-NOT: @enzyme_
 ; CHECK-LABEL: define void @grad_logpdf(
 ; CHECK-NOT: _Z17__enzyme_autodiff
-; CHECK: call {{.*}}void @diffe{{.*}}logpdf(
+; CHECK: call {{.*}}void @diffe{{.*}}logpdf.stackargs(

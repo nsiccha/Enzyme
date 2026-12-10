@@ -120,7 +120,7 @@ attributes #7 = { nounwind }
 !4 = !{!"omnipotent char", !5, i64 0}
 !5 = !{!"Simple C/C++ TBAA"}
 
-; CHECK: define internal void @diffecompute_loops(double* nocapture %a, double* nocapture %"a'", double %differeturn)
+; CHECK: define internal void @diffecompute_loops.stackargs(double* noalias nocapture %a, double* nocapture %"a'", double %differeturn)
 ; CHECK-NEXT: entry:
 ; CHECK-NEXT:   %malloccall = tail call noalias nonnull dereferenceable(800) dereferenceable_or_null(800) i8* @malloc(i64 800)
 ; CHECK-NEXT:   %_malloccache = bitcast i8* %malloccall to double*

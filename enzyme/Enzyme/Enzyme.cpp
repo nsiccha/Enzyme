@@ -418,6 +418,8 @@ public:
            Function *>
       ConstantPlaceRoots;
   SmallVector<Function *, 8> ConstantPlaceClones;
+  std::map<std::pair<Function *, std::vector<unsigned>>, Function *>
+      StackArgumentRoots;
   // What a first attempt created for a request that was then differentiated
   // from a copy.
   SmallVector<WeakVH, 8> SupersededFunctions;
@@ -1644,8 +1646,116 @@ public:
     return Proven;
   }
 
+  // An allocation passed only once to this request, and nowhere else, cannot
+  // alias another argument or memory already reachable by the callee. Follow
+  // address calculations but reject escapes, including a pointer stored in
+  // another argument. The callee must also not capture it: otherwise another
+  // execution of this request could find the allocation through that escape.
+  static bool isPrivateStackArgument(AllocaInst *Allocation,
+                                     CallInst *Request) {
+    SmallVector<Value *, 8> Todo = {Allocation};
+    SmallPtrSet<Value *, 8> Seen;
+    unsigned Passed = 0;
+    while (!Todo.empty()) {
+      Value *Pointer = Todo.pop_back_val();
+      if (!Seen.insert(Pointer).second)
+        continue;
+      for (Use &U : Pointer->uses()) {
+        auto *I = dyn_cast<Instruction>(U.getUser());
+        if (!I)
+          return false;
+        if (I == Request) {
+          if (!Request->isArgOperand(&U) || ++Passed > 1)
+            return false;
+          continue;
+        }
+        if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst>(I)) {
+          Todo.push_back(I);
+          continue;
+        }
+        if (auto *Store = dyn_cast<StoreInst>(I)) {
+          if (Store->getValueOperand() == Pointer)
+            return false;
+          continue;
+        }
+        if (isa<LoadInst, ICmpInst>(I))
+          continue;
+        if (auto *Intrinsic = dyn_cast<IntrinsicInst>(I))
+          if (Intrinsic->isLifetimeStartOrEnd() || isa<DbgInfoIntrinsic>(I))
+            continue;
+        return false;
+      }
+    }
+    return Passed == 1;
+  }
+
+  Function *privateStackArgumentRoot(CallInst *CI, Function *Fn,
+                                     ArrayRef<Value *> Args,
+                                     ArrayRef<DIFFE_TYPE> Activity) {
+    if (Fn->empty() || Fn->isInterposable() || Fn->isVarArg() ||
+        hasCustomRuleMetadata(Fn) || customCallHandlers.count(getFuncName(Fn)))
+      return Fn;
+    // Renaming a library function would discard its name-based derivative.
+    const auto &TLI = Logic.PPC.FAM.getResult<TargetLibraryAnalysis>(*Fn);
+#if LLVM_VERSION_MAJOR >= 24
+    bool IsLibFunc = TLI.getLibFunc(*Fn) != NotLibFunc;
+#else
+    LibFunc Known;
+    bool IsLibFunc = TLI.getLibFunc(*Fn, Known);
+#endif
+    StringRef Name = Fn->getName();
+    if (IsLibFunc || extractBLAS(Name) || startsWith(Name, "MPI_") ||
+        startsWith(Name, "PMPI_") || startsWith(Name, "__kmpc"))
+      return Fn;
+    std::vector<unsigned> Private;
+    DenseMap<AllocaInst *, bool> Allocations;
+    unsigned Actual = 0;
+    for (Argument &Formal : Fn->args()) {
+      assert(Actual < Args.size());
+      if (Formal.getType()->isPointerTy() && Formal.hasNoCaptureAttr() &&
+          !Formal.hasNoAliasAttr() && !Formal.hasInAllocaAttr() &&
+          !Formal.hasPreallocatedAttr()) {
+        if (auto *Allocation =
+                dyn_cast<AllocaInst>(getUnderlyingObject(Args[Actual]))) {
+          auto Found = Allocations.find(Allocation);
+          if (Found == Allocations.end())
+            Found = Allocations
+                        .insert({Allocation,
+                                 isPrivateStackArgument(Allocation, CI)})
+                        .first;
+          if (Found->second)
+            Private.push_back(Formal.getArgNo());
+        }
+      }
+      Actual += Activity[Formal.getArgNo()] == DIFFE_TYPE::DUP_ARG ||
+                        Activity[Formal.getArgNo()] == DIFFE_TYPE::DUP_NONEED
+                    ? 2
+                    : 1;
+    }
+    if (Private.empty())
+      return Fn;
+    auto Key = std::make_pair(Fn, Private);
+    auto Found = StackArgumentRoots.find(Key);
+    if (Found != StackArgumentRoots.end())
+      return Found->second;
+    ValueToValueMapTy Map;
+    Function *Copy = CloneFunction(Fn, Map);
+    Copy->setName(Fn->getName() + ".stackargs");
+    resetClonedGUID(Copy);
+    Copy->setLinkage(GlobalValue::InternalLinkage);
+    Copy->setVisibility(GlobalValue::DefaultVisibility);
+    Copy->setDLLStorageClass(GlobalValue::DefaultStorageClass);
+    Copy->setDSOLocal(true);
+    Copy->setComdat(nullptr);
+    for (unsigned Arg : Private)
+      Copy->addParamAttr(Arg, Attribute::NoAlias);
+    StackArgumentRoots.emplace(std::move(Key), Copy);
+    ConstantPlaceClones.push_back(Copy);
+    return Copy;
+  }
+
   /// Erase what served a request only as input or as a first attempt: the
-  /// copies made for specializeConstantPlaces, and what a first attempt
+  /// copies made to specialize a request, and what a first attempt
   /// created before its request started over from a copy. One of these that
   /// other code refers to is kept, and so is what it refers to in turn.
   /// Called once the derivative caches are empty.
@@ -1697,6 +1807,7 @@ public:
     SupersededFunctions.clear();
     ConstantPlaceClones.clear();
     ConstantPlaceRoots.clear();
+    StackArgumentRoots.clear();
   }
 
   bool HandleAutoDiff(Instruction *CI, CallingConv::ID CallingConv, Value *ret,
@@ -2063,6 +2174,9 @@ public:
     if (!options) {
       return false;
     }
+
+    if (mode == DerivativeMode::ReverseModeCombined && !sizeOnly)
+      fn = privateStackArgumentRoot(CI, fn, args, constants);
 
     // A request that needs no tape from another one may be differentiated
     // from a copy in which constant data kept in memory is marked. The two

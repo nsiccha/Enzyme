@@ -3,12 +3,9 @@
 declare void @__enzyme_autodiff(...)
 
 ; Function Attrs: alwaysinline norecurse nounwind uwtable
-define dso_local double @caller() local_unnamed_addr #0 {
+; Keep the arguments potentially aliased to exercise the split subcall tape.
+define dso_local double @caller(i64* %kernel, i64* %kernelp, i64* %akernel, i64* %akernelp) local_unnamed_addr #0 {
 entry:
-  %kernel = alloca i64, align 8
-  %kernelp = alloca i64, align 8
-  %akernel = alloca i64, align 8
-  %akernelp = alloca i64, align 8
   call void (...) @__enzyme_autodiff(void (i64*, i64*)* nonnull @mv, metadata !"enzyme_dup", i64* nonnull %kernel, i64* nonnull %kernelp, metadata !"enzyme_dup", i64* nonnull %akernel, i64* nonnull %akernelp) #4
   ret double 0.000000e+00
 }
