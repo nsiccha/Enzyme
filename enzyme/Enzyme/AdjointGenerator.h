@@ -51,6 +51,15 @@
 
 #define DEBUG_TYPE "enzyme"
 
+struct MaskFloatLanes {
+  llvm::IRBuilder<> &Builder;
+  llvm::ConstantInt *Mask;
+
+  llvm::Value *operator()(llvm::Value *D) const {
+    return Builder.CreateAnd(D, Mask);
+  }
+};
+
 // Helper instruction visitor that generates adjoints
 class AdjointGenerator : public llvm::InstVisitor<AdjointGenerator> {
 private:
@@ -3231,6 +3240,25 @@ public:
       // If & against 0b10000000000 and a float the result is 0
       auto &dl = gutils->oldFunc->getParent()->getDataLayout();
 
+      // Selecting whole packed float lanes is linear and self-adjoint.
+      for (unsigned i = 0; i < 2; ++i) {
+        auto CI = dyn_cast<ConstantInt>(BO.getOperand(i));
+        Value *x = BO.getOperand(1 - i);
+        Type *FT = TR.query(x).allFloat(x, dl);
+        if (!CI || !FT ||
+            !masksWholeLanes(CI->getValue(), dl.getTypeSizeInBits(FT)))
+          continue;
+        setDiffe(&BO,
+                 Constant::getNullValue(gutils->getShadowType(BO.getType())),
+                 Builder2);
+        if (!gutils->isConstantValue(x)) {
+          MaskFloatLanes rule{Builder2, CI};
+          addToDiffe(x, applyChainRule(x->getType(), Builder2, rule, idiff),
+                     Builder2, FT);
+        }
+        return;
+      }
+
       auto FT = TR.query(&BO).allFloat(&BO, dl);
       auto eFT = FT;
       if (FT)
@@ -3556,6 +3584,25 @@ public:
       // If & against 0b10000000000 and a float the result is 0
       auto &dl = gutils->oldFunc->getParent()->getDataLayout();
       Type *diffTy = gutils->getShadowType(BO.getType());
+
+      for (unsigned i = 0; i < 2; ++i) {
+        auto CI = dyn_cast<ConstantInt>(BO.getOperand(i));
+        Value *x = BO.getOperand(1 - i);
+        Type *FT = TR.query(x).allFloat(x, dl);
+        if (!CI || !FT ||
+            !masksWholeLanes(CI->getValue(), dl.getTypeSizeInBits(FT)))
+          continue;
+        if (gutils->isConstantValue(x)) {
+          setDiffe(&BO, Constant::getNullValue(diffTy), Builder2);
+        } else {
+          MaskFloatLanes rule{Builder2, CI};
+          setDiffe(
+              &BO,
+              applyChainRule(BO.getType(), Builder2, rule, diffe(x, Builder2)),
+              Builder2);
+        }
+        return;
+      }
 
       auto FT = TR.query(&BO).allFloat(&BO, dl);
       auto eFT = FT;

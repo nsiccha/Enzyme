@@ -4404,26 +4404,14 @@ void TypeAnalyzer::visitAtomicRMWInst(llvm::AtomicRMWInst &I) {
   }
 }
 
-/// Whether every \p fbits wide lane of the mask \p M is either all set or all
-/// clear.
-static bool masksWholeLanes(const APInt &M, unsigned fbits) {
-  if (fbits == 0 || M.getBitWidth() % fbits != 0)
-    return false;
-  for (unsigned pos = 0; pos < M.getBitWidth(); pos += fbits) {
-    APInt lane = M.extractBits(fbits, pos);
-    if (!lane.isAllOnes() && !lane.isMinValue())
-      return false;
-  }
-  return true;
-}
-
 /// The float type of the result of a binary operator that only moves whole
 /// floats between the lanes of an integer holding nothing but floats of that
 /// type, or nullptr. SROA packs a small float aggregate (a pair of floats, such
 /// as a ComplexF32) into an integer with zext, shl by the float width and a
 /// disjoint or, and unpacks the upper float with lshr by the float width and
-/// trunc. Vacated lanes hold zero bits, a float zero, as for zext, whose result
-/// keeps its operand's float type. ConcreteType::binopIn would make these
+/// trunc. An and that selects whole lanes likewise keeps or zeroes each float.
+/// Vacated lanes hold zero bits, a float zero, as for zext, whose result keeps
+/// its operand's float type. ConcreteType::binopIn would make these
 /// results unknown (float op integer) or reject them (float | float).
 static Type *packedFloatLanes(const DataLayout &dl, Type *T,
                               Instruction::BinaryOps Opcode, Value *Args[2],
@@ -4432,6 +4420,17 @@ static Type *packedFloatLanes(const DataLayout &dl, Type *T,
     return nullptr;
   unsigned width = T->getIntegerBitWidth();
   switch (Opcode) {
+  case BinaryOperator::And: {
+    for (unsigned i = 0; i < 2; ++i) {
+      auto CI = dyn_cast_or_null<ConstantInt>(Args[i]);
+      if (!CI)
+        continue;
+      Type *FT = (i == 0 ? RHS : LHS).allFloat(T, dl);
+      if (FT && masksWholeLanes(CI->getValue(), dl.getTypeSizeInBits(FT)))
+        return FT;
+    }
+    return nullptr;
+  }
   case BinaryOperator::LShr:
   case BinaryOperator::Shl: {
     auto CI = dyn_cast_or_null<ConstantInt>(Args[1]);

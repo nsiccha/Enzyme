@@ -2665,6 +2665,19 @@ static inline bool isStructurallyDisjointOr(const llvm::Value *V0,
   return (m0 | m1).isAllOnes();
 }
 
+/// Whether every fbits-wide lane is either all set or all clear. Such a mask
+/// selects whole floats packed in an integer without changing any float's bits.
+static inline bool masksWholeLanes(const llvm::APInt &M, unsigned fbits) {
+  if (fbits == 0 || M.getBitWidth() % fbits != 0)
+    return false;
+  for (unsigned pos = 0; pos < M.getBitWidth(); pos += fbits) {
+    llvm::APInt lane = M.extractBits(fbits, pos);
+    if (!lane.isAllOnes() && !lane.isMinValue())
+      return false;
+  }
+  return true;
+}
+
 static inline bool containsOnlyAtMostTopBit(const llvm::Value *V,
                                             llvm::Type *FT,
                                             const llvm::DataLayout &dl,
