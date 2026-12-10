@@ -3881,6 +3881,208 @@ public:
     return Result;
   }
 
+  /// The types of the size bytes at ptr when ptr indexes an array at a
+  /// run-time index, as type analysis knows them of the array's elements, or
+  /// an empty tree. A record appended to an in-place array,
+  /// `data[n++] = {f, nullptr, nullptr}`, zeroes its two pointer fields with
+  /// one memset at `getelementptr [64 x T], data, 0, n` plus 8. Type analysis
+  /// knows the fields of data[0], where the program reads them, but nothing at
+  /// a run-time n. Each run-time index of a getelementptr steps by the size of
+  /// the element it indexes (by a constant multiple of that for an index that
+  /// is itself a constant multiple), so the address lies as many bytes into its
+  /// element as the address with every run-time index zero lies into its own.
+  /// The array is taken to hold one layout, repeating with that period, only
+  /// when every byte type analysis knows of the array agrees with it. Its
+  /// bounds are the indexed array's, or, for an index of the getelementptr's
+  /// pointer operand, every byte from that pointer on. The call takes the
+  /// layout's types where it has them; it is refused when it starts or ends
+  /// inside a value. The array is the pointer operand of the getelementptr
+  /// nearest ptr with a run-time index; every getelementptr between them adds
+  /// a constant.
+  TypeTree typeFromIndexedArray(llvm::Value *ptr, size_t size) {
+    using namespace llvm;
+    auto &DL = gutils->oldFunc->getParent()->getDataLayout();
+    if (!ptr->getType()->isPointerTy())
+      return TypeTree();
+    unsigned BitWidth = DL.getIndexTypeSizeInBits(ptr->getType());
+    // A period past one page is no evidence of a record layout.
+    const uint64_t MaxPeriod = 4096;
+    // ptr minus array when every run-time index is zero.
+    APInt constOffset(BitWidth, 0);
+    Value *array = nullptr;
+    uint64_t period = 0;
+    // The bytes past array that hold the indexed array; regionEnd 0 when
+    // unbounded.
+    uint64_t regionStart = 0, regionEnd = 0;
+    Value *base = ptr;
+    while (true) {
+      if (auto CI = dyn_cast<CastInst>(base)) {
+        if (CI->getOpcode() != Instruction::BitCast &&
+            CI->getOpcode() != Instruction::AddrSpaceCast)
+          break;
+        base = CI->getOperand(0);
+        continue;
+      }
+      auto gep = dyn_cast<GEPOperator>(base);
+      if (!gep ||
+          DL.getIndexTypeSizeInBits(gep->getPointerOperandType()) != BitWidth)
+        break;
+      APInt gepOffset(BitWidth, 0);
+      if (gep->accumulateConstantOffset(DL, gepOffset)) {
+        constOffset += gepOffset;
+        base = gep->getPointerOperand();
+        continue;
+      }
+      Type *Cur = gep->getSourceElementType();
+      bool seenVariable = false;
+      for (unsigned i = 1, e = gep->getNumOperands(); i < e; i++) {
+        Value *Idx = gep->getOperand(i);
+        uint64_t eltSize;
+        uint64_t count = 0;
+        if (i == 1) {
+          if (isa<ScalableVectorType>(Cur) || !Cur->isSized())
+            return TypeTree();
+          eltSize = DL.getTypeAllocSize(Cur).getKnownMinValue();
+        } else if (auto ST = dyn_cast<StructType>(Cur)) {
+          auto CI = dyn_cast<ConstantInt>(Idx);
+          if (!CI)
+            return TypeTree();
+          unsigned field = (unsigned)CI->getZExtValue();
+          gepOffset +=
+              APInt(BitWidth, DL.getStructLayout(ST)->getElementOffset(field));
+          Cur = ST->getElementType(field);
+          continue;
+        } else if (auto AT = dyn_cast<ArrayType>(Cur)) {
+          Cur = AT->getElementType();
+          if (isa<ScalableVectorType>(Cur) || !Cur->isSized())
+            return TypeTree();
+          eltSize = DL.getTypeAllocSize(Cur).getKnownMinValue();
+          count = AT->getNumElements();
+        } else {
+          // A vector's elements need not lie a whole allocation apart.
+          return TypeTree();
+        }
+        if (auto CI = dyn_cast<ConstantInt>(Idx)) {
+          gepOffset += CI->getValue().sextOrTrunc(BitWidth) * eltSize;
+          continue;
+        }
+        APInt prefix = gepOffset;
+        APInt scale(BitWidth, eltSize);
+        // An index that is a constant multiple of a run-time value, or a
+        // run-time value plus a constant, steps by that multiple.
+        Value *V = Idx;
+        while (auto BO = dyn_cast<BinaryOperator>(V)) {
+          auto C = dyn_cast<ConstantInt>(BO->getOperand(1));
+          if (!C)
+            break;
+          APInt CV = C->getValue().sextOrTrunc(BitWidth);
+          if (BO->getOpcode() == Instruction::Mul)
+            scale *= CV;
+          else if (BO->getOpcode() == Instruction::Shl &&
+                   C->getValue().ult(BitWidth))
+            scale <<= (unsigned)C->getZExtValue();
+          else if (BO->getOpcode() == Instruction::Add)
+            gepOffset += scale * CV;
+          else
+            break;
+          V = BO->getOperand(0);
+        }
+        if (scale.isNegative())
+          scale.negate();
+        if (scale.isZero() || scale.ugt(MaxPeriod))
+          return TypeTree();
+        uint64_t step = scale.getZExtValue();
+        uint64_t a = period, b = step;
+        while (b) {
+          uint64_t t = a % b;
+          a = b;
+          b = t;
+        }
+        period = a;
+        if (!seenVariable) {
+          seenVariable = true;
+          if (prefix.isNegative() || prefix.ugt(INT_MAX))
+            return TypeTree();
+          regionStart = prefix.getZExtValue();
+          regionEnd = i == 1 ? 0 : regionStart + count * eltSize;
+        }
+      }
+      constOffset += gepOffset;
+      array = gep->getPointerOperand();
+      break;
+    }
+    if (!array || period == 0 || period > MaxPeriod)
+      return TypeTree();
+
+    auto width = [&](ConcreteType CT) -> uint64_t {
+      if (auto FT = CT.isFloat())
+        return DL.getTypeSizeInBits(FT) / 8;
+      if (CT == BaseType::Pointer)
+        return DL.getPointerSize();
+      if (CT == BaseType::Integer)
+        return 1;
+      return 0;
+    };
+    auto position = [&](int64_t o) -> uint64_t {
+      int64_t p = (int64_t)period;
+      return (uint64_t)((((o - (int64_t)regionStart) % p) + p) % p);
+    };
+    // The type of the value starting at each byte of one period, and for each
+    // byte the byte its value starts at.
+    SmallVector<ConcreteType, 32> Layout(period,
+                                         ConcreteType(BaseType::Unknown));
+    SmallVector<int64_t, 32> Start(period, -1);
+    TypeTree arrayTT = TR.query(array).Data0();
+    for (const auto &pair : arrayTT.getMapping()) {
+      // What a byte points to is not what the byte holds.
+      if (pair.first.size() != 1)
+        continue;
+      int64_t o = pair.first[0];
+      // A type at every offset: the strided rule's case.
+      if (o < 0)
+        return TypeTree();
+      if ((uint64_t)o < regionStart || (regionEnd && (uint64_t)o >= regionEnd))
+        continue;
+      uint64_t w = width(pair.second);
+      if (w == 0)
+        return TypeTree();
+      uint64_t p = position(o);
+      // A value across two periods: the elements are not of this size.
+      if (p + w > period)
+        return TypeTree();
+      for (uint64_t b = p; b < p + w; b++) {
+        if (Start[b] == -1) {
+          Start[b] = (int64_t)p;
+          Layout[b] = pair.second;
+        } else if (Start[b] != (int64_t)p || Layout[b] != pair.second)
+          return TypeTree();
+      }
+    }
+
+    TypeTree Result;
+    if (constOffset.sgt(INT32_MAX) || constOffset.slt(INT32_MIN))
+      return TypeTree();
+    int64_t first = constOffset.getSExtValue();
+    for (uint64_t k = 0; k < size;) {
+      uint64_t p = position(first + (int64_t)k);
+      // A byte type analysis knows of no element, as it would leave it
+      // unknown in a tree of the call's own.
+      if (Start[p] == -1) {
+        k++;
+        continue;
+      }
+      // The call starts in the middle of a value.
+      if (Start[p] != (int64_t)p)
+        return TypeTree();
+      uint64_t w = width(Layout[p]);
+      if (k + w > size)
+        return TypeTree();
+      Result.insert({(int)k}, Layout[p]);
+      k += w;
+    }
+    return Result;
+  }
+
   /// The record a pointer's TBAA declares it to point to: N where the tag of
   /// a load of the pointer, or of a store of it, accesses a "p1 N". A phi or
   /// select that nothing declares is declared N when every value it chooses,
@@ -4272,6 +4474,11 @@ public:
         if (baseTT.isKnownPastPointer())
           vd = std::move(baseTT);
       }
+      if (!vd.isKnownPastPointer() && isa<ConstantInt>(MS.getOperand(2))) {
+        auto baseTT = typeFromIndexedArray(MS.getOperand(0), size);
+        if (baseTT.isKnownPastPointer())
+          vd = std::move(baseTT);
+      }
       if (!vd.isKnownPastPointer()) {
         auto baseTT = typeFromDeclaredRecord(MS.getOperand(0), size);
         if (baseTT.isKnownPastPointer())
@@ -4643,6 +4850,14 @@ public:
         auto baseTT = typeFromStridedBase(orig_dst, size);
         if (!baseTT.isKnownPastPointer())
           baseTT = typeFromStridedBase(orig_src, size).PurgeAnything();
+        if (baseTT.isKnownPastPointer())
+          vd = std::move(baseTT);
+      }
+
+      if (!vd.isKnownPastPointer() && isa<ConstantInt>(new_size)) {
+        auto baseTT = typeFromIndexedArray(orig_dst, size);
+        if (!baseTT.isKnownPastPointer())
+          baseTT = typeFromIndexedArray(orig_src, size).PurgeAnything();
         if (baseTT.isKnownPastPointer())
           vd = std::move(baseTT);
       }
