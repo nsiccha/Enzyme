@@ -683,6 +683,85 @@ public:
 
   void visitFCmpInst(llvm::FCmpInst &I) { eraseIfUnused(I); }
 
+  // Whether a later call may resize the Julia array whose header li loads
+  // from. On Julia 1.10 an array's data pointer lives in its header, and
+  // jl_array_grow_end and the other resizes (isJuliaArrayResize) may move the
+  // array to new storage and write the new address there. The primal's data
+  // can be reread from the new storage, which holds the same values, but the
+  // reverse pass of what ran before the resize must add its adjoints into the
+  // shadow storage that li read.
+  bool isJuliaArrayResizedAfter(llvm::Instruction &li) {
+    auto obj = getBaseObject(li.getOperand(0));
+    bool resized = false;
+    allFollowersOf(&li, [&](llvm::Instruction *inst2) {
+      auto CB = llvm::dyn_cast<llvm::CallBase>(inst2);
+      if (!CB || CB->arg_size() == 0 ||
+          !isJuliaArrayResize(getFuncNameFromCall(CB)))
+        return false;
+      auto array = getBaseObject(CB->getArgOperand(0));
+      if (array == obj || !gutils->OrigAA->isNoAlias(
+                              llvm::MemoryLocation::getBeforeOrAfter(array),
+                              llvm::MemoryLocation::getBeforeOrAfter(obj))) {
+        resized = true;
+        return true;
+      }
+      return false;
+    });
+    return resized;
+  }
+
+  // The integer type of one lane's address of a derived (addrspace 13) shadow
+  // pointer, and of the addresses of all lanes, which the tape holds.
+  llvm::Type *derivedShadowLaneIntType(llvm::Type *shadowTy) {
+    auto &DL = gutils->newFunc->getParent()->getDataLayout();
+    auto ptrTy = gutils->getWidth() > 1
+                     ? llvm::cast<llvm::ArrayType>(shadowTy)->getElementType()
+                     : shadowTy;
+    return DL.getIntPtrType(ptrTy);
+  }
+
+  llvm::Type *derivedShadowAddressType(llvm::Type *shadowTy) {
+    auto intTy = derivedShadowLaneIntType(shadowTy);
+    if (gutils->getWidth() > 1)
+      return llvm::ArrayType::get(intTy, gutils->getWidth());
+    return intTy;
+  }
+
+  // The address a derived (addrspace 13) shadow load reads, as an integer:
+  // the same field of the shadow loaded as one. Julia's GC verifier forbids
+  // converting the loaded pointer itself.
+  llvm::Value *derivedShadowAddress(llvm::IRBuilder<> &B, llvm::Instruction &I,
+                                    llvm::Type *laneIntTy) {
+    llvm::Value *src = gutils->invertPointerM(I.getOperand(0), B);
+    auto rule = [&](llvm::Value *p) -> llvm::Value * {
+      auto AS = llvm::cast<llvm::PointerType>(p->getType())->getAddressSpace();
+      auto ip = B.CreatePointerCast(p, llvm::PointerType::get(laneIntTy, AS));
+      return B.CreateLoad(laneIntTy, ip, I.getName() + "'ipa");
+    };
+    return applyChainRule(laneIntTy, B, rule, src);
+  }
+
+  // A pointer to the address addr, computed from reload, whose address is
+  // current, so that it keeps reload's base object for the garbage collector.
+  llvm::Value *derivedShadowFromAddress(llvm::IRBuilder<> &B,
+                                        llvm::Value *reload, llvm::Value *addr,
+                                        llvm::Value *current) {
+    auto ptrTy =
+        gutils->getWidth() > 1
+            ? llvm::cast<llvm::ArrayType>(reload->getType())->getElementType()
+            : reload->getType();
+    auto i8 = llvm::Type::getInt8Ty(ptrTy->getContext());
+    auto i8p = llvm::PointerType::get(
+        i8, llvm::cast<llvm::PointerType>(ptrTy)->getAddressSpace());
+    auto rule = [&](llvm::Value *ptr, llvm::Value *a,
+                    llvm::Value *c) -> llvm::Value * {
+      llvm::Value *base = B.CreatePointerCast(ptr, i8p);
+      llvm::Value *moved = B.CreateGEP(i8, base, B.CreateSub(a, c));
+      return B.CreatePointerCast(moved, ptrTy);
+    };
+    return applyChainRule(ptrTy, B, rule, reload, addr, current);
+  }
+
   void visitLoadLike(llvm::Instruction &I, llvm::MaybeAlign alignment,
                      bool constantval, llvm::Value *mask = nullptr,
                      llvm::Value *orig_maskInit = nullptr) {
@@ -705,6 +784,15 @@ public:
 
     Type *type = gutils->getShadowType(I.getType());
     (void)type;
+
+    // A derived shadow pointer that a later resize of its array can move is
+    // kept for the reverse pass as the address it had (see
+    // isJuliaArrayResizedAfter), not reloaded there.
+    bool shadowResized = EnzymeJuliaAddrLoad &&
+                         (Mode == DerivativeMode::ReverseModePrimal ||
+                          Mode == DerivativeMode::ReverseModeGradient) &&
+                         CountTrackedPointers(type).derived &&
+                         isJuliaArrayResizedAfter(I);
 
     auto *newi = dyn_cast<Instruction>(gutils->getNewFromOriginal(&I));
 
@@ -842,14 +930,28 @@ public:
             } else {
               newip = gutils->invertPointerM(&I, BuilderZ);
               assert(newip->getType() == type);
-              if (Mode == DerivativeMode::ReverseModePrimal && can_modref &&
+              if (Mode == DerivativeMode::ReverseModePrimal &&
+                  (can_modref || shadowResized) &&
                   DifferentialUseAnalysis::is_value_needed_in_reverse<
                       QueryType::Shadow>(gutils, &I,
                                          DerivativeMode::ReverseModeGradient,
                                          oldUnreachable)) {
-                gutils->cacheForReverse(
-                    BuilderZ, newip, getIndex(&I, CacheType::Shadow, BuilderZ),
-                    /*replace*/ true, /*orig*/ &I);
+                if (CountTrackedPointers(type).derived) {
+                  // A derived Julia pointer cannot be stored in the tape, and
+                  // reloading it in the reverse function may name storage a
+                  // later resize of its array moved to: store its address.
+                  gutils->cacheForReverse(
+                      BuilderZ,
+                      derivedShadowAddress(BuilderZ, I,
+                                           derivedShadowLaneIntType(type)),
+                      getIndex(&I, CacheType::Shadow, BuilderZ),
+                      /*replace*/ false);
+                } else {
+                  gutils->cacheForReverse(
+                      BuilderZ, newip,
+                      getIndex(&I, CacheType::Shadow, BuilderZ),
+                      /*replace*/ true, /*orig*/ &I);
+                }
               }
               placeholder->replaceAllUsesWith(newip);
               gutils->erase(placeholder);
@@ -869,7 +971,29 @@ public:
               gutils->erase(placeholder);
             } else {
               // only make shadow where caching needed
-              if (can_modref) {
+              if ((can_modref || shadowResized) &&
+                  CountTrackedPointers(type).derived) {
+                // The augmented primal stored the derived pointer's address
+                // (see ReverseModePrimal above). Rebuild the pointer from a
+                // reload of it, which keeps the reload's base object.
+                auto addrTy = derivedShadowAddressType(type);
+                auto addrPH =
+                    BuilderZ.CreatePHI(addrTy, 0, I.getName() + "'ipa");
+                Value *addr = gutils->cacheForReverse(
+                    BuilderZ, addrPH, getIndex(&I, CacheType::Shadow, BuilderZ),
+                    /*replace*/ true);
+                Value *reload = gutils->invertPointerM(&I, BuilderZ);
+                Value *current = derivedShadowAddress(
+                    BuilderZ, I, derivedShadowLaneIntType(type));
+                newip =
+                    derivedShadowFromAddress(BuilderZ, reload, addr, current);
+                assert(newip->getType() == type);
+                placeholder->replaceAllUsesWith(newip);
+                gutils->erase(placeholder);
+                gutils->invertedPointers.erase(&I);
+                gutils->invertedPointers.insert(std::make_pair(
+                    (const Value *)&I, InvertedPointerVH(gutils, newip)));
+              } else if (can_modref) {
                 newip = gutils->cacheForReverse(
                     BuilderZ, placeholder,
                     getIndex(&I, CacheType::Shadow, BuilderZ),
