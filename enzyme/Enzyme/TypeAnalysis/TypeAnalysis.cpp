@@ -3192,7 +3192,20 @@ static const Value *juliaAllocationType(Value *value) {
   if (!call || call->arg_size() != 3 || !call->getCalledFunction() ||
       call->getCalledFunction()->getName() != "julia.gc_alloc_obj")
     return nullptr;
-  return dyn_cast<GlobalVariable>(call->getArgOperand(2)->stripPointerCasts());
+  Value *tag = call->getArgOperand(2)->stripPointerCasts();
+  if (isa<GlobalVariable>(tag))
+    return tag;
+  // Julia's JIT also embeds a type object's address directly, instead of
+  // referring to an LLVM global. These are the same concrete allocation tags.
+  if (auto *expr = dyn_cast<ConstantExpr>(tag))
+    if (expr->getOpcode() == Instruction::IntToPtr)
+      if (auto *address = dyn_cast<ConstantInt>(expr->getOperand(0)))
+        if (!address->isZero() &&
+            address->getBitWidth() ==
+                call->getModule()->getDataLayout().getPointerSizeInBits(
+                    cast<PointerType>(tag->getType())->getAddressSpace()))
+          return address;
+  return nullptr;
 }
 
 static bool mayJoinDistinctJuliaBoxes(PHINode &phi) {
@@ -3576,6 +3589,8 @@ void TypeAnalyzer::visitSExtInst(SExtInst &I) {
 
 // Julia can compare either a tagged pointer or the raw address of its type.
 static const Value *juliaTypeTestOperand(const Value *V) {
+  if (auto *cast = dyn_cast<PtrToIntInst>(V))
+    V = cast->getOperand(0);
   V = V->stripPointerCasts();
   auto *call = dyn_cast<CallInst>(V);
   if (call && call->getCalledFunction() && call->arg_size() == 1 &&
@@ -3584,32 +3599,59 @@ static const Value *juliaTypeTestOperand(const Value *V) {
   return V;
 }
 
-void TypeAnalyzer::visitAddrSpaceCastInst(AddrSpaceCastInst &I) {
-  // Layout reached in a type-dispatch arm describes that arm's concrete box.
-  if (I.getSrcAddressSpace() == 10 && I.getDestAddressSpace() == 11) {
+// Layout reached in a type-dispatch arm describes that arm's concrete box.
+// Julia uses an address-space cast for field accesses and, with typed pointers,
+// a bitcast in the tracked address space for a memcpy source.
+static bool juliaTypeTestOf(const Value *test, const Value *object) {
+  auto *call = dyn_cast<CallInst>(juliaTypeTestOperand(test));
+  return call && call->getCalledFunction() && call->arg_size() == 1 &&
+         call->getCalledFunction()->getName() == "julia.typeof" &&
+         call->getArgOperand(0) == object;
+}
+
+static bool juliaTypeDispatchCast(Instruction &I, const DominatorTree &DT) {
+  auto *srcTy = dyn_cast<PointerType>(I.getOperand(0)->getType());
+  auto *dstTy = dyn_cast<PointerType>(I.getType());
+  if (srcTy && dstTy && srcTy->getAddressSpace() == 10 &&
+      (dstTy->getAddressSpace() == 10 || dstTy->getAddressSpace() == 11)) {
     auto *src = I.getOperand(0);
-    for (const User *U : src->users()) {
-      auto *CI = dyn_cast<CallInst>(U);
-      if (CI && CI->getCalledFunction() &&
-          CI->getCalledFunction()->getName() == "julia.typeof") {
-        auto *br = CI->getParent()->getTerminator();
-        auto *cmp = br && isConditionalBranch(br)
-                        ? dyn_cast<ICmpInst>(getBranchCondition(br))
-                        : nullptr;
-        if (cmp && cmp->isEquality() &&
-            (juliaTypeTestOperand(cmp->getOperand(0)) == CI ||
-             juliaTypeTestOperand(cmp->getOperand(1)) == CI) &&
-            (DT.dominates(BasicBlockEdge(br->getParent(), br->getSuccessor(0)),
-                          I.getParent()) ||
-             DT.dominates(BasicBlockEdge(br->getParent(), br->getSuccessor(1)),
-                          I.getParent()))) {
-          updateAnalysis(&I, TypeTree(BaseType::Pointer).Only(-1, &I), &I);
-          return;
+    bool hasTypeTest = false;
+    for (const User *user : src->users())
+      if (auto *call = dyn_cast<CallInst>(user))
+        if (juliaTypeTestOf(call, src)) {
+          hasTypeTest = true;
+          break;
         }
-      }
+    if (!hasTypeTest)
+      return false;
+    // The typeof value can be reused by a later dispatch after the original
+    // arms have rejoined. Inspect the branches dominating this use, not only
+    // the block that computed typeof.
+    for (auto *node = DT.getNode(I.getParent()); node; node = node->getIDom()) {
+      auto *br = node->getBlock()->getTerminator();
+      auto *cmp = br && isConditionalBranch(br)
+                      ? dyn_cast<ICmpInst>(getBranchCondition(br))
+                      : nullptr;
+      bool typeTest = cmp && cmp->isEquality() &&
+                      (juliaTypeTestOf(cmp->getOperand(0), src) ||
+                       juliaTypeTestOf(cmp->getOperand(1), src));
+      if (auto *sw = dyn_cast_or_null<SwitchInst>(br))
+        typeTest = juliaTypeTestOf(sw->getCondition(), src);
+      if (typeTest)
+        for (unsigned i = 0; i < br->getNumSuccessors(); ++i)
+          if (DT.dominates(BasicBlockEdge(br->getParent(), br->getSuccessor(i)),
+                           I.getParent()))
+            return true;
     }
   }
+  return false;
+}
 
+void TypeAnalyzer::visitAddrSpaceCastInst(AddrSpaceCastInst &I) {
+  if (juliaTypeDispatchCast(I, DT)) {
+    updateAnalysis(&I, TypeTree(BaseType::Pointer).Only(-1, &I), &I);
+    return;
+  }
   if (direction & DOWN)
     updateAnalysis(&I, getAnalysis(I.getOperand(0)), &I);
   if (direction & UP)
@@ -3712,6 +3754,10 @@ void TypeAnalyzer::visitFreezeInst(FreezeInst &I) {
 }
 
 void TypeAnalyzer::visitBitCastInst(BitCastInst &I) {
+  if (juliaTypeDispatchCast(I, DT)) {
+    updateAnalysis(&I, TypeTree(BaseType::Pointer).Only(-1, &I), &I);
+    return;
+  }
   if (direction & DOWN)
     updateAnalysis(&I, getAnalysis(I.getOperand(0)), &I);
   if (direction & UP)
