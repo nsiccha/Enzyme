@@ -67,6 +67,7 @@
 #include "LibraryFuncs.h"
 #include "TypeAnalysis/TBAA.h"
 
+#include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/ValueTracking.h"
 
 using namespace llvm;
@@ -1317,6 +1318,107 @@ bool isValuePotentiallyUsedAsPointer(llvm::Value *val) {
   return false;
 }
 
+// Prove one returned field constant without making the rest of the call's
+// result inactive. In particular, a container can return an active data pointer
+// beside a length that is the caller's literal zero on every return path.
+struct ConstantReturnedField {
+  CallBase &Call;
+  const DataLayout &DL;
+  std::map<std::pair<Value *, std::vector<unsigned>>, Constant *> Seen;
+
+  Constant *get(Value *V, ArrayRef<unsigned> Indices) {
+    auto Key = std::make_pair(
+        V, std::vector<unsigned>(Indices.begin(), Indices.end()));
+    auto Found = Seen.find(Key);
+    if (Found != Seen.end())
+      return Found->second;
+    Seen[Key] = nullptr; // Cycles are not a proof.
+    Constant *Result = nullptr;
+    if (auto Arg = dyn_cast<Argument>(V)) {
+      if (Arg->getParent() == Call.getCalledFunction() &&
+          Arg->getArgNo() < Call.arg_size())
+        Result = get(Call.getArgOperand(Arg->getArgNo()), Indices);
+    } else if (auto C = dyn_cast<Constant>(V)) {
+      if (!isa<UndefValue>(C) && !isa<PoisonValue>(C)) {
+        Result = Indices.empty()
+                     ? C
+                     : ConstantFoldExtractValueInstruction(C, Indices);
+        if (Result && (isa<UndefValue>(Result) || isa<PoisonValue>(Result)))
+          Result = nullptr;
+      }
+    } else if (auto IV = dyn_cast<InsertValueInst>(V)) {
+      auto Written = IV->getIndices();
+      unsigned Common = 0;
+      while (Common < Written.size() && Common < Indices.size() &&
+             Written[Common] == Indices[Common])
+        ++Common;
+      if (Common == Written.size())
+        Result = get(IV->getInsertedValueOperand(), Indices.drop_front(Common));
+      else if (Common < Indices.size())
+        Result = get(IV->getAggregateOperand(), Indices);
+    } else if (auto EV = dyn_cast<ExtractValueInst>(V)) {
+      SmallVector<unsigned, 4> Path(EV->getIndices().begin(),
+                                    EV->getIndices().end());
+      Path.append(Indices.begin(), Indices.end());
+      Result = get(EV->getAggregateOperand(), Path);
+    } else if (auto Phi = dyn_cast<PHINode>(V)) {
+      for (Value *Incoming : Phi->incoming_values()) {
+        Constant *Next = get(Incoming, Indices);
+        if (!Next || (Result && Next != Result)) {
+          Result = nullptr;
+          break;
+        }
+        Result = Next;
+      }
+    } else if (auto Sel = dyn_cast<SelectInst>(V)) {
+      Constant *True = get(Sel->getTrueValue(), Indices);
+      if (True && True == get(Sel->getFalseValue(), Indices))
+        Result = True;
+    } else if (Indices.empty()) {
+      if (auto I = dyn_cast<Instruction>(V)) {
+        if (isa<BinaryOperator>(I) || isa<CastInst>(I) || isa<CmpInst>(I)) {
+          SmallVector<Constant *, 2> Operands;
+          for (Value *Op : I->operand_values()) {
+            Constant *C = get(Op, {});
+            if (!C) {
+              Operands.clear();
+              break;
+            }
+            Operands.push_back(C);
+          }
+          if (Operands.size() == I->getNumOperands())
+            Result = ConstantFoldInstOperands(I, Operands, DL);
+        }
+      }
+    }
+    if (Result && (isa<UndefValue>(Result) || isa<PoisonValue>(Result)))
+      Result = nullptr;
+    Seen[Key] = Result;
+    return Result;
+  }
+};
+
+static Constant *constantReturnedField(ExtractValueInst &EV) {
+  auto Call = dyn_cast<CallBase>(EV.getAggregateOperand());
+  if (!Call)
+    return nullptr;
+  auto F = Call->getCalledFunction();
+  if (!F || F->empty() || F->isInterposable())
+    return nullptr;
+  ConstantReturnedField Query{*Call, F->getParent()->getDataLayout(), {}};
+  Constant *Result = nullptr;
+  for (auto &BB : *F) {
+    auto Ret = dyn_cast<ReturnInst>(BB.getTerminator());
+    if (!Ret)
+      continue;
+    Constant *Next = Query.get(Ret->getReturnValue(), EV.getIndices());
+    if (!Next || (Result && Next != Result))
+      return nullptr;
+    Result = Next;
+  }
+  return Result;
+}
+
 bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
   // This analysis may only be called by instructions corresponding to
   // the function analyzed by TypeInfo -- however if the Value
@@ -1456,6 +1558,15 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
                        << "\n";
         InsertConstantValue(TR, Val);
         return true;
+      }
+    }
+
+    if (auto EV = dyn_cast<ExtractValueInst>(Val)) {
+      if (auto C = constantReturnedField(*EV)) {
+        if (isConstantValue(TR, C)) {
+          InsertConstantValue(TR, Val);
+          return true;
+        }
       }
     }
 
