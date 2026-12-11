@@ -2639,6 +2639,14 @@ void TypeAnalyzer::visitLoadInst(LoadInst &I) {
     ptr |= TypeTree(BaseType::Pointer);
     updateAnalysis(I.getOperand(0), ptr.Only(-1, &I), &I);
   }
+  // A conflict the update above left to a later memoryRetry step
+  // (deferConflict) leaves the address with the type it had, which need not
+  // be a pointer: a pointer loaded from a place that another use reads as a
+  // double, as one Julia value of a union type is a boxed Float64 on one path
+  // and an Array on another. The query starts again at the next step, so
+  // read nothing through the address.
+  if (interprocedural.retryPending)
+    return;
   if (direction & DOWN) {
     auto loaded = getAnalysis(I.getOperand(0)).Lookup(LoadSize, DL);
     if (kindsOnly)
@@ -2688,6 +2696,10 @@ void TypeAnalyzer::visitStoreInst(StoreInst &I) {
   if (typeErasedPointerSlot(I, I.getValueOperand())) {
     if (direction & UP) {
       updateAnalysis(I.getPointerOperand(), opaquePointerSlot(I), &I);
+      // The query under way starts again at a later step (deferConflict),
+      // and the address may not be a pointer: see visitLoadInst
+      if (interprocedural.retryPending)
+        return;
       updateAnalysis(I.getValueOperand(),
                      getAnalysis(I.getPointerOperand())
                          .Lookup(StoreSize, DL, /*skipAnything*/ true),
@@ -2712,6 +2724,10 @@ void TypeAnalyzer::visitStoreInst(StoreInst &I) {
 
   if (direction & UP) {
     updateAnalysis(I.getPointerOperand(), ptr.Only(-1, &I), &I);
+    // The query under way starts again at a later step (deferConflict), and
+    // the address may not be a pointer: see visitLoadInst
+    if (interprocedural.retryPending)
+      return;
 
     // Note that we also must purge anything from ptr => value in case we store
     // to a nullptr which has type [-1, -1]: Anything. While storing to a
@@ -4019,6 +4035,10 @@ void TypeAnalyzer::visitAtomicCmpXchgInst(llvm::AtomicCmpXchgInst &I) {
       updateAnalysis(PointerOperand, NewValuePointer.Only(-1, &I), &I);
     }
 
+    // The query under way starts again at a later step (deferConflict), and
+    // the address may not be a pointer: see visitLoadInst
+    if (interprocedural.retryPending)
+      return;
     TypeTree PointeeType =
         getAnalysis(PointerOperand)
             .Lookup(ValueSize, Layout, /*skipAnything*/ true);
@@ -4032,6 +4052,8 @@ void TypeAnalyzer::visitAtomicCmpXchgInst(llvm::AtomicCmpXchgInst &I) {
                      getAnalysis(CompareOperand).PurgeAnything(), &I);
   }
 
+  if (interprocedural.retryPending)
+    return;
   if (direction & DOWN) {
     TypeTree LoadedType = getAnalysis(PointerOperand).Lookup(ValueSize, Layout);
     if (CompareOperand->getType()->isIntOrIntVectorTy() &&
@@ -5290,6 +5312,10 @@ void TypeAnalyzer::visitIntrinsicInst(llvm::IntrinsicInst &I) {
           DL, /*start*/ 0, LoadSize, /*addOffset*/ 0);
       updateAnalysis(I.getOperand(0), ptr.Only(-1, &I), &I);
     }
+    // The query under way starts again at a later step (deferConflict), and
+    // the address may not be a pointer: see visitLoadInst
+    if (interprocedural.retryPending)
+      return;
     if (direction & DOWN)
       updateAnalysis(&I, getAnalysis(I.getOperand(0)).Lookup(LoadSize, DL), &I);
     return;
@@ -6977,6 +7003,10 @@ void TypeAnalyzer::visitCallBase(CallBase &call) {
         updateAnalysis(call.getArgOperand(0),
                        TypeTree(BaseType::Pointer).Only(-1, &call), &call);
       }
+      // The query under way starts again at a later step (deferConflict),
+      // and the address may not be a pointer: see visitLoadInst
+      if (interprocedural.retryPending)
+        return;
       if (direction & DOWN)
         updateAnalysis(&call,
                        getAnalysis(call.getArgOperand(0)).Lookup(LoadSize, DL),
@@ -7002,6 +7032,10 @@ void TypeAnalyzer::visitCallBase(CallBase &call) {
                           .ReplaceMinus();
         ptr |= purged;
         updateAnalysis(PtrOp, ptr.Only(-1, &call), &call);
+        // The query under way starts again at a later step (deferConflict),
+        // and the address may not be a pointer: see visitLoadInst
+        if (interprocedural.retryPending)
+          return;
         updateAnalysis(ValOp,
                        getAnalysis(PtrOp).Lookup(StoreSize, DL, /*skipAnything*/ true),
                        &call);
@@ -7021,6 +7055,10 @@ void TypeAnalyzer::visitCallBase(CallBase &call) {
       auto ValSize = (DL.getTypeSizeInBits(ValOp->getType()) + 7) / 8;
       updateAnalysis(call.getArgOperand(2),
                      TypeTree(BaseType::Integer).Only(-1, &call), &call);
+      // The query under way starts again at a later step (deferConflict),
+      // and the address may not be a pointer: see visitLoadInst
+      if (interprocedural.retryPending)
+        return;
       if (direction & UP) {
         TypeTree ValTT = getAnalysis(ValOp).PurgeAnything();
         bool Legal = true;
@@ -7044,6 +7082,8 @@ void TypeAnalyzer::visitCallBase(CallBase &call) {
         updateAnalysis(PtrOp, TypeTree(BaseType::Pointer).Only(-1, &call),
                        &call);
       }
+      if (interprocedural.retryPending)
+        return;
       if (direction & DOWN) {
         TypeTree RetTT = getAnalysis(PtrOp).Lookup(ValSize, DL).PurgeAnything();
         bool Legal = true;
@@ -7069,6 +7109,10 @@ void TypeAnalyzer::visitCallBase(CallBase &call) {
       for (unsigned i = 3; i < call.arg_size(); ++i)
         updateAnalysis(call.getArgOperand(i),
                        TypeTree(BaseType::Integer).Only(-1, &call), &call);
+      // The query under way starts again at a later step (deferConflict),
+      // and the address may not be a pointer: see visitLoadInst
+      if (interprocedural.retryPending)
+        return;
       if (direction & UP) {
         TypeTree ValTT = getAnalysis(DesOp).PurgeAnything();
         bool Legal = true;
