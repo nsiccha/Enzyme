@@ -701,25 +701,31 @@ struct CacheAnalysis {
   }
 
   // Whether obj, a stack slot of this function or one Enzyme.jl moved to the
-  // heap (enzyme_fromstack), holds only null and pointers of constant origin
+  // heap (enzyme_fromstack), holds only zeros and values of constant origin
   // (isConstantOrigin), with its address going nowhere a write or another
-  // pointer could come from. Julia 1.12 passes the inline roots of an
-  // immutable argument this way: an array of the pointers it holds, filled
-  // from the roots of a constant argument before the call. What a callee
-  // reaches through such a slot's pointers is then memory of constant origin;
-  // the slot's own bytes are not, and a write into them after a call is the
-  // call's overwritten flag for that argument. Every use of the slot, through
-  // casts and address arithmetic, must be one of these:
+  // pointer could come from. Julia 1.12 passes an immutable argument this way:
+  // its inline roots as an array of the pointers it holds, filled from the
+  // roots of a constant argument before the call, and its bytes as a pointer
+  // into a local copy, as of a tuple of constant fields passed by value. What
+  // a callee reaches through such a slot's pointers is then memory of constant
+  // origin; the slot's own bytes are not, and a write into them after a call
+  // is the call's overwritten flag for that argument. A stored value of any
+  // type counts, an integer field beside the pointers too: one taken from a
+  // constant argument holds what that argument held, and if it were a pointer
+  // passed as an integer, it would point where the argument's pointers do.
+  // Every use of the slot, through casts and address arithmetic, must be one
+  // of these:
   // - a load;
-  // - a store into the slot of null or a pointer of constant origin;
+  // - a store into the slot of a zero or a value of constant origin;
   // - a memset, or a call that zeroes the slot (enzyme_zerostack), writing
   //   zeros, which read as null;
   // - julia.write_barrier, with the slot as the object stored into;
   // - a comparison or a lifetime marker;
   // - an argument of a call that neither writes through nor captures it, such
   //   as the call that reads the slot.
-  // Anything else fails: a store of a value that is not a pointer, a memcpy or
-  // memmove into the slot, the slot's address stored or merged with another.
+  // Anything else fails: a store of a value computed in this function (a
+  // nonzero constant included), a memcpy or memmove into the slot, the slot's
+  // address stored or merged with another.
   bool slotHoldsOnlyConstantOrigin(Value *obj) {
     if (!staticActivity())
       return false;
@@ -753,8 +759,7 @@ struct CacheAnalysis {
         if (isa<LoadInst>(I) || isa<ICmpInst>(I))
           continue;
         if (auto SI = dyn_cast<StoreInst>(I)) {
-          if (U.getOperandNo() != SI->getPointerOperandIndex() ||
-              !SI->getValueOperand()->getType()->isPointerTy())
+          if (U.getOperandNo() != SI->getPointerOperandIndex())
             return false;
           stored.push_back(SI->getValueOperand());
           continue;
@@ -796,9 +801,13 @@ struct CacheAnalysis {
           return false;
       }
     }
-    for (auto val : stored)
-      if (!isa<ConstantPointerNull>(val) && !isConstantOrigin(val))
+    for (auto val : stored) {
+      if (auto C = dyn_cast<Constant>(val))
+        if (C->isNullValue())
+          continue;
+      if (!isConstantOrigin(val))
         return false;
+    }
     return true;
   }
 
