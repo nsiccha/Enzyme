@@ -730,16 +730,64 @@ struct CacheAnalysis {
     } else if (auto MT = dyn_cast<MemTransferInst>(I)) {
       result = !MT->isVolatile() && !gutils->isConstantValue(MT->getDest());
     } else if (auto CB = dyn_cast<CallBase>(I)) {
-      if (!isa<IntrinsicInst>(CB))
+      SmallVector<unsigned, 2> declared;
+      if (isa<IntrinsicInst>(CB)) {
+      } else if (declaredWrites(CB, declared)) {
+        // The callee declares the arguments it writes through
+        // (enzymejl_rule_writes): it writes only differentiable data when
+        // activity analysis holds each of them active.
+        result = true;
+        for (auto i : declared)
+          if (gutils->isConstantValue(CB->getArgOperand(i))) {
+            result = false;
+            break;
+          }
+      } else
         result = calleeStoresOnlyDifferentiableData(CB);
     }
     return differentiableWrites[I] = result;
   }
 
+  // Whether the callee of call declares the arguments it writes through, with
+  // the function attribute enzymejl_rule_writes: their indices, in decimal and
+  // separated by commas (empty when it writes nothing outside memory it
+  // creates). A front end sets it for a function whose derivative a custom
+  // rule replaces, so that this analysis does not need the function's code:
+  // Enzyme.jl does so for Enzyme's sparse mul!(C, A, B, alpha, beta), which
+  // writes only the elements of C. A call writes, outside memory it creates,
+  // only through those arguments, pointers derived from them and pointers
+  // loaded from memory they lead to. Each such argument must be an array of
+  // plain numbers or a view of one, whose element storage activity analysis
+  // holds active exactly when it holds the argument active. A call with an
+  // sret-like argument, or whose attribute does not parse, declares nothing.
+  static bool declaredWrites(CallBase *call, SmallVectorImpl<unsigned> &args) {
+    Attribute attr = call->getFnAttr("enzymejl_rule_writes");
+    if (!attr.isValid())
+      if (auto F = call->getCalledFunction())
+        attr = F->getFnAttribute("enzymejl_rule_writes");
+    if (!attr.isValid() || !attr.isStringAttribute() ||
+        hasSretLikeArgument(call))
+      return false;
+    StringRef list = attr.getValueAsString();
+    SmallVector<StringRef, 4> parts;
+    if (!list.empty())
+      list.split(parts, ',');
+    for (auto part : parts) {
+      unsigned i;
+      if (part.getAsInteger(10, i) || i >= call->arg_size() ||
+          !call->getArgOperand(i)->getType()->isPointerTy())
+        return false;
+      args.push_back(i);
+    }
+    return true;
+  }
+
   // Whether every store, memset, memcpy or memmove the callee of call makes
   // outside memory it creates writes through a pointer that the callee's own
   // activity analysis holds active for the activity of the call's operands,
-  // and the callee calls nothing else that writes memory. Such a call writes
+  // as does every argument a call in it that declares what it writes
+  // (declaredWrites) writes through, and the callee calls nothing else that
+  // writes memory. Such a call writes
   // only through differentiable pointers, like finish!(z, y) storing exp.(y)
   // into z or fill!(z, 0): a pointer the callee's activity analysis holds
   // active derives from an operand this function's activity analysis holds
@@ -830,6 +878,15 @@ struct CacheAnalysis {
               name == "julia.safepoint" ||
               isDebugFunction(CB->getCalledFunction()))
             continue;
+          // A call that declares the arguments it writes through
+          // (declaredWrites), such as a custom rule's mul! in a step the
+          // caller does not inline, writes through them alone.
+          SmallVector<unsigned, 2> declared;
+          if (declaredWrites(CB, declared)) {
+            for (auto i : declared)
+              written.push_back(CB->getArgOperand(i));
+            continue;
+          }
           return false;
         }
         return false;
