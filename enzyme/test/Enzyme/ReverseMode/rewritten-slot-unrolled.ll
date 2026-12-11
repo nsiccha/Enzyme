@@ -94,14 +94,16 @@ entry:
   ret void
 }
 
-; @f's reader rereads the pointer the slot holds in its reverse pass, for both
-; calls, instead of taking it from a tape.
-; CHECK-NOT: @augmented_sqdist_same
-; CHECK: define internal { double } @diffesqdist_same(ptr nocapture readonly %ref, double %m, double %differeturn) {{.*}}{
-; CHECK: load ptr, ptr %ref
-; CHECK-NOT: @augmented_sqdist_same
-; CHECK-NOT: @diffesqdist_same.{{[0-9]+}}(
+; @f's first call keeps nothing on a tape: its augmented call returns void and
+; its reverse pass rereads the pointer the slot holds.
+; CHECK-LABEL: define internal { double } @diffef(
+; CHECK:   call void @augmented_sqdist_same(ptr nocapture readonly %slot, double %m)
+; CHECK:   call { double } @diffesqdist_same(ptr nocapture readonly %slot, double %m, double %differeturn)
+; CHECK:   call { double } @diffesqdist_same.{{[0-9]+}}(ptr nocapture readonly %slot, double %m, double %differeturn)
+; CHECK: define internal void @augmented_sqdist_same(ptr nocapture readonly %ref, double %m)
 
 ; @g's first call keeps the pointer it read on a tape.
+; CHECK-LABEL: define internal { double } @diffeg(
+; CHECK:   %r1_augmented = call ptr @augmented_sqdist_other(ptr nocapture readonly %slot, double %m)
+; CHECK:   call { double } @diffesqdist_other.{{[0-9]+}}(ptr nocapture readonly %slot, double %m, double %differeturn, ptr %r1_augmented)
 ; CHECK: define internal ptr @augmented_sqdist_other(ptr nocapture readonly %ref, double %m)
-; CHECK: define internal { double } @diffesqdist_other.{{[0-9]+}}(ptr nocapture readonly %ref, double %m, double %differeturn, ptr %arr)

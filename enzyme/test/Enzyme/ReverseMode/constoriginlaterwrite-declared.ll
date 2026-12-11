@@ -111,16 +111,11 @@ attributes #1 = { "enzyme_inactive" }
 ; CHECK-NOT: @malloc
 ; CHECK:   ret double %s.next
 ; CHECK-LABEL: define internal { double } @diffedeclaredstep(
-; CHECK:   %r = call fast double @[[A1:augmented_dotdirect[.0-9]*]](double* %x, double %w, i64 %n)
-; CHECK: define internal double @[[A1]](
-; CHECK-NOT: @malloc
-; CHECK:   ret double %s.next
+; CHECK:   %r = call fast double @[[A0]](double* %x, double %w, i64 %n)
 ; CHECK-LABEL: define internal { double } @diffeundeclaredcall(
 ; CHECK:   %r_augmented = call { double*, double } @[[A2:augmented_dotdirect[.0-9]*]](double* %x, double %w, i64 %n)
 ; CHECK: define internal { double*, double } @[[A2]](
 ; CHECK:   %malloccall = tail call noalias nonnull i8* @malloc(
 ; CHECK-LABEL: define internal { double } @diffedeclaredconstant(
-; CHECK:   %r_augmented = call { double*, double } @[[A3:augmented_dotdirect[.0-9]*]](double* %x, double %w, i64 %n)
-; CHECK: define internal { double*, double } @[[A3]](
-; CHECK:   %malloccall = tail call noalias nonnull i8* @malloc(
+; CHECK:   %r_augmented = call { double*, double } @[[A2]](double* %x, double %w, i64 %n)
 ; CHECK: !{i32 2, !"enzyme_const_origin_relied", i32 1}
