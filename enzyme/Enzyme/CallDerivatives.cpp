@@ -2700,9 +2700,9 @@ bool AdjointGenerator::handleKnownCallDerivatives(
   }
 
   if (funcName == "printf" || funcName == "puts" ||
-      startsWith(funcName, "_ZN3std2io5stdio6_print") ||
-      startsWith(funcName, "_ZN4core3fmt")) {
-    if (Mode == DerivativeMode::ReverseModeGradient) {
+      isRustPrintFunction(funcName) || isRustFmtFunction(funcName)) {
+    if (Mode == DerivativeMode::ReverseModeGradient ||
+        Mode == DerivativeMode::ForwardModeSplit) {
       eraseIfUnused(call, /*erase*/ true, /*check*/ false);
     }
     return true;
@@ -3432,7 +3432,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
             gutils->populateSeenFromKnownRecompute();
         bool backwardsShadow = false;
         bool forwardsShadow = true;
-        for (auto pair : gutils->backwardsOnlyShadows) {
+        for (const auto &pair : gutils->backwardsOnlyShadows) {
           if (pair.second.stores.count(&call)) {
             backwardsShadow = true;
             forwardsShadow = pair.second.primalInitialize;
@@ -4521,7 +4521,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
 
     bool backwardsShadow = false;
     bool forwardsShadow = true;
-    for (auto pair : gutils->backwardsOnlyShadows) {
+    for (const auto &pair : gutils->backwardsOnlyShadows) {
       if (pair.second.stores.count(&call)) {
         backwardsShadow = true;
         forwardsShadow = pair.second.primalInitialize;
@@ -4966,19 +4966,35 @@ bool AdjointGenerator::handleKnownCallDerivatives(
     }
     auto callval = call.getCalledOperand();
 
-    // The augmented forward pass allocates the shadow of an allocation whose
-    // shadow the reverse pass makes again (a backwards-only shadow that the
-    // forward pass must initialize). That shadow never reaches the tape, so
-    // it is freed here, with the primal, whether or not the primal allocation
-    // is rematerialized: otherwise every augmented call leaks it. A free that
-    // takes further arguments (a registered deallocator such as
-    // ws_free(ptr, workspace)) is called with them.
-    for (auto rmat : gutils->backwardsOnlyShadows) {
+    for (const auto &rmat : gutils->backwardsOnlyShadows) {
       if (rmat.second.frees.count(&call)) {
+        // The forward pass of split mode has its own copy of a shadow which
+        // the primal initializes: the reverse pass creates another, so
+        // nothing hands this one to it. Free it along with the primal,
+        // whether or not the primal itself is rematerialized.
         bool shouldFree = false;
         if (rmat.second.primalInitialize) {
           if (Mode == DerivativeMode::ReverseModePrimal)
             shouldFree = true;
+        }
+
+        // A call that may free several allocations, e.g. through a phi, frees
+        // the shadow of whichever it is given. That is only the forward
+        // pass's to free if it owns the shadow of each of them.
+        if (shouldFree) {
+          SmallVector<const Value *, 2> objects;
+          getUnderlyingObjects(call.getArgOperand(0), objects);
+          for (auto obj : objects) {
+            if (isa<ConstantPointerNull>(obj))
+              continue;
+            auto found =
+                gutils->backwardsOnlyShadows.find(const_cast<Value *>(obj));
+            if (found == gutils->backwardsOnlyShadows.end() ||
+                !found->second.primalInitialize) {
+              shouldFree = false;
+              break;
+            }
+          }
         }
 
         if (shouldFree) {
@@ -4987,15 +5003,13 @@ bool AdjointGenerator::handleKnownCallDerivatives(
           auto origfree = call.getArgOperand(0);
           auto tofree = gutils->invertPointerM(origfree, Builder2);
           if (tofree != origfree) {
-            for (unsigned i = 0; i < gutils->getWidth(); i++) {
-              Value *tofree_i =
-                  gutils->getWidth() == 1
-                      ? tofree
-                      : GradientUtils::extractMeta(Builder2, tofree, i);
-              SmallVector<Value *, 2> args = {tofree_i};
-              for (size_t a = 1; a < call.arg_size(); a++)
+            // Any further arguments, e.g. the size of a sized delete, are
+            // those of the primal.
+            auto rule = [&](Value *tofree) {
+              SmallVector<Value *, 2> args = {tofree};
+              for (size_t i = 1; i < call.arg_size(); i++)
                 args.push_back(
-                    gutils->getNewFromOriginal(call.getArgOperand(a)));
+                    gutils->getNewFromOriginal(call.getArgOperand(i)));
               CallInst *CI =
                   Builder2.CreateCall(call.getFunctionType(), callval, args);
               CI->setAttributes(call.getAttributes());
@@ -5005,7 +5019,9 @@ bool AdjointGenerator::handleKnownCallDerivatives(
                 if (auto alloc = dyn_cast<CallInst>(rmat.first))
                   if (isPoolShadow(gutils, Mode, *alloc))
                     markPoolAllocation(CI);
-            }
+              CI->setDebugLoc(gutils->getNewFromOriginal(call.getDebugLoc()));
+            };
+            applyChainRule(Builder2, rule, tofree);
           }
         }
         break;
@@ -5013,7 +5029,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
     }
 
     // If a rematerializable allocation.
-    for (auto rmat : gutils->rematerializableAllocations) {
+    for (const auto &rmat : gutils->rematerializableAllocations) {
       if (gutils->allocationsToBeRematerialized.count(rmat.first) &&
           rmat.second.frees.count(&call)) {
         // Leave the original free behavior since this won't be used

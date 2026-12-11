@@ -1,77 +1,163 @@
-; RUN: if [ %llvmver -ge 15 ]; then %opt < %s %OPnewLoadEnzyme -passes="enzyme" -enzyme-preopt=false -S | %lli -; fi
+; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s; fi
+; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg)" -S | FileCheck %s --check-prefix=OUTER; fi
 
-; Two sibling loops read the same row before a later write forces the values
-; to be cached. Reusing the first loop's cache is valid only when its index is
-; replaced by the second loop's current reverse index.
+; Two sibling loops load the same h[2*i]. Only the load in the first loop is
+; cached, by a strided copy ahead of that loop; the reverse of the second loop
+; reuses that cache and must index it with the second loop's induction variable.
 
-@enzyme_const = external global i32
-@x = internal global [5 x double] [double 2.0, double 0.0, double -3.0, double 0.0, double 5.0]
-@b = internal global [3 x double] [double 1.0, double 2.0, double 3.0]
-@c = internal global [3 x double] [double 4.0, double 5.0, double 6.0]
-@db = internal global [3 x double] zeroinitializer
-@dc = internal global [3 x double] zeroinitializer
+; CHECK: define internal void @diffef(
+; CHECK:   [[CACHE:%.+]] = tail call {{.*}} ptr @malloc(i64 64), !enzyme_cache_alloc
+; CHECK-NOT: !enzyme_cache_alloc
+; CHECK:   [[I:%.+]] = phi i64
+; CHECK:   [[HV:%.+]] = load double, ptr
+; CHECK:   [[SLOT:%.+]] = getelementptr inbounds {{.*}}, ptr [[CACHE]], i64 [[I]]
+; CHECK:   store double [[HV]], ptr [[SLOT]]
+; CHECK: loop1:
 
-define double @f(ptr %x, ptr %b, ptr %c, i64 %n, i64 %stride) noinline {
+; CHECK: invertloop1:
+; CHECK:   [[IV1:%.+]] = phi i64 [ %{{.+}}, %incinvertloop1 ], [ 7, %invertloop2 ]
+; CHECK:   [[GEP1:%.+]] = getelementptr inbounds {{.*}}, ptr [[CACHE]], i64 [[IV1]]
+; CHECK-NEXT:   load double, ptr [[GEP1]]
+
+; CHECK: invertloop2:
+; CHECK:   [[IV2:%.+]] = phi i64 [ 7, %exit ], [ %{{.+}}, %incinvertloop2 ]
+; CHECK:   [[GEP2:%.+]] = getelementptr inbounds {{.*}}, ptr [[CACHE]], i64 [[IV2]]
+; CHECK-NEXT:   load double, ptr [[GEP2]]
+
+define void @f(ptr %h, ptr %u, ptr %out) {
 entry:
-  br label %first
-first:
-  %i = phi i64 [0, %entry], [%inext, %first]
-  %asum = phi double [0.0, %entry], [%anext, %first]
-  %xi = mul i64 %i, %stride
-  %xp = getelementptr inbounds double, ptr %x, i64 %xi
-  %a = load double, ptr %xp, align 8
-  %bp = getelementptr inbounds double, ptr %b, i64 %i
-  %bv = load double, ptr %bp, align 8
-  %aprod = fmul double %a, %bv
-  %anext = fadd double %asum, %aprod
-  %inext = add nuw nsw i64 %i, 1
-  %idone = icmp eq i64 %inext, %n
-  br i1 %idone, label %middle, label %first
-middle:
-  %sum1 = phi double [%anext, %first]
-  br label %second
-second:
-  %j = phi i64 [0, %middle], [%jnext, %second]
-  %csum = phi double [0.0, %middle], [%cnext, %second]
-  %xj = mul i64 %j, %stride
-  %xq = getelementptr inbounds double, ptr %x, i64 %xj
-  %a2 = load double, ptr %xq, align 8
-  %cp = getelementptr inbounds double, ptr %c, i64 %j
-  %cv = load double, ptr %cp, align 8
-  %cprod = fmul double %a2, %cv
-  %cnext = fadd double %csum, %cprod
-  %jnext = add nuw nsw i64 %j, 1
-  %jdone = icmp eq i64 %jnext, %n
-  br i1 %jdone, label %exit, label %second
+  %x = alloca [8 x double], align 8
+  %y = alloca [8 x double], align 8
+  %u0 = load double, ptr %u, align 8
+  br label %loop1
+
+loop1:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop1 ]
+  %i2 = shl nuw nsw i64 %i, 1
+  %hp = getelementptr inbounds double, ptr %h, i64 %i2
+  %hv = load double, ptr %hp, align 8
+  %m = fmul double %hv, %u0
+  %xp = getelementptr inbounds double, ptr %x, i64 %i
+  store double %m, ptr %xp, align 8
+  %i.next = add nuw nsw i64 %i, 1
+  %c1 = icmp eq i64 %i.next, 8
+  br i1 %c1, label %loop2, label %loop1
+
+loop2:
+  %j = phi i64 [ 0, %loop1 ], [ %j.next, %loop2 ]
+  %j2 = shl nuw nsw i64 %j, 1
+  %hp2 = getelementptr inbounds double, ptr %h, i64 %j2
+  %hv2 = load double, ptr %hp2, align 8
+  %m2 = fmul double %hv2, %u0
+  %yp = getelementptr inbounds double, ptr %y, i64 %j
+  store double %m2, ptr %yp, align 8
+  %j.next = add nuw nsw i64 %j, 1
+  %c2 = icmp eq i64 %j.next, 8
+  br i1 %c2, label %exit, label %loop2
+
 exit:
-  %sum2 = phi double [%cnext, %second]
-  store double 0.0, ptr %x, align 8
-  %result = fmul double %sum1, %sum2
-  ret double %result
+  %x3p = getelementptr inbounds double, ptr %x, i64 3
+  %x3 = load double, ptr %x3p, align 8
+  %a = fmul double %x3, %x3
+  %y5p = getelementptr inbounds double, ptr %y, i64 5
+  %y5 = load double, ptr %y5p, align 8
+  %b = fmul double %y5, %y5
+  %r = fadd double %a, %b
+  store double %r, ptr %out, align 8
+  ret void
+}
+
+define void @grad(ptr %h, ptr %dh, ptr %u, ptr %du, ptr %out, ptr %dout) {
+  call void (...) @__enzyme_autodiff(ptr @f, metadata !"enzyme_dup", ptr %h, ptr %dh, metadata !"enzyme_dup", ptr %u, ptr %du, metadata !"enzyme_dup", ptr %out, ptr %dout)
+  ret void
 }
 
 declare void @__enzyme_autodiff(...)
 
-define i32 @main() {
+; Loop A is at top level and loop B is inside an outer loop. The cache of the
+; load in A is indexed by A's induction variable only, so B reuses it.
+
+; OUTER: define internal void @diffek(
+; OUTER: [[CACHE:%.+]] = tail call {{.*}} ptr @malloc(i64 64), !enzyme_cache_alloc
+; OUTER-NOT: @malloc(i64 64)
+; OUTER: invertloopB:
+; OUTER-NOT: undef
+; OUTER: [[IVB:%.+]] = phi i64 [ 7, %{{.+}} ], [ %{{.+}}, %incinvertloopB ]
+; OUTER-NOT: undef
+; OUTER: [[BASEB:%.+]] = getelementptr inbounds {{.*}}, ptr [[CACHE]], i64 0
+; OUTER-NEXT: [[GEPB:%.+]] = getelementptr inbounds {{.*}}, ptr [[BASEB]], i64 [[IVB]]
+; OUTER-NEXT: load double, ptr [[GEPB]]
+; OUTER-NOT: undef
+; OUTER: incinvertloopB:
+
+define void @k(ptr %h, ptr %u, ptr %out) {
 entry:
-  call void (...) @__enzyme_autodiff(ptr @f, ptr @enzyme_const, ptr @x, ptr @b, ptr @db, ptr @c, ptr @dc, i64 3, i64 2)
-  %b0 = load double, ptr @db, align 8
-  %b1 = load double, ptr getelementptr inbounds ([3 x double], ptr @db, i64 0, i64 1), align 8
-  %b2 = load double, ptr getelementptr inbounds ([3 x double], ptr @db, i64 0, i64 2), align 8
-  %c0 = load double, ptr @dc, align 8
-  %c1 = load double, ptr getelementptr inbounds ([3 x double], ptr @dc, i64 0, i64 1), align 8
-  %c2 = load double, ptr getelementptr inbounds ([3 x double], ptr @dc, i64 0, i64 2), align 8
-  %ok0 = fcmp oeq double %b0, 46.0
-  %ok1 = fcmp oeq double %b1, -69.0
-  %ok2 = fcmp oeq double %b2, 115.0
-  %ok3 = fcmp oeq double %c0, 22.0
-  %ok4 = fcmp oeq double %c1, -33.0
-  %ok5 = fcmp oeq double %c2, 55.0
-  %ok01 = and i1 %ok0, %ok1
-  %ok23 = and i1 %ok2, %ok3
-  %ok45 = and i1 %ok4, %ok5
-  %ok0123 = and i1 %ok01, %ok23
-  %ok = and i1 %ok0123, %ok45
-  %code = select i1 %ok, i32 0, i32 1
-  ret i32 %code
+  %x = alloca [8 x double], align 8
+  %y = alloca [8 x double], align 8
+  %acc = alloca double, align 8
+  store double 0.0, ptr %acc, align 8
+  %ua = load double, ptr %u, align 8
+  br label %loopA
+
+loopA:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loopA ]
+  %i2 = shl nuw nsw i64 %i, 1
+  %hp = getelementptr inbounds double, ptr %h, i64 %i2
+  %hv = load double, ptr %hp, align 8
+  %m = fmul double %hv, %ua
+  %xp = getelementptr inbounds double, ptr %x, i64 %i
+  store double %m, ptr %xp, align 8
+  %i.next = add nuw nsw i64 %i, 1
+  %c1 = icmp eq i64 %i.next, 8
+  br i1 %c1, label %afterA, label %loopA
+
+afterA:
+  %x3p = getelementptr inbounds double, ptr %x, i64 3
+  %x3 = load double, ptr %x3p, align 8
+  %sa = fmul double %x3, %x3
+  store double %sa, ptr %acc, align 8
+  br label %outerB.pre
+
+outerB.pre:
+  br label %outerB
+
+outerB:
+  %b = phi i64 [ 0, %outerB.pre ], [ %b.next, %latchB ]
+  %b2 = add nuw nsw i64 %b, 2
+  %ubp = getelementptr inbounds double, ptr %u, i64 %b2
+  %ub = load double, ptr %ubp, align 8
+  br label %loopB
+
+loopB:
+  %j = phi i64 [ 0, %outerB ], [ %j.next, %loopB ]
+  %j2 = shl nuw nsw i64 %j, 1
+  %hp2 = getelementptr inbounds double, ptr %h, i64 %j2
+  %hv2 = load double, ptr %hp2, align 8
+  %m2 = fmul double %hv2, %ub
+  %yp = getelementptr inbounds double, ptr %y, i64 %j
+  store double %m2, ptr %yp, align 8
+  %j.next = add nuw nsw i64 %j, 1
+  %c2 = icmp eq i64 %j.next, 8
+  br i1 %c2, label %latchB, label %loopB
+
+latchB:
+  %y5p = getelementptr inbounds double, ptr %y, i64 5
+  %y5 = load double, ptr %y5p, align 8
+  %sb = fmul double %y5, %y5
+  %o2 = load double, ptr %acc, align 8
+  %o2s = fadd double %o2, %sb
+  store double %o2s, ptr %acc, align 8
+  %b.next = add nuw nsw i64 %b, 1
+  %cb = icmp eq i64 %b.next, 2
+  br i1 %cb, label %exit, label %outerB
+
+exit:
+  %r = load double, ptr %acc, align 8
+  store double %r, ptr %out, align 8
+  ret void
+}
+
+define void @grad2(ptr %h, ptr %dh, ptr %u, ptr %du, ptr %out, ptr %dout) {
+  call void (...) @__enzyme_autodiff(ptr @k, metadata !"enzyme_dup", ptr %h, ptr %dh, metadata !"enzyme_dup", ptr %u, ptr %du, metadata !"enzyme_dup", ptr %out, ptr %dout)
+  ret void
 }

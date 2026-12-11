@@ -208,7 +208,6 @@ attributes #9 = { noreturn nounwind }
 ; CHECK-NEXT:   br label %invertfor.body4
 
 ; CHECK: invertfor.cond.cleanup3.loopexit:                 ; preds = %invertfor.cond.cleanup3
-; CHECK-NEXT:   %_unwrap = mul nuw nsw i64 %"iv'ac.0", 10
 ; CHECK-NEXT:   %[[_unwrap17:.+]] = sext i32 %[[cache1]] to i64
 ; TODO-CHECK-NEXT:   %[[_unwrap14:.+]] = icmp sgt i64 %[[_unwrap17]], 1
 ; TODO-CHECK-NEXT:   %[[smax_unwrap19:.+]] = select i1 %[[_unwrap14]], i64 %[[_unwrap17]], i64 1

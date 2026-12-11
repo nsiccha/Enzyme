@@ -857,9 +857,9 @@ void mlir::enzyme::minCutCache(Block *forward, Block *reverse,
   Graph G;
 
   LLVM_DEBUG(llvm::dbgs() << "trying min/cut\n");
-  LLVM_DEBUG(
-      findCommonAncestor({forward->getParentOp(), reverse->getParentOp()})
-          ->dump());
+  LLVM_DEBUG(llvm::dbgs() << *findCommonAncestor({forward->getParentOp(),
+                                                  reverse->getParentOp()})
+                          << "\n");
 
   LLVM_DEBUG(llvm::dbgs() << "forward: " << *forward << "\n";);
   LLVM_DEBUG(llvm::dbgs() << "reverse: " << *reverse << "\n";);
@@ -1033,7 +1033,7 @@ void mlir::enzyme::minCutCache(Block *forward, Block *reverse,
   LLVM_DEBUG({
     llvm::dbgs() << "initial new caches: \n";
     for (Value v : newCaches) {
-      v.dump();
+      llvm::dbgs() << v << "\n";
     }
   });
 
@@ -1100,7 +1100,7 @@ void mlir::enzyme::minCutCache(Block *forward, Block *reverse,
     LLVM_DEBUG({
       llvm::dbgs() << "refined new caches: \n";
       for (Value v : newCaches) {
-        v.dump();
+        llvm::dbgs() << v << "\n";
       }
     });
 
@@ -1285,9 +1285,9 @@ void mlir::enzyme::minCutCache(Block *forward, Block *reverse,
   }
 
   LLVM_DEBUG(llvm::dbgs() << "post min/cut\n");
-  LLVM_DEBUG(
-      findCommonAncestor({forward->getParentOp(), reverse->getParentOp()})
-          ->dump());
+  LLVM_DEBUG(llvm::dbgs() << *findCommonAncestor({forward->getParentOp(),
+                                                  reverse->getParentOp()})
+                          << "\n");
 
   caches0 = std::move(newCacheInfos);
 }

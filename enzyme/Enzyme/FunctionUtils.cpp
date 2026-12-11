@@ -809,6 +809,8 @@ UpgradeAllocasToMallocs(Function *NewF, DerivativeMode mode,
       IRBuilder<> B(II);
       auto newI = B.CreateCall(
           Marker, {SizeArg, II->getArgOperand(II->arg_size() - 1)});
+      // Like the lifetime intrinsic it replaces, the marker does not capture.
+      addCallSiteNoCapture(newI, 1);
       newI->takeName(II);
       newI->setDebugLoc(II->getDebugLoc());
       II->eraseFromParent();
@@ -1661,10 +1663,8 @@ static void ForceRecursiveInlining(Function *NewF, size_t Limit) {
             continue;
           if (CI->getCalledFunction()->empty())
             continue;
-          if (startsWith(CI->getCalledFunction()->getName(),
-                         "_ZN3std2io5stdio6_print"))
-            continue;
-          if (startsWith(CI->getCalledFunction()->getName(), "_ZN4core3fmt"))
+          if (isRustPrintFunction(CI->getCalledFunction()->getName()) ||
+              isRustFmtFunction(CI->getCalledFunction()->getName()))
             continue;
           if (startsWith(CI->getCalledFunction()->getName(),
                          "enzyme_wrapmpi$$"))
@@ -5175,6 +5175,7 @@ Function *PreProcessCache::preprocessForClone(Function *F,
   }
   CloneOrigin[NewF] = F;
   NewF->setAttributes(F->getAttributes());
+  dropPreservedLinkage(NewF);
   if (EnzymeNoAlias)
     for (auto j = NewF->arg_begin(); j != NewF->arg_end(); j++) {
       if (j->getType()->isPointerTy()) {
@@ -6075,6 +6076,7 @@ Function *PreProcessCache::CloneFunctionWithReturns(
     CloneFunctionInto(NewF, F, VMap, CloneFunctionChangeType::LocalChangesOnly,
                       Returns, "", nullptr);
     resetClonedGUID(NewF);
+    dropPreservedLinkage(NewF);
   }
   if (NewF->empty()) {
     auto entry = BasicBlock::Create(NewF->getContext(), "entry", NewF);
