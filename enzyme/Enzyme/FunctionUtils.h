@@ -85,6 +85,11 @@ llvm::PassBuilder makePassBuilder(llvm::LLVMContext &Ctx);
 /// (argument number, byte offset of the owning pointer field) pairs.
 using ArgumentOwnedWrites = llvm::SmallVector<std::pair<unsigned, int64_t>, 2>;
 
+// Whether V is a stack slot of its function: an alloca, or the allocation that
+// replaces one in a function Enzyme differentiates as a callee, marked
+// enzyme_fromstack (UpgradeAllocasToMallocs).
+bool isStackSlot(llvm::Value *V);
+
 /// Memoized getArgumentOwnedStorageWrites answers for one unchanged module.
 struct ArgumentOwnedWritesCache {
   /// Finished queries: whether each succeeded, and the writes it returned.

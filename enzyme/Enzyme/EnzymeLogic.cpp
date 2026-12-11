@@ -468,6 +468,7 @@ struct CacheAnalysis {
   DerivativeMode mode;
   std::map<Value *, bool> seen;
   AllocWrittenBeforeLoadCache allocWrittenBeforeLoad;
+  DisjointViews disjointViews;
   bool omp;
   // The function's own activity analysis, already run
   // (forceActiveDetection), or null where none is available.
@@ -1997,6 +1998,189 @@ struct CacheAnalysis {
     return call && isNoAlias(call);
   }
 
+  // The pointer passed in the leading field of a local view. Follow every
+  // use of its stack slot, including stores through other offsets. Require a
+  // single dominating definition and no escape or other possible writer.
+  Value *viewData(Value *view, CallInst *call) {
+    const auto &DL = oldFunc->getParent()->getDataLayout();
+    int64_t offset = 0;
+    auto owner = getPointerFieldOwner(view, offset, DL);
+    if (!isStackSlot(owner) || owner->getType()->getPointerAddressSpace() ||
+        mayRunBefore(call->getParent()->getTerminator(), call))
+      return nullptr;
+    StoreInst *fill = nullptr;
+    SmallVector<Value *, 8> todo{owner};
+    SmallPtrSet<Value *, 8> seen;
+    while (!todo.empty()) {
+      auto ptr = todo.pop_back_val();
+      if (!seen.insert(ptr).second)
+        continue;
+      for (auto &U : ptr->uses()) {
+        auto I = dyn_cast<Instruction>(U.getUser());
+        if (!I)
+          return nullptr;
+        if (isa<GetElementPtrInst, BitCastInst>(I)) {
+          todo.push_back(I);
+          continue;
+        }
+        if (isa<LoadInst, ICmpInst>(I) || !mayRunBefore(I, call))
+          continue;
+        if (auto CB = dyn_cast<CallBase>(I)) {
+          if (CB->isLifetimeStartOrEnd() || CB == call)
+            continue;
+          return nullptr;
+        }
+        auto SI = dyn_cast<StoreInst>(I);
+        if (!SI || SI->getValueOperand() == ptr || !SI->isSimple() ||
+            DL.getTypeStoreSize(SI->getValueOperand()->getType()).isScalable())
+          return nullptr;
+        if (writesOtherOwnerBytes(SI, owner, offset, DL.getPointerSize()))
+          continue;
+        int64_t off, size;
+        if (fill || !SI->getValueOperand()->getType()->isPointerTy() ||
+            SI->getValueOperand()->getType()->getPointerAddressSpace() ||
+            !writesOwnerBytes(SI, owner, off, size) || off != offset ||
+            !OrigDT.dominates(SI, call))
+          return nullptr;
+        fill = SI;
+      }
+    }
+    return fill ? fill->getValueOperand() : nullptr;
+  }
+
+  // The output also cannot be the local slot containing the input
+  // pointer. Writes through a direct output argument therefore leave
+  // that field alone, including on earlier iterations of a loop.
+  bool separated(Argument *read, Argument *write, bool indirect) {
+    return write &&
+           llvm::is_contained(
+               disjointViews,
+               std::make_tuple(read->getArgNo(), write->getArgNo(), indirect));
+  }
+
+  // A field fact describes the value on entry, not a later replacement.
+  // Cache this check since many element loads can share one data pointer.
+  DenseMap<LoadInst *, bool> entryLoads;
+  Argument *entryView(Value *obj) {
+    auto L = dyn_cast<LoadInst>(obj);
+    if (!L || !L->isSimple() || !L->getType()->isPointerTy() ||
+        L->getType()->getPointerAddressSpace())
+      return nullptr;
+    auto arg = dyn_cast<Argument>(L->getPointerOperand()->stripPointerCasts());
+    if (!arg)
+      return nullptr;
+    auto found = entryLoads.find(L);
+    if (found == entryLoads.end()) {
+      bool unchanged = true;
+      auto loc = MemoryLocation::get(L);
+      for (auto &I : instructions(oldFunc)) {
+        // Enzyme may already have turned the wrapper's alloca into
+        // a malloc without memory attributes. Creating the slot cannot
+        // modify the caller's view.
+        if (!I.mayWriteToMemory() || isStackSlot(&I) || !mayRunBefore(&I, L) ||
+            !isModSet(AA.getModRefInfo(&I, loc)))
+          continue;
+        if (auto SI = dyn_cast<StoreInst>(&I)) {
+          auto dest = getUnderlyingObject(SI->getPointerOperand());
+          if (separated(arg, dyn_cast<Argument>(dest), false))
+            continue;
+        }
+        unchanged = false;
+        break;
+      }
+      found = entryLoads.insert({L, unchanged}).first;
+    }
+    return found->second ? arg : nullptr;
+  }
+
+  // The caller's proof only excludes this particular pair of objects.
+  // In particular neither a constant argument nor a readonly view implies
+  // that the storage pointed to by the view is disjoint from other pointers.
+  bool disjointViewData(Value *readObj, Value *writeObj) {
+    if (disjointViews.empty())
+      return false;
+    auto read = dyn_cast<Argument>(readObj);
+    if (!read)
+      read = entryView(readObj);
+    if (!read)
+      return false;
+    auto write = dyn_cast<Argument>(writeObj);
+    bool indirect = !write;
+    if (indirect)
+      write = entryView(writeObj);
+    return separated(read, write, indirect);
+  }
+
+  // Check only ordinary allocation results and their subobjects. A
+  // zero-length output may be represented by a null arm of a phi. Require
+  // all other arms to be actual allocations and reject unknown origins.
+  bool freshOutput(Value *out, Value *read) {
+    if (auto L = dyn_cast<LoadInst>(read)) {
+      if (!L->isSimple() ||
+          !isa<Argument>(getUnderlyingObject(L->getPointerOperand())))
+        return false;
+    }
+    if (auto PN = dyn_cast<PHINode>(out)) {
+      bool any = false;
+      for (Value *V : PN->incoming_values()) {
+        if (isa<ConstantPointerNull>(V))
+          continue;
+        auto obj = getUnderlyingObject(V);
+        if (isStackSlot(obj) || !isAllocationCall(obj, TLI) ||
+            !writesOnlyNewStorage(obj, read))
+          return false;
+        any = true;
+      }
+      return any;
+    }
+    auto obj = getUnderlyingObject(out);
+    return !isStackSlot(obj) && isAllocationCall(obj, TLI) &&
+           writesOnlyNewStorage(obj, read);
+  }
+
+  // A local view can pass a borrowed pointer to an out-of-line loop.
+  // Carry the separation from a new output into that call, including when
+  // a wrapper receives the output in another view and forwards its pointer.
+  DisjointViews callDisjointViews(CallInst *call) {
+    DisjointViews result;
+    auto F = call->getCalledFunction();
+    // Bound the number of ordered pairs considered per call.
+    if (!F || F->isDeclaration() || F->isVarArg() || call->arg_size() > 16 ||
+        call->hasOperandBundles() ||
+        F->getCallingConv() != call->getCallingConv() || !gutils ||
+        gutils->runtimeActivity || EnzymeJuliaAddrLoad || CustomErrorHandler ||
+        omp || !EnzymeDetectReadThrow || NullPointerIsDefined(oldFunc) ||
+        NullPointerIsDefined(F))
+      return result;
+    SmallVector<Value *, 8> fields(call->arg_size(), nullptr);
+    for (unsigned i = 0; i < call->arg_size(); ++i) {
+      auto arg = call->getArgOperand(i);
+      if (arg->getType()->isPointerTy() &&
+          !arg->getType()->getPointerAddressSpace())
+        fields[i] = viewData(arg, call);
+    }
+    for (unsigned i = 0; i < fields.size(); ++i) {
+      if (!fields[i])
+        continue;
+      auto read = getUnderlyingObject(fields[i]);
+      if (!isa<Argument, LoadInst>(read))
+        continue;
+      for (unsigned j = 0; j < fields.size(); ++j) {
+        if (j == i)
+          continue;
+        Value *out = fields[j] ? fields[j] : call->getArgOperand(j);
+        if (!out->getType()->isPointerTy() ||
+            out->getType()->getPointerAddressSpace())
+          continue;
+        if ((isa<LoadInst>(read) &&
+             disjointViewData(read, getUnderlyingObject(out))) ||
+            freshOutput(out, read))
+          result.emplace_back(i, j, fields[j] != nullptr);
+      }
+    }
+    return result;
+  }
+
   // keepsAllocationUnpublished (with freshResultStaysUnpublished for a
   // callee's fresh result) answers per allocation and pointer load.
   std::map<std::pair<Value *, Instruction *>, bool> unpublishedAllocations;
@@ -2032,7 +2216,14 @@ struct CacheAnalysis {
       ptr = MI->getRawDest();
     if (!ptr)
       return false;
-    Value *readObj = getBaseObject(load->getPointerOperand());
+    if (!disjointViews.empty() && load->isSimple() &&
+        disjointViewData(getUnderlyingObject(load->getPointerOperand()),
+                         getUnderlyingObject(ptr)))
+      return true;
+    return writesOnlyNewStorage(ptr, getBaseObject(load->getPointerOperand()));
+  }
+
+  bool writesOnlyNewStorage(Value *ptr, Value *readObj) {
     LoadInst *readPtr = nullptr;
     if (!isReceivedPointer(readObj)) {
       readPtr = dyn_cast<LoadInst>(readObj);
@@ -2633,6 +2824,7 @@ struct CacheAnalysis {
     }
 
     CallOverwriteInfo info;
+    info.disjointViews = callDisjointViews(callsite_op);
     info.subsequentWrites = info.unclassifiedWrites =
         subsequent_calls_may_write;
     info.customUnclassifiedWrites = subsequent_writes_differentiable_pointers
@@ -4697,7 +4889,8 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
     const std::vector<bool> _overwritten_args,
     const std::vector<bool> &nowrite_shadows, bool forceAnonymousTape,
     bool runtimeActivity, bool strongZero, unsigned width, bool AtomicAdd,
-    bool omp, bool callerProvidesStorage, const MDNode *subsequent_write_tags) {
+    bool omp, bool callerProvidesStorage, const MDNode *subsequent_write_tags,
+    const DisjointViews &disjointViews) {
 
   TimeTraceScope timeScope("CreateAugmentedPrimal", todiff->getName());
 
@@ -4727,7 +4920,8 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
                            runtimeActivity,
                            strongZero,
                            callerProvidesStorage,
-                           subsequent_write_tags};
+                           subsequent_write_tags,
+                           disjointViews};
 
   if (_overwritten_args.size() != todiff->arg_size()) {
     std::string s;
@@ -4873,7 +5067,8 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
           shadowReturnUsed, oldTypeInfo_, subsequent_calls_may_write,
           _overwritten_args, nowrite_shadows, forceAnonymousTape,
           runtimeActivity, strongZero, width, AtomicAdd, omp,
-          /*callerProvidesStorage*/ false, subsequent_write_tags);
+          /*callerProvidesStorage*/ false, subsequent_write_tags,
+          disjointViews);
 
       FunctionType *FTy =
           FunctionType::get(aug.fn->getReturnType(), dupargs,
@@ -5247,6 +5442,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
                    subsequent_calls_may_write, subsequent_write_tags,
                    _overwritten_argsPP, DerivativeMode::ReverseModePrimal, omp,
                    gutils);
+  CA.disjointViews = disjointViews;
   const CallOverwriteMap overwritten_args_map =
       CA.compute_overwritten_args_for_callsites();
   gutils->overwritten_args_map_ptr = &overwritten_args_map;
@@ -6756,7 +6952,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
           key.subsequent_calls_may_write, key.overwritten_args, nowrite_shadows,
           /*forceAnonymousTape*/ false, key.runtimeActivity, key.strongZero,
           key.width, key.AtomicAdd, omp, /*callerProvidesStorage*/ false,
-          key.subsequent_write_tags);
+          key.subsequent_write_tags, key.disjointViews);
 
       SmallVector<Value *, 4> fwdargs;
       for (auto &a : NewF->args())
@@ -7460,6 +7656,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
                    *gutils->OrigLI, *gutils->OrigDT, TLI, guaranteedUnreachable,
                    key.subsequent_calls_may_write, key.subsequent_write_tags,
                    _overwritten_argsPP, key.mode, omp, gutils);
+  CA.disjointViews = key.disjointViews;
   const CallOverwriteMap overwritten_args_map =
       augmenteddata ? augmenteddata->overwritten_args_map
                     : CA.compute_overwritten_args_for_callsites();

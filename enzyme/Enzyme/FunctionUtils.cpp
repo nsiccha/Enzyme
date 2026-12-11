@@ -3862,10 +3862,7 @@ struct FreshSretQuery {
 static bool fieldHoldsOnlyFreshPointers(Value *start, int64_t field,
                                         int64_t width, FreshSretQuery &Q);
 
-// Whether V is a stack slot of its function: an alloca, or the allocation that
-// replaces one in a function Enzyme differentiates as a callee, marked
-// enzyme_fromstack (UpgradeAllocasToMallocs).
-static bool isStackSlot(Value *V) {
+bool isStackSlot(Value *V) {
   if (isa<AllocaInst>(V))
     return true;
   auto CI = dyn_cast<CallInst>(V);

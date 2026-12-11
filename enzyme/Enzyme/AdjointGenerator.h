@@ -6760,6 +6760,13 @@ public:
     return found->second.subsequentWriteTags;
   }
 
+  const DisjointViews &disjointViews(llvm::CallInst &call) const {
+    static const DisjointViews empty;
+    auto found = overwritten_args_map.find(&call);
+    return found == overwritten_args_map.end() ? empty
+                                               : found->second.disjointViews;
+  }
+
   void recursivelyHandleSubfunction(llvm::CallInst &call,
                                     llvm::Function *called,
                                     uint8_t subsequent_calls_may_write,
@@ -7471,7 +7478,8 @@ public:
               false, gutils->runtimeActivity, gutils->strongZero,
               gutils->getWidth(), gutils->AtomicAdd, /*omp*/ false,
               callerProvidesStorage,
-              subsequentWriteTags(call, subsequent_calls_may_write));
+              subsequentWriteTags(call, subsequent_calls_may_write),
+              disjointViews(call));
           if (Mode == DerivativeMode::ReverseModePrimal) {
             assert(augmentedReturn);
             auto subaugmentations =
@@ -7951,7 +7959,8 @@ public:
               .runtimeActivity = gutils->runtimeActivity,
               .strongZero = gutils->strongZero,
               .subsequent_write_tags =
-                  subsequentWriteTags(call, subsequent_calls_may_write)},
+                  subsequentWriteTags(call, subsequent_calls_may_write),
+              .disjointViews = disjointViews(call)},
           TR.analyzer->interprocedural, subdata);
       if (!newcalled)
         return;

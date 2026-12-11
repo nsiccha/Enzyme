@@ -98,9 +98,17 @@ static inline llvm::raw_ostream &operator<<(llvm::raw_ostream &o, CacheType c) {
   return o << str(c);
 }
 
+// A call may pass a borrowed pointer in a view beside a fresh output.
+// Each (read argument, write argument, indirect write) records disjoint
+// storage at entry: the pointer at the start of the read argument versus
+// the write argument itself, or the pointer at its start for an indirect
+// write. These are facts about that call, not attributes of the function.
+using DisjointViews = std::vector<std::tuple<unsigned, unsigned, bool>>;
+
 // Operand flags describe direct writes. The write kinds also cover memory
 // reached through references held by those operands.
 struct CallOverwriteInfo {
+  DisjointViews disjointViews;
   // The kinds of the writes after the call that its callee cannot see, as its
   // derivative receives them (subsequent_calls_may_write), with
   // SubsequentWritesDifferentiablePointers where each of them writes only
@@ -247,6 +255,7 @@ struct ReverseCacheKey {
 
   const AugmentedReturn *callerStorageLayout = nullptr;
   const llvm::MDNode *subsequent_write_tags = nullptr;
+  DisjointViews disjointViews = {};
 
   ReverseCacheKey replaceTypeInfo(const FnTypeInfo &newTypeInfo) const {
     return {todiff,
@@ -266,7 +275,8 @@ struct ReverseCacheKey {
             runtimeActivity,
             strongZero,
             callerStorageLayout,
-            subsequent_write_tags};
+            subsequent_write_tags,
+            disjointViews};
   }
   /*
   inline bool operator==(const ReverseCacheKey& rhs) const {
@@ -311,6 +321,9 @@ struct ReverseCacheKey {
       return true;
     if (rhs.subsequent_calls_may_write < subsequent_calls_may_write)
       return false;
+
+    if (disjointViews != rhs.disjointViews)
+      return disjointViews < rhs.disjointViews;
 
     if (subsequent_write_tags != rhs.subsequent_write_tags)
       return std::less<const llvm::MDNode *>()(subsequent_write_tags,
@@ -595,6 +608,7 @@ public:
 
     bool callerProvidesStorage;
     const llvm::MDNode *subsequent_write_tags = nullptr;
+    DisjointViews disjointViews = {};
 
     inline bool operator<(const AugmentedCacheKey &rhs) const {
       if (callerProvidesStorage != rhs.callerProvidesStorage)
@@ -622,6 +636,9 @@ public:
         return true;
       if (rhs.subsequent_calls_may_write < subsequent_calls_may_write)
         return false;
+
+      if (disjointViews != rhs.disjointViews)
+        return disjointViews < rhs.disjointViews;
 
       if (subsequent_write_tags != rhs.subsequent_write_tags)
         return std::less<const llvm::MDNode *>()(subsequent_write_tags,
@@ -726,7 +743,8 @@ public:
       const std::vector<bool> &nowrite_shadows, bool forceAnonymousTape,
       bool runtimeActivity, bool strongZero, unsigned width, bool AtomicAdd,
       bool omp = false, bool callerProvidesStorage = false,
-      const llvm::MDNode *subsequent_write_tags = nullptr);
+      const llvm::MDNode *subsequent_write_tags = nullptr,
+      const DisjointViews &disjointViews = {});
 
   std::map<ReverseCacheKey, llvm::Function *> ReverseCachedFunctions;
 
