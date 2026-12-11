@@ -4309,6 +4309,20 @@ static bool staysNumber(Value *V) {
   return true;
 }
 
+// Julia's jtbaa_const describes memory that is constant during the callee,
+// including an immutable value passed by reference. The caller may construct
+// another value in the same storage after the call. Its stores cannot be
+// compared with that function-local tag to prove the old value is reloadable.
+static bool isFunctionLocalReadTag(MDNode *tag) {
+  if (!EnzymeJuliaAddrLoad || !tag || tag->getNumOperands() < 2)
+    return false;
+  auto access = dyn_cast<MDNode>(tag->getOperand(1));
+  if (!access || access->getNumOperands() == 0)
+    return false;
+  auto name = dyn_cast<MDString>(access->getOperand(0));
+  return name && name->getString() == "jtbaa_const";
+}
+
 // getArgumentReadTags, adding to tags. active holds the functions whose scan
 // is running, so that a recursive call fails instead of looping.
 static bool collectArgumentReadTags(Function &F, unsigned argNo,
@@ -4349,8 +4363,8 @@ static bool collectArgumentReadTags(Function &F, unsigned argNo,
       if (auto LI = dyn_cast<LoadInst>(I)) {
         auto tag = LI->getMetadata(LLVMContext::MD_tbaa);
         Type *T = LI->getType()->getScalarType();
-        if (!tag || !(T->isFloatingPointTy() ||
-                      (T->isIntegerTy() && staysNumber(LI))))
+        if (!tag || isFunctionLocalReadTag(tag) ||
+            !(T->isFloatingPointTy() || (T->isIntegerTy() && staysNumber(LI))))
           return false;
         if (!llvm::is_contained(tags, tag))
           tags.push_back(tag);
