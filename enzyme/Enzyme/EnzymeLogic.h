@@ -126,9 +126,11 @@ struct CallOverwriteInfo {
   // (EnzymeGradientUtilsGetSubsequentStoreKinds).
   uint8_t customUnclassifiedWrites = 0;
   // Whether each operand points to memory reached from a constant argument of
-  // the calling function (CacheAnalysis::isConstantOrigin). A write of
-  // differentiable data alone (SubsequentWriteDifferentiable) cannot reach
-  // that memory, nor what pointers in it lead to.
+  // the calling function (CacheAnalysis::isConstantOrigin), or to a slot of
+  // that function that holds only pointers of constant origin and that nothing
+  // writes after the call (CacheAnalysis::slotHoldsOnlyConstantOrigin). A
+  // write of differentiable data alone (SubsequentWriteDifferentiable) cannot
+  // reach that memory, nor what pointers in it lead to.
   std::vector<bool> constantOriginArgs;
 };
 

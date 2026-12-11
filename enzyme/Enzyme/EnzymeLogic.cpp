@@ -700,6 +700,108 @@ struct CacheAnalysis {
     return true;
   }
 
+  // Whether obj, a stack slot of this function or one Enzyme.jl moved to the
+  // heap (enzyme_fromstack), holds only null and pointers of constant origin
+  // (isConstantOrigin), with its address going nowhere a write or another
+  // pointer could come from. Julia 1.12 passes the inline roots of an
+  // immutable argument this way: an array of the pointers it holds, filled
+  // from the roots of a constant argument before the call. What a callee
+  // reaches through such a slot's pointers is then memory of constant origin;
+  // the slot's own bytes are not, and a write into them after a call is the
+  // call's overwritten flag for that argument. Every use of the slot, through
+  // casts and address arithmetic, must be one of these:
+  // - a load;
+  // - a store into the slot of null or a pointer of constant origin;
+  // - a memset, or a call that zeroes the slot (enzyme_zerostack), writing
+  //   zeros, which read as null;
+  // - julia.write_barrier, with the slot as the object stored into;
+  // - a comparison or a lifetime marker;
+  // - an argument of a call that neither writes through nor captures it, such
+  //   as the call that reads the slot.
+  // Anything else fails: a store of a value that is not a pointer, a memcpy or
+  // memmove into the slot, the slot's address stored or merged with another.
+  bool slotHoldsOnlyConstantOrigin(Value *obj) {
+    if (!staticActivity())
+      return false;
+    auto slot = dyn_cast<Instruction>(obj);
+    if (!slot || slot->getParent()->getParent() != oldFunc)
+      return false;
+    if (!isa<AllocaInst>(slot) && !(isa<CallBase>(slot) &&
+                                    hasMetadata(slot, "enzyme_fromstack")))
+      return false;
+    SmallVector<Value *, 8> todo = {slot};
+    SmallPtrSet<Value *, 16> addresses;
+    SmallVector<Value *, 4> stored;
+    while (!todo.empty()) {
+      Value *V = todo.pop_back_val();
+      if (!addresses.insert(V).second)
+        continue;
+      for (Use &U : V->uses()) {
+        auto I = dyn_cast<Instruction>(U.getUser());
+        if (!I)
+          return false;
+        if (isa<BitCastInst>(I) || isa<AddrSpaceCastInst>(I)) {
+          todo.push_back(I);
+          continue;
+        }
+        if (auto GEP = dyn_cast<GetElementPtrInst>(I)) {
+          if (GEP->getPointerOperand() != V)
+            return false;
+          todo.push_back(I);
+          continue;
+        }
+        if (isa<LoadInst>(I) || isa<ICmpInst>(I))
+          continue;
+        if (auto SI = dyn_cast<StoreInst>(I)) {
+          if (U.getOperandNo() != SI->getPointerOperandIndex() ||
+              !SI->getValueOperand()->getType()->isPointerTy())
+            return false;
+          stored.push_back(SI->getValueOperand());
+          continue;
+        }
+        if (auto MS = dyn_cast<MemSetInst>(I)) {
+          auto byte = dyn_cast<ConstantInt>(MS->getValue());
+          if (U.getOperandNo() != 0 || MS->isVolatile() || !byte ||
+              !byte->isZero())
+            return false;
+          continue;
+        }
+        auto CB = dyn_cast<CallBase>(I);
+        if (!CB)
+          return false;
+        if (CB->isLifetimeStartOrEnd() ||
+            isDebugFunction(CB->getCalledFunction()))
+          continue;
+        if (!CB->isArgOperand(&U))
+          return false;
+        const unsigned i = CB->getArgOperandNo(&U);
+        const StringRef name = getFuncNameFromCall(CB);
+        if (name == "llvm.enzyme.lifetime_start" ||
+            name == "llvm.enzyme.lifetime_end")
+          continue;
+        if (name == "julia.write_barrier") {
+          if (i != 0)
+            return false;
+          continue;
+        }
+        if (hasMetadata(CB, "enzyme_zerostack")) {
+          auto byte = CB->arg_size() > 1
+                          ? dyn_cast<ConstantInt>(CB->getArgOperand(1))
+                          : nullptr;
+          if (i != 0 || !byte || !byte->isZero())
+            return false;
+          continue;
+        }
+        if (!CB->doesNotCapture(i) || !CB->onlyReadsMemory(i))
+          return false;
+      }
+    }
+    for (auto val : stored)
+      if (!isa<ConstantPointerNull>(val) && !isConstantOrigin(val))
+        return false;
+    return true;
+  }
+
   // Whether I, a write that follows a load or a call in this function, writes
   // only through differentiable pointers (SubsequentWriteDifferentiable): a
   // store, memset, memcpy or memmove whose destination activity analysis
@@ -1092,17 +1194,26 @@ struct CacheAnalysis {
   // struct that holds references to a call by reference, through a stack
   // slot it stores the struct into right before the call; in a loop that
   // store runs again before each call, with the same value into the same
-  // slot. A store S qualifies when
-  //  * S dominates callsite, so callsite reads the slot only after an S;
-  //  * S stores at a constant offset into the slot, and its value is not
-  //    computed by an instruction that can run again after S, so every
-  //    execution of S stores the same value at the same address;
+  // slot. Julia 1.12 passes the inline roots of such a struct the same way,
+  // through a slot of pointers that Enzyme.jl moves to the heap
+  // (enzyme_fromstack); once LLVM unrolls the loop, the store before the
+  // first call and the one before the next are different stores of the same
+  // value. A store S qualifies when
+  //  * S stores at a constant offset into the slot, the field, and every
+  //    write into the slot that may write the field's bytes is a store of
+  //    S's value into exactly that field (S among them), apart from writes
+  //    that cannot run after the one below (an initialization before it);
+  //  * one of those stores dominates callsite, so callsite reads the field
+  //    only after it;
+  //  * the stored value is not computed by an instruction that can run again
+  //    after any of them, so each stores the same value;
   //  * the slot's address never escapes: pointers derived from it are only
-  //    loaded from, compared, stored into, passed to lifetime markers, or
-  //    passed to calls that neither capture nor write through them;
-  //  * no other store or memory intrinsic into the slot can run after S (an
-  //    initialization before it does not matter).
-  // From its first execution on, S then leaves the slot unchanged.
+  //    loaded from, compared, stored into, passed to lifetime markers, to
+  //    julia.write_barrier as the object stored into, to a call that zeroes
+  //    the slot (enzyme_zerostack), or to calls that neither capture nor
+  //    write through them.
+  // From the first execution of the dominating store on, S then leaves the
+  // field unchanged.
   bool rewritesUnchangedSlotValue(Instruction *I, CallInst *callsite) {
     auto S = dyn_cast<StoreInst>(I);
     if (!S || !S->isSimple())
@@ -1113,17 +1224,21 @@ struct CacheAnalysis {
       return found->second;
     auto &result = unchangedSlotStores[key];
     result = false;
-    if (!OrigDT.dominates(S, callsite))
-      return false;
     const auto &DL = oldFunc->getParent()->getDataLayout();
     int64_t offset = 0;
-    auto slot = dyn_cast<AllocaInst>(
+    auto slot = dyn_cast<Instruction>(
         getPointerFieldOwner(S->getPointerOperand(), offset, DL));
-    if (!slot)
+    if (!slot || slot->getParent()->getParent() != oldFunc)
       return false;
-    if (auto VI = dyn_cast<Instruction>(S->getValueOperand()))
-      if (mayRunBefore(S, VI))
-        return false;
+    if (!isa<AllocaInst>(slot) &&
+        !(isa<CallBase>(slot) && hasMetadata(slot, "enzyme_fromstack")))
+      return false;
+    Value *val = S->getValueOperand();
+    const int64_t size = DL.getTypeStoreSize(val->getType());
+    // The stores of val into the field, and the other writes into the slot
+    // that may write the field's bytes.
+    SmallVector<StoreInst *, 4> same;
+    SmallVector<Instruction *, 4> others;
     SmallVector<Value *, 8> todo{slot};
     SmallPtrSet<Value *, 16> seen;
     while (!todo.empty()) {
@@ -1140,16 +1255,23 @@ struct CacheAnalysis {
           todo.push_back(J);
           continue;
         }
-        if (auto SI = dyn_cast<StoreInst>(J)) {
-          if (SI->getValueOperand() == V)
+        if (isa<StoreInst>(J) || isa<MemIntrinsic>(J)) {
+          auto SI = dyn_cast<StoreInst>(J);
+          if (SI && SI->getValueOperand() == V)
             return false;
-          if (SI != S && mayRunBefore(S, SI))
-            return false;
-          continue;
-        }
-        if (auto MI = dyn_cast<MemIntrinsic>(J)) {
-          if (MI->getRawDest() == V && mayRunBefore(S, MI))
-            return false;
+          auto MI = dyn_cast<MemIntrinsic>(J);
+          if (MI && MI->getRawDest() != V)
+            continue;
+          int64_t off = 0, sz = 0;
+          const bool known = writesOwnerBytes(J, slot, off, sz);
+          if (known && sz >= 0 && (off + sz <= offset || off >= offset + size))
+            continue;
+          if (SI && known && off == offset && sz == size && SI->isSimple() &&
+              SI->getValueOperand() == val) {
+            same.push_back(SI);
+            continue;
+          }
+          others.push_back(J);
           continue;
         }
         if (auto CB = dyn_cast<CallBase>(J)) {
@@ -1158,15 +1280,37 @@ struct CacheAnalysis {
             continue;
           if (CB->getCalledOperand() == V)
             return false;
-          for (unsigned i = 0; i < CB->arg_size(); ++i)
-            if (CB->getArgOperand(i) == V &&
-                !(CB->doesNotCapture(i) && CB->onlyReadsMemory(i)))
+          const StringRef name = getFuncNameFromCall(CB);
+          const bool barrier = name == "julia.write_barrier";
+          const bool zeroes = hasMetadata(CB, "enzyme_zerostack");
+          for (unsigned i = 0; i < CB->arg_size(); ++i) {
+            if (CB->getArgOperand(i) != V)
+              continue;
+            if ((barrier || zeroes) && i == 0)
+              continue;
+            if (!(CB->doesNotCapture(i) && CB->onlyReadsMemory(i)))
               return false;
+          }
+          if (zeroes)
+            others.push_back(CB);
           continue;
         }
         return false;
       }
     }
+    StoreInst *first = nullptr;
+    for (auto SI : same)
+      if (OrigDT.dominates(SI, callsite))
+        first = SI;
+    if (!first)
+      return false;
+    if (auto VI = dyn_cast<Instruction>(val))
+      for (auto SI : same)
+        if (mayRunBefore(SI, VI))
+          return false;
+    for (auto J : others)
+      if (mayRunBefore(first, J))
+        return false;
     return result = true;
   }
 
@@ -2738,6 +2882,18 @@ struct CacheAnalysis {
         info.overwrittenArgs.push_back(!args_safe[i]);
       }
     }
+
+    // A slot of this function that holds only pointers of constant origin, such
+    // as the inline roots Julia 1.12 passes beside an immutable argument,
+    // reaches only memory of constant origin when nothing writes its own bytes
+    // after the call either (slotHoldsOnlyConstantOrigin). This is reported to
+    // a custom rule's front end alone: it does not change which writes mark an
+    // argument overwritten above.
+    for (unsigned i = 0; i < args.size(); ++i)
+      if (!info.constantOriginArgs[i] && args_safe[i] &&
+          args[i]->getType()->isPointerTy() &&
+          slotHoldsOnlyConstantOrigin(objs[i]))
+        info.constantOriginArgs[i] = true;
 
     if (differentiablePointersOnly && info.subsequentWrites)
       info.subsequentWrites |= SubsequentWritesDifferentiablePointers;

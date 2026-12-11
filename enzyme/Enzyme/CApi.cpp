@@ -761,7 +761,12 @@ int64_t EnzymeGradientUtilsGetSubsequentStoreKinds(
 /// libEnzyme's caching decides it under the module flag
 /// enzyme_const_args_disjoint with activity fixed at compile time. Memory
 /// reached through pointers in that memory is reached from the constant
-/// argument too. Sets data[i] for each of the size operands and returns 1 on
+/// argument too. An operand is also marked when it points to a slot of that
+/// function holding only null and pointers of constant origin, such as the
+/// inline roots Julia 1.12 passes beside an immutable argument, whose own
+/// bytes nothing writes after the call: the operand is then not overwritten,
+/// and what its pointers lead to is of constant origin, though the slot itself
+/// is not. Sets data[i] for each of the size operands and returns 1 on
 /// success; returns 0 and leaves data alone when there is no record of the
 /// call or size differs from its number of operands.
 uint8_t EnzymeGradientUtilsGetConstantOriginArgs(GradientUtils *gutils,
