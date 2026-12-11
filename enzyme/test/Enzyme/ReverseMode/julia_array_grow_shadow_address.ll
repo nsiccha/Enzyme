@@ -12,9 +12,10 @@
 ; time. The reverse function cannot reload that shadow pointer from the shadow
 ; header, which names the storage the push moved the shadow to; nor can the tape
 ; hold a derived Julia pointer. The augmented primal stores the shadow pointer's
-; address as an integer, read from the shadow header field, and the reverse
-; function rebuilds the pointer from a reload of the field, offset by the
-; difference of the two addresses.
+; address as an untracked pointer, read from the shadow header field, and the
+; reverse function rebuilds the derived pointer from it by a cast, which a
+; derivative of the reverse function (Forward over Reverse) repeats for each
+; tangent.
 source_filename = "start"
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128-ni:10:11:12:13"
 target triple = "x86_64-linux-gnu"
@@ -65,22 +66,20 @@ attributes #1 = { "enzyme_inactive" }
 !10 = !{!"jtbaa_data", !3, i64 0}
 !11 = !{!"Unknown", i32 -1, !7}
 
-; The augmented primal reads the shadow header field as an integer before the
-; grow and stores it in the tape.
-; CHECK: define internal fastcc { { i64, double }, double } @augmented_julia_grow(
-; CHECK: %"arrayptr'ipa" = load i64, ptr addrspace(11) %"v1'ipc", align 8
-; CHECK-NEXT: %[[slot:.+]] = getelementptr inbounds { i64, double }, ptr %{{.+}}, i32 0, i32 0
-; CHECK-NEXT: store i64 %"arrayptr'ipa", ptr %[[slot]], align 8
+; The augmented primal reads the shadow header field as an untracked pointer
+; before the grow and stores it in the tape.
+; CHECK: define internal fastcc { { ptr, double }, double } @augmented_julia_grow(
+; CHECK: %"arrayptr'ipa" = load ptr, ptr addrspace(11) %"v1'ipc", align 8
+; CHECK-NEXT: %[[slot:.+]] = getelementptr inbounds { ptr, double }, ptr %{{.+}}, i32 0, i32 0
+; CHECK-NEXT: store ptr %"arrayptr'ipa", ptr %[[slot]], align 8
 ; CHECK: call void @ijl_array_grow_end(ptr addrspace(10) %x, i64 1)
 
-; The reverse function reloads the shadow pointer and the field, and offsets the
-; reload by the difference to the address the tape kept.
-; CHECK: define internal fastcc void @diffejulia_grow({{.*}}, { i64, double } %tapeArg)
-; CHECK: %"arrayptr'ipa" = extractvalue { i64, double } %tapeArg, 0
-; CHECK-NEXT: %"arrayptr'ipl" = load ptr addrspace(13), ptr addrspace(11) %"v1'ipc", align 16
-; CHECK-NEXT: %"arrayptr'ipa1" = load i64, ptr addrspace(11) %"v1'ipc", align 8
-; CHECK-NEXT: %[[off:.+]] = sub i64 %"arrayptr'ipa", %"arrayptr'ipa1"
-; CHECK-NEXT: %[[old:.+]] = getelementptr i8, ptr addrspace(13) %"arrayptr'ipl", i64 %[[off]]
+; The reverse function casts the address the tape kept back to a derived pointer;
+; it does not reload the shadow header.
+; CHECK: define internal fastcc void @diffejulia_grow({{.*}}, { ptr, double } %tapeArg)
+; CHECK: %"arrayptr'ipa" = extractvalue { ptr, double } %tapeArg, 0
+; CHECK-NEXT: %[[old:.+]] = addrspacecast ptr %"arrayptr'ipa" to ptr addrspace(13)
+; CHECK-NOT: load ptr addrspace(13), ptr addrspace(11) %"v1'ipc"
 
 ; The adjoint of v[1] goes into the storage the load read before the grow.
 ; CHECK: inverttop:

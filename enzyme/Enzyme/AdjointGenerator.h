@@ -710,56 +710,54 @@ public:
     return resized;
   }
 
-  // The integer type of one lane's address of a derived (addrspace 13) shadow
-  // pointer, and of the addresses of all lanes, which the tape holds.
-  llvm::Type *derivedShadowLaneIntType(llvm::Type *shadowTy) {
-    auto &DL = gutils->newFunc->getParent()->getDataLayout();
-    auto ptrTy = gutils->getWidth() > 1
-                     ? llvm::cast<llvm::ArrayType>(shadowTy)->getElementType()
-                     : shadowTy;
-    return DL.getIntPtrType(ptrTy);
+  // The type of one lane's address of a derived (addrspace 13) shadow pointer,
+  // and of the addresses of all lanes, which the tape holds: an untracked
+  // (addrspace 0) pointer. A derived Julia pointer cannot be stored in the
+  // tape, and Julia's GC verifier forbids converting a loaded pointer to an
+  // integer or to another address space, but not the reverse.
+  llvm::Type *derivedShadowLaneAddressType(llvm::Type *shadowTy) {
+    return llvm::PointerType::get(llvm::Type::getInt8Ty(shadowTy->getContext()),
+                                  0);
   }
 
   llvm::Type *derivedShadowAddressType(llvm::Type *shadowTy) {
-    auto intTy = derivedShadowLaneIntType(shadowTy);
+    auto laneTy = derivedShadowLaneAddressType(shadowTy);
     if (gutils->getWidth() > 1)
-      return llvm::ArrayType::get(intTy, gutils->getWidth());
-    return intTy;
+      return llvm::ArrayType::get(laneTy, gutils->getWidth());
+    return laneTy;
   }
 
-  // The address a derived (addrspace 13) shadow load reads, as an integer:
-  // the same field of the shadow loaded as one. Julia's GC verifier forbids
-  // converting the loaded pointer itself.
+  // The address a derived (addrspace 13) shadow load reads, as an untracked
+  // pointer: the same field of the shadow, loaded as one.
   llvm::Value *derivedShadowAddress(llvm::IRBuilder<> &B, llvm::Instruction &I,
-                                    llvm::Type *laneIntTy) {
+                                    llvm::Type *laneTy) {
     llvm::Value *src = gutils->invertPointerM(I.getOperand(0), B);
     auto rule = [&](llvm::Value *p) -> llvm::Value * {
       auto AS = llvm::cast<llvm::PointerType>(p->getType())->getAddressSpace();
-      auto ip = B.CreatePointerCast(p, llvm::PointerType::get(laneIntTy, AS));
-      return B.CreateLoad(laneIntTy, ip, I.getName() + "'ipa");
+      auto ip = B.CreatePointerCast(p, llvm::PointerType::get(laneTy, AS));
+      return B.CreateLoad(laneTy, ip, I.getName() + "'ipa");
     };
-    return applyChainRule(laneIntTy, B, rule, src);
+    return applyChainRule(laneTy, B, rule, src);
   }
 
-  // A pointer to the address addr, computed from reload, whose address is
-  // current, so that it keeps reload's base object for the garbage collector.
+  // The derived shadow pointer of type shadowTy to the address addr. The
+  // reverse function only receives addr with the tape, which keeps the shadow
+  // and any storage a resize moved it from alive while it runs. Built by casts
+  // alone, so that a derivative of this reverse function (Forward over
+  // Reverse) gives each tangent its own address the same way.
   llvm::Value *derivedShadowFromAddress(llvm::IRBuilder<> &B,
-                                        llvm::Value *reload, llvm::Value *addr,
-                                        llvm::Value *current) {
-    auto ptrTy =
-        gutils->getWidth() > 1
-            ? llvm::cast<llvm::ArrayType>(reload->getType())->getElementType()
-            : reload->getType();
-    auto i8 = llvm::Type::getInt8Ty(ptrTy->getContext());
+                                        llvm::Type *shadowTy,
+                                        llvm::Value *addr) {
+    auto ptrTy = gutils->getWidth() > 1
+                     ? llvm::cast<llvm::ArrayType>(shadowTy)->getElementType()
+                     : shadowTy;
     auto i8p = llvm::PointerType::get(
-        i8, llvm::cast<llvm::PointerType>(ptrTy)->getAddressSpace());
-    auto rule = [&](llvm::Value *ptr, llvm::Value *a,
-                    llvm::Value *c) -> llvm::Value * {
-      llvm::Value *base = B.CreatePointerCast(ptr, i8p);
-      llvm::Value *moved = B.CreateGEP(i8, base, B.CreateSub(a, c));
-      return B.CreatePointerCast(moved, ptrTy);
+        llvm::Type::getInt8Ty(ptrTy->getContext()),
+        llvm::cast<llvm::PointerType>(ptrTy)->getAddressSpace());
+    auto rule = [&](llvm::Value *a) -> llvm::Value * {
+      return B.CreatePointerCast(B.CreateAddrSpaceCast(a, i8p), ptrTy);
     };
-    return applyChainRule(ptrTy, B, rule, reload, addr, current);
+    return applyChainRule(ptrTy, B, rule, addr);
   }
 
   void visitLoadLike(llvm::Instruction &I, llvm::MaybeAlign alignment,
@@ -943,7 +941,7 @@ public:
                   gutils->cacheForReverse(
                       BuilderZ,
                       derivedShadowAddress(BuilderZ, I,
-                                           derivedShadowLaneIntType(type)),
+                                           derivedShadowLaneAddressType(type)),
                       getIndex(&I, CacheType::Shadow, BuilderZ),
                       /*replace*/ false);
                 } else {
@@ -974,19 +972,14 @@ public:
               if ((can_modref || shadowResized) &&
                   CountTrackedPointers(type).derived) {
                 // The augmented primal stored the derived pointer's address
-                // (see ReverseModePrimal above). Rebuild the pointer from a
-                // reload of it, which keeps the reload's base object.
+                // (see ReverseModePrimal above). Rebuild the pointer from it.
                 auto addrTy = derivedShadowAddressType(type);
                 auto addrPH =
                     BuilderZ.CreatePHI(addrTy, 0, I.getName() + "'ipa");
                 Value *addr = gutils->cacheForReverse(
                     BuilderZ, addrPH, getIndex(&I, CacheType::Shadow, BuilderZ),
                     /*replace*/ true);
-                Value *reload = gutils->invertPointerM(&I, BuilderZ);
-                Value *current = derivedShadowAddress(
-                    BuilderZ, I, derivedShadowLaneIntType(type));
-                newip =
-                    derivedShadowFromAddress(BuilderZ, reload, addr, current);
+                newip = derivedShadowFromAddress(BuilderZ, type, addr);
                 assert(newip->getType() == type);
                 placeholder->replaceAllUsesWith(newip);
                 gutils->erase(placeholder);
