@@ -664,6 +664,7 @@ static const CallOverwriteInfo *lookupCallWrites(GradientUtils *gutils,
 /// TBAA tag (SubsequentWriteTBAA = 8), which misses only reads whose tags TBAA
 /// keeps apart from it: the caller does not receive the tags.
 static uint8_t reportedWriteKinds(uint8_t writes) {
+  writes &= ~16;
   if (writes & (4 | 8))
     return 1;
   return writes;
@@ -716,6 +717,7 @@ int64_t EnzymeGradientUtilsGetSubsequentStores(GradientUtils *gutils,
 /// caller can tell from the rest through
 /// EnzymeGradientUtilsGetConstantOriginArgs.
 static uint8_t reportedWriteKindsWithDifferentiable(uint8_t writes) {
+  writes &= ~16;
   if (writes & 8)
     return 1;
   return writes;
@@ -727,9 +729,13 @@ static uint8_t reportedWriteKindsWithDifferentiable(uint8_t writes) {
 /// that kind cannot overwrite memory reached from a constant argument of the
 /// function that makes the call (an operand that
 /// EnzymeGradientUtilsGetConstantOriginArgs marks), nor what pointers in that
-/// memory lead to. They may overwrite any other memory. A caller that relies
-/// on this must add the module flag enzyme_const_origin_relied, as libEnzyme
-/// does when its own caching relies on it. Query the count with
+/// memory lead to. They may overwrite any other memory. Every write only
+/// through a pointer activity analysis holds active is reported so, also where
+/// the callee reads no operand it holds constant, so a caller may apply this as
+/// well to an operand it proves holds only data reached from constant
+/// arguments. A caller that relies on this must add the module flag
+/// enzyme_const_origin_relied, as libEnzyme does when its own caching relies
+/// on it. Query the count with
 /// stores == nullptr, then supply buffers of that length. Return -1 when no
 /// record is available.
 int64_t EnzymeGradientUtilsGetSubsequentStoreKinds(
@@ -738,7 +744,8 @@ int64_t EnzymeGradientUtilsGetSubsequentStoreKinds(
   auto info = lookupCallWrites(gutils, orig);
   if (!info)
     return -1;
-  *unclassified = reportedWriteKindsWithDifferentiable(info->unclassifiedWrites);
+  *unclassified =
+      reportedWriteKindsWithDifferentiable(info->customUnclassifiedWrites);
   if (stores && kinds && capacity >= info->stores.size()) {
     for (size_t i = 0; i < info->stores.size(); ++i) {
       stores[i] = wrap(static_cast<Value *>(info->stores[i]));

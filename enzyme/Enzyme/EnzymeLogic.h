@@ -101,6 +101,10 @@ static inline llvm::raw_ostream &operator<<(llvm::raw_ostream &o, CacheType c) {
 // Operand flags describe direct writes. The write kinds also cover memory
 // reached through references held by those operands.
 struct CallOverwriteInfo {
+  // The kinds of the writes after the call that its callee cannot see, as its
+  // derivative receives them (subsequent_calls_may_write), with
+  // SubsequentWritesDifferentiablePointers where each of them writes only
+  // through differentiable pointers and the callee may call a custom rule.
   uint8_t subsequentWrites = 0;
   // The TBAA access tags of the writes subsequentWrites counts as
   // SubsequentWriteTBAA, as one uniqued tuple, or null.
@@ -111,8 +115,16 @@ struct CallOverwriteInfo {
   uint8_t unclassifiedWrites = 0;
   std::vector<llvm::WeakVH> stores;
   // The kind of each of stores (subsequentWriteKind, or
-  // SubsequentWriteDifferentiable or SubsequentWriteTBAA where it is one).
+  // SubsequentWriteDifferentiable or SubsequentWriteTBAA where it is one), with
+  // SubsequentWriteDifferentiable for every store only through a
+  // differentiable pointer (writesOnlyDifferentiableData), whatever the callee
+  // reads.
   std::vector<uint8_t> storeKinds;
+  // unclassifiedWrites with the same kinds as storeKinds, and the writes
+  // inherited with SubsequentWritesDifferentiablePointers as
+  // SubsequentWriteDifferentiable: what a custom rule's front end receives
+  // (EnzymeGradientUtilsGetSubsequentStoreKinds).
+  uint8_t customUnclassifiedWrites = 0;
   // Whether each operand points to memory reached from a constant argument of
   // the calling function (CacheAnalysis::isConstantOrigin). A write of
   // differentiable data alone (SubsequentWriteDifferentiable) cannot reach

@@ -342,11 +342,23 @@ writesOnlyUncapturedLocalOrNoaliasArgMemory(Instruction *I,
 // reinterprets memory in place, as Julia does, gives both accesses one tag. A
 // read without a tag is overwritten as by Any, and so is every read when the
 // kind arrives without its tags (normalizedWrites).
+// SubsequentWritesDifferentiablePointers is not a kind but a property of all
+// the writes the kinds beside it describe: each of them writes only through
+// differentiable pointers (writesOnlyDifferentiableData), whatever its kind.
+// A call site sets it for its callee where the callee may call a custom rule
+// (mayCallCustomRule): the rule may read memory of constant origin through a
+// pointer it loads from an operand that activity analysis holds active, which
+// its front end can prove constant, and such writes cannot reach that memory
+// (SubsequentWriteDifferentiable). The caching decisions here ignore it
+// (normalizedWrites); the custom rule's front end receives the writes it
+// covers as SubsequentWriteDifferentiable
+// (CallOverwriteInfo::customUnclassifiedWrites).
 enum : uint8_t {
   SubsequentWriteAny = 1,
   SubsequentWritePointers = 2,
   SubsequentWriteDifferentiable = 4,
   SubsequentWriteTBAA = 8,
+  SubsequentWritesDifferentiablePointers = 16,
 };
 
 // The kind of subsequent write that I is, before asking whether it writes
@@ -399,6 +411,7 @@ static const MDNode *addSubsequentWriteTag(const MDNode *tags, MDNode *tag) {
 // writes as an analysis uses them: SubsequentWriteTBAA without its tags means
 // any write.
 static uint8_t normalizedWrites(uint8_t writes, const MDNode *tags) {
+  writes &= ~SubsequentWritesDifferentiablePointers;
   if ((writes & SubsequentWriteAny) || ((writes & SubsequentWriteTBAA) && !tags))
     return writes ? SubsequentWriteAny : 0;
   return writes;
@@ -448,6 +461,9 @@ struct CacheAnalysis {
   const uint8_t subsequent_calls_may_write;
   // With SubsequentWriteTBAA, the access tags of those writes.
   const MDNode *const subsequent_write_tags;
+  // Whether those writes are all only through differentiable pointers
+  // (SubsequentWritesDifferentiablePointers).
+  const bool subsequent_writes_differentiable_pointers;
   const std::vector<bool> &overwritten_args;
   DerivativeMode mode;
   std::map<Value *, bool> seen;
@@ -475,6 +491,11 @@ struct CacheAnalysis {
                                                     subsequent_write_tags)),
         subsequent_write_tags(normalizedWriteTags(subsequent_calls_may_write,
                                                   subsequent_write_tags)),
+        subsequent_writes_differentiable_pointers(
+            (subsequent_calls_may_write &
+             SubsequentWritesDifferentiablePointers) &&
+            normalizedWrites(subsequent_calls_may_write,
+                             subsequent_write_tags)),
         overwritten_args(overwritten_args), mode(mode), omp(omp),
         gutils(gutils) {}
 
@@ -2402,11 +2423,24 @@ struct CacheAnalysis {
     }
 
     CallOverwriteInfo info;
-    info.subsequentWrites = info.unclassifiedWrites = subsequent_calls_may_write;
+    info.subsequentWrites = info.unclassifiedWrites =
+        subsequent_calls_may_write;
+    info.customUnclassifiedWrites = subsequent_writes_differentiable_pointers
+                                        ? SubsequentWriteDifferentiable
+                                        : subsequent_calls_may_write;
     info.subsequentWriteTags = subsequent_write_tags;
     info.constantOriginArgs.assign(args_const_origin.begin(),
                                    args_const_origin.end());
     const bool custom = customCallHandlers.count(funcName) != 0;
+    // Whether every write after the call goes only through differentiable
+    // pointers (SubsequentWritesDifferentiablePointers), followed only for a
+    // callee that may call a custom rule.
+    const bool followDifferentiablePointers =
+        !custom && staticActivity() && mayCallCustomRule(Fn);
+    bool differentiablePointersOnly =
+        followDifferentiablePointers &&
+        (!subsequent_calls_may_write ||
+         subsequent_writes_differentiable_pointers);
 
     // Second, we check for memory modifications that can occur in the
     // continuation of the
@@ -2512,6 +2546,10 @@ struct CacheAnalysis {
             }
       }
       if (!localWrite) {
+        if (differentiablePointersOnly &&
+            kind != SubsequentWriteDifferentiable &&
+            !writesOnlyDifferentiableData(inst2))
+          differentiablePointersOnly = false;
         uint8_t next = addSubsequentWrite(info.subsequentWrites, kind);
         const MDNode *nextTags = info.subsequentWriteTags;
         if (kind == SubsequentWriteTBAA && !(next & SubsequentWriteAny)) {
@@ -2526,10 +2564,27 @@ struct CacheAnalysis {
           emitUnknownWrite(callsite_op, inst2);
         info.subsequentWrites = next;
         info.subsequentWriteTags = nextTags;
-        if (custom && isa<StoreInst>(inst2)) {
-          info.stores.emplace_back(inst2);
-          info.storeKinds.push_back(kind);
-        } else
+        if (custom) {
+          // A custom rule may read memory of constant origin through a
+          // pointer it loads from an operand that activity analysis holds
+          // active, such as a constant matrix inline in a tuple beside active
+          // arrays, which its front end can prove constant. So a write only
+          // through differentiable pointers is reported to the front end as
+          // SubsequentWriteDifferentiable even where the callee reads no
+          // operand activity analysis holds constant (reads_constant_memory),
+          // which the caching decisions here do not see.
+          uint8_t customKind = kind;
+          if (customKind != SubsequentWriteDifferentiable &&
+              writesOnlyDifferentiableData(inst2))
+            customKind = SubsequentWriteDifferentiable;
+          if (isa<StoreInst>(inst2)) {
+            info.stores.emplace_back(inst2);
+            info.storeKinds.push_back(customKind);
+          } else
+            info.customUnclassifiedWrites =
+                addSubsequentWrite(info.customUnclassifiedWrites, customKind);
+        }
+        if (!custom || !isa<StoreInst>(inst2))
           info.unclassifiedWrites =
               addSubsequentWrite(info.unclassifiedWrites, kind);
       }
@@ -2627,7 +2682,41 @@ struct CacheAnalysis {
       }
     }
 
+    if (differentiablePointersOnly && info.subsequentWrites)
+      info.subsequentWrites |= SubsequentWritesDifferentiablePointers;
     return info;
+  }
+
+  // Whether F, or a function it calls directly, calls a custom rule
+  // (customCallHandlers). Only decides where
+  // SubsequentWritesDifferentiablePointers is followed: a function on a call
+  // cycle may be found not to, which only leaves the property unset.
+  std::map<Function *, bool> callsCustomRule;
+  bool mayCallCustomRule(Function *F) {
+    auto found = callsCustomRule.find(F);
+    if (found != callsCustomRule.end())
+      return found->second;
+    callsCustomRule[F] = false;
+    bool result = false;
+    for (auto &BB : *F) {
+      for (auto &I : BB) {
+        auto CB = dyn_cast<CallBase>(&I);
+        if (!CB || isa<IntrinsicInst>(CB))
+          continue;
+        if (customCallHandlers.count(getFuncNameFromCall(CB))) {
+          result = true;
+          break;
+        }
+        auto G = CB->getCalledFunction();
+        if (G && !G->empty() && mayCallCustomRule(G)) {
+          result = true;
+          break;
+        }
+      }
+      if (result)
+        break;
+    }
+    return callsCustomRule[F] = result;
   }
 
   // Given a function and the arguments passed to it by its caller that are
