@@ -710,6 +710,64 @@ int64_t EnzymeGradientUtilsGetSubsequentStores(GradientUtils *gutils,
   return info->stores.size();
 }
 
+/// The write kinds as reportedWriteKinds gives them, except that a write of
+/// differentiable data alone (SubsequentWriteDifferentiable = 4) keeps its
+/// own kind: it misses memory reached from a constant argument, which a
+/// caller can tell from the rest through
+/// EnzymeGradientUtilsGetConstantOriginArgs.
+static uint8_t reportedWriteKindsWithDifferentiable(uint8_t writes) {
+  if (writes & 8)
+    return 1;
+  return writes;
+}
+
+/// EnzymeGradientUtilsGetSubsequentStores with the kind of each store in
+/// kinds, and with writes of differentiable data alone reported as their own
+/// kind (4) in *unclassified and kinds rather than as any write. Writes of
+/// that kind cannot overwrite memory reached from a constant argument of the
+/// function that makes the call (an operand that
+/// EnzymeGradientUtilsGetConstantOriginArgs marks), nor what pointers in that
+/// memory lead to. They may overwrite any other memory. A caller that relies
+/// on this must add the module flag enzyme_const_origin_relied, as libEnzyme
+/// does when its own caching relies on it. Query the count with
+/// stores == nullptr, then supply buffers of that length. Return -1 when no
+/// record is available.
+int64_t EnzymeGradientUtilsGetSubsequentStoreKinds(
+    GradientUtils *gutils, LLVMValueRef orig, uint8_t *unclassified,
+    LLVMValueRef *stores, uint8_t *kinds, uint64_t capacity) {
+  auto info = lookupCallWrites(gutils, orig);
+  if (!info)
+    return -1;
+  *unclassified = reportedWriteKindsWithDifferentiable(info->unclassifiedWrites);
+  if (stores && kinds && capacity >= info->stores.size()) {
+    for (size_t i = 0; i < info->stores.size(); ++i) {
+      stores[i] = wrap(static_cast<Value *>(info->stores[i]));
+      kinds[i] = reportedWriteKindsWithDifferentiable(info->storeKinds[i]);
+    }
+  }
+  return info->stores.size();
+}
+
+/// Whether each operand of the call orig points to memory reached from a
+/// constant argument of the function that makes the call: the argument
+/// itself, a pointer derived from it or loaded through such pointers, as
+/// libEnzyme's caching decides it under the module flag
+/// enzyme_const_args_disjoint with activity fixed at compile time. Memory
+/// reached through pointers in that memory is reached from the constant
+/// argument too. Sets data[i] for each of the size operands and returns 1 on
+/// success; returns 0 and leaves data alone when there is no record of the
+/// call or size differs from its number of operands.
+uint8_t EnzymeGradientUtilsGetConstantOriginArgs(GradientUtils *gutils,
+                                                 LLVMValueRef orig,
+                                                 uint8_t *data, uint64_t size) {
+  auto info = lookupCallWrites(gutils, orig);
+  if (!info || info->constantOriginArgs.size() != size)
+    return 0;
+  for (uint64_t i = 0; i < size; i++)
+    data[i] = info->constantOriginArgs[i];
+  return 1;
+}
+
 CTypeTreeRef EnzymeGradientUtilsAllocAndGetTypeTree(GradientUtils *gutils,
                                                     LLVMValueRef val) {
   auto v = unwrap(val);

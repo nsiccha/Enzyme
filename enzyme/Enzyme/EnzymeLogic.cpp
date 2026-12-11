@@ -2404,6 +2404,8 @@ struct CacheAnalysis {
     CallOverwriteInfo info;
     info.subsequentWrites = info.unclassifiedWrites = subsequent_calls_may_write;
     info.subsequentWriteTags = subsequent_write_tags;
+    info.constantOriginArgs.assign(args_const_origin.begin(),
+                                   args_const_origin.end());
     const bool custom = customCallHandlers.count(funcName) != 0;
 
     // Second, we check for memory modifications that can occur in the
@@ -2524,9 +2526,10 @@ struct CacheAnalysis {
           emitUnknownWrite(callsite_op, inst2);
         info.subsequentWrites = next;
         info.subsequentWriteTags = nextTags;
-        if (custom && isa<StoreInst>(inst2))
+        if (custom && isa<StoreInst>(inst2)) {
           info.stores.emplace_back(inst2);
-        else
+          info.storeKinds.push_back(kind);
+        } else
           info.unclassifiedWrites =
               addSubsequentWrite(info.unclassifiedWrites, kind);
       }

@@ -110,6 +110,14 @@ struct CallOverwriteInfo {
   // other writes, including those inherited from callers, remain unclassified.
   uint8_t unclassifiedWrites = 0;
   std::vector<llvm::WeakVH> stores;
+  // The kind of each of stores (subsequentWriteKind, or
+  // SubsequentWriteDifferentiable or SubsequentWriteTBAA where it is one).
+  std::vector<uint8_t> storeKinds;
+  // Whether each operand points to memory reached from a constant argument of
+  // the calling function (CacheAnalysis::isConstantOrigin). A write of
+  // differentiable data alone (SubsequentWriteDifferentiable) cannot reach
+  // that memory, nor what pointers in it lead to.
+  std::vector<bool> constantOriginArgs;
 };
 
 using CallOverwriteMap = std::map<llvm::CallInst *, CallOverwriteInfo>;

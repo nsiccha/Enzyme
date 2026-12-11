@@ -416,6 +416,12 @@ int64_t EnzymeGradientUtilsGetSubsequentStores(GradientUtils *gutils,
                                                uint8_t *unclassified,
                                                LLVMValueRef *stores,
                                                uint64_t capacity);
+int64_t EnzymeGradientUtilsGetSubsequentStoreKinds(
+    GradientUtils *gutils, LLVMValueRef orig, uint8_t *unclassified,
+    LLVMValueRef *stores, uint8_t *kinds, uint64_t capacity);
+uint8_t EnzymeGradientUtilsGetConstantOriginArgs(GradientUtils *gutils,
+                                                 LLVMValueRef orig,
+                                                 uint8_t *data, uint64_t size);
 CTypeTreeRef EnzymeGradientUtilsAllocAndGetTypeTree(GradientUtils *gutils,
                                                     LLVMValueRef val);
 void EnzymeGradientUtilsDumpTypeResults(GradientUtils *gutils);
