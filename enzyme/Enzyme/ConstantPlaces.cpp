@@ -47,6 +47,11 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/Analysis/AssumptionCache.h"
+#include "llvm/Analysis/TypeBasedAliasAnalysis.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/InstIterator.h"
@@ -59,6 +64,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <unordered_map>
 #include <vector>
@@ -83,10 +89,58 @@ constexpr size_t MaxAccesses = 128;
 /// Length of a memory transfer whose length is not a constant.
 constexpr uint64_t UnknownLength = std::numeric_limits<uint64_t>::max();
 
-/// A byte offset into an allocation the analysis follows.
+/// A fixed byte offset, or all offsets First + k * Stride for k >= 0.
+/// A strided location summarizes a dynamically indexed field without merging
+/// it with adjacent fields or a header before the array.
+struct Location {
+  int64_t First;
+  uint64_t Stride = 0;
+  bool Unbounded = false;
+
+  Location(int64_t First = 0, uint64_t Stride = 0, bool Unbounded = false)
+      : First(First), Stride(Stride), Unbounded(Unbounded) {}
+  static Location any(int64_t Residue = 0, uint64_t Step = 1) {
+    // Wrapping pointer arithmetic preserves only the power-of-two factor of
+    // a stride, since the modulus is a power of two as well.
+    Step = Step ? Step & -Step : 1;
+    return {(int64_t)(uint64_t(Residue) % Step), Step, true};
+  }
+  bool operator==(const Location &O) const {
+    return First == O.First && Stride == O.Stride && Unbounded == O.Unbounded;
+  }
+  bool operator!=(const Location &O) const { return !(*this == O); }
+  bool operator<(const Location &O) const {
+    return std::tie(First, Stride, Unbounded) <
+           std::tie(O.First, O.Stride, O.Unbounded);
+  }
+  bool operator<=(const Location &O) const { return !(O < *this); }
+  bool operator>(const Location &O) const { return O < *this; }
+  Location operator+(int64_t N) const {
+    if (Unbounded)
+      return any(uint64_t(First) + uint64_t(N), Stride);
+    __int128 Sum = (__int128)First + N;
+    if (Sum < INT64_MIN || Sum > INT64_MAX)
+      return any();
+    return {(int64_t)Sum, Stride};
+  }
+  int64_t operator-(const Location &O) const {
+    assert(!Stride && !O.Stride);
+    return First - O.First;
+  }
+
+  bool contains(Location O) const {
+    if (!Stride)
+      return *this == O;
+    return (Unbounded || (!O.Unbounded && O.First >= First)) &&
+           O.Stride % Stride == 0 &&
+           ((__int128)O.First - First) % Stride == 0;
+  }
+};
+
+/// A location in an allocation the analysis follows.
 struct Place {
   unsigned Object;
-  int64_t Offset;
+  Location Offset;
 
   bool operator==(const Place &O) const {
     return Object == O.Object && Offset == O.Offset;
@@ -112,33 +166,60 @@ struct PointsTo {
 
 /// A range of bytes of an allocation.
 struct Range {
-  int64_t Offset;
+  Location Offset;
   uint64_t Size;
+  const MDNode *Tag = nullptr;
 
   bool operator<(const Range &O) const {
-    return Offset != O.Offset ? Offset < O.Offset : Size < O.Size;
+    if (Offset != O.Offset)
+      return Offset < O.Offset;
+    if (Size != O.Size)
+      return Size < O.Size;
+    return std::less<const MDNode *>()(Tag, O.Tag);
   }
-  bool overlaps(int64_t Start, uint64_t Length) const {
-    // A length that is not known reaches the end of the allocation.
-    bool BeforeEnd = Size == UnknownLength || Start < Offset + (int64_t)Size;
-    bool AfterStart =
-        Length == UnknownLength || Offset < Start + (int64_t)Length;
-    return BeforeEnd && AfterStart;
+  bool overlaps(Location Start, uint64_t Length) const {
+    // Use wide arithmetic for interval ends and differences, including ranges
+    // whose length is unknown. A strided range has no finite upper bound.
+    if (!Offset.Stride && Size != UnknownLength && !Start.Unbounded &&
+        (__int128)Offset.First + Size <= Start.First)
+      return false;
+    if (!Start.Stride && Length != UnknownLength && !Offset.Unbounded &&
+        (__int128)Start.First + Length <= Offset.First)
+      return false;
+    if (!Size || !Length)
+      return false;
+    uint64_t Step = std::gcd(Offset.Stride, Start.Stride);
+    if (!Step || Size == UnknownLength || Length == UnknownLength)
+      return true;
+    __int128 Delta = ((__int128)Start.First - Offset.First) % Step;
+    if (Delta < 0)
+      Delta += Step;
+    return Delta < Size || Step - Delta < Length;
   }
-  /// Whether all of the \p Length bytes at \p Start lie in the range.
-  bool covers(int64_t Start, uint64_t Length) const {
-    return Offset <= Start &&
+  /// Whether all accesses start at the same pointer-sized field when they
+  /// overlap, rather than at partially overlapping bytes.
+  bool aligned(Location Start) const {
+    uint64_t Step = std::gcd(Offset.Stride, Start.Stride);
+    if (!Step)
+      return Offset == Start;
+    return Step >= Size &&
+           ((__int128)Start.First - Offset.First) % Step == 0;
+  }
+  bool covers(Location Start, uint64_t Length) const {
+    if (Offset.Stride)
+      return Size >= Length && Offset.contains(Start);
+    return Offset.First <= Start.First &&
            (Size == UnknownLength ||
-            (Length != UnknownLength &&
-             Start + (int64_t)Length <= Offset + (int64_t)Size));
+            (!Start.Stride && Length != UnknownLength &&
+             (__int128)Start.First + Length <= (__int128)Offset.First + Size));
   }
 };
 
 /// Bytes of one followed allocation copied into another.
 struct Copy {
   unsigned Target;
-  int64_t TargetOffset;
-  int64_t SourceOffset;
+  Location TargetOffset;
+  Location SourceOffset;
   uint64_t Length;
 
   bool operator<(const Copy &O) const {
@@ -164,9 +245,12 @@ struct Object {
   /// or data whose kind is not known.
   bool HoldsOther = false;
   /// What pointer stores put at each offset.
-  std::map<int64_t, PointsTo> Pointers;
+  std::map<Location, PointsTo> Pointers;
   /// Offsets pointers are loaded from.
-  std::set<int64_t> PointerReads;
+  std::set<Location> PointerReads;
+  /// Every access tag at a pointer location. A missing tag, including a
+  /// pointer copied as bytes, permits aliasing with every other access.
+  std::map<Location, std::set<const MDNode *>> PointerTags;
   /// Writes of anything but a followed pointer: stores of other types, and
   /// bytes set or copied in from memory that is not followed. A pointer read
   /// back from such bytes may be any pointer.
@@ -270,6 +354,10 @@ class ConstantPlaceAnalysis {
   /// Node based, so that references stay valid while values are added.
   std::unordered_map<const Value *, PointsTo> Values;
   std::unordered_map<const Function *, PointsTo> Returns;
+  /// Pointer-valued leaves carried by SSA structs and arrays, by byte offset.
+  /// Values holds the unknown part of an aggregate; leaves never make an
+  /// unknown aggregate precise again.
+  std::unordered_map<const Value *, std::map<uint64_t, PointsTo>> Aggregates;
 
   /// Integer arguments, and functions returning integers, that may carry the
   /// bits of a pointer (mayCarryPointer).
@@ -280,6 +368,17 @@ class ConstantPlaceAnalysis {
   /// called function, its augmented forward pass and its reverse pass
   /// (followRule). What they return reaches code that is not seen.
   SmallPtrSet<const Function *, 8> RuleBodies;
+
+  struct Ranges {
+    DominatorTree DT;
+    LoopInfo LI;
+    AssumptionCache AC;
+    ScalarEvolution SE;
+    Ranges(Function &F, const TargetLibraryInfo &TLI)
+        : DT(F), LI(DT), AC(F),
+          SE(F, const_cast<TargetLibraryInfo &>(TLI), AC, DT, LI) {}
+  };
+  DenseMap<Function *, std::unique_ptr<Ranges>> IndexRanges;
 
   bool Changed = false;
   /// Functions that request a derivative. In differentiated code
@@ -304,8 +403,11 @@ public:
   bool run(ArrayRef<DIFFE_TYPE> ArgActivity, bool Prove) {
     reach(Root);
     for (Argument &Arg : Root.args()) {
-      if (!Arg.getType()->isPointerTy())
+      if (!Arg.getType()->isPointerTy()) {
+        if (Arg.getType()->isAggregateType())
+          unknownFormal(Arg);
         continue;
+      }
       PointsTo &P = Values[&Arg];
       if (Arg.getArgNo() < ArgActivity.size() &&
           ArgActivity[Arg.getArgNo()] == DIFFE_TYPE::CONSTANT)
@@ -380,7 +482,7 @@ public:
         Target.Const || Target.Unknown || Target.Overflowed ||
         Target.Places.empty())
       return false;
-    std::set<std::tuple<unsigned, int64_t, uint64_t>> Seen;
+    std::set<std::tuple<unsigned, Location, uint64_t>> Seen;
     for (Place To : Target.Places)
       if (!readsProven(To.Object, To.Offset, Length->getZExtValue(), Seen))
         return false;
@@ -411,10 +513,7 @@ private:
     // itself, and its arguments are given by that request.
     if (&F != &Root && hasNonDerivativeAddressUse(F))
       for (Argument &Arg : F.args()) {
-        if (Arg.getType()->isPointerTy())
-          Values[&Arg].Unknown = true;
-        else
-          CarryingFormals.insert(&Arg);
+        unknownFormal(Arg);
       }
   }
 
@@ -536,15 +635,19 @@ private:
       }
     }
     // The primal result comes out of the augmented forward pass.
-    if (CB.getType()->isPointerTy())
+    if (CB.getType()->isPointerTy() || CB.getType()->isAggregateType())
       setUnknown(CB);
     return true;
   }
 
   /// \p Actual is passed for \p Formal.
   void pass(Value *Actual, Argument &Formal) {
+    if (Formal.getType()->isAggregateType()) {
+      copyAggregate(Actual, &Formal);
+      return;
+    }
     if (!Formal.getType()->isPointerTy()) {
-      // Aggregates and vectors are not followed.
+      // Vectors are not followed.
       if (mayCarryPointer(Actual) && CarryingFormals.insert(&Formal).second)
         Changed = true;
       return;
@@ -555,7 +658,12 @@ private:
 
   /// \p Formal receives what the analysis does not see.
   void unknownFormal(Argument &Formal) {
-    if (!Formal.getType()->isPointerTy()) {
+    if (Formal.getType()->isAggregateType()) {
+      if (!Values[&Formal].Unknown) {
+        Values[&Formal].Unknown = true;
+        Changed = true;
+      }
+    } else if (!Formal.getType()->isPointerTy()) {
       if (CarryingFormals.insert(&Formal).second)
         Changed = true;
     } else if (!Values[&Formal].Unknown) {
@@ -571,12 +679,38 @@ private:
       P.Unknown = true;
       return P;
     }();
-    if (isa<ConstantPointerNull>(V) || isa<UndefValue>(V))
+    if (isa<ConstantPointerNull>(V) || isa<UndefValue>(V) ||
+        isa<ConstantAggregateZero>(V))
       return Nothing;
     if (isa<Constant>(V))
       return Anything;
     auto Found = Values.find(V);
     return Found == Values.end() ? Nothing : Found->second;
+  }
+
+  /// Copy pointer leaves, optionally extracting a subaggregate or inserting
+  /// one at a byte offset. Keeping overwritten leaves is conservative.
+  void copyAggregate(const Value *From, const Value *To, uint64_t At = 0,
+                     uint64_t Start = 0, uint64_t Size = UnknownLength) {
+    PointsTo Unknown = isa<Function>(From) ? Values[From] : get(From);
+    update(Values[To], Unknown);
+    auto Found = Aggregates.find(From);
+    if (Found == Aggregates.end())
+      return;
+    for (const auto &Field : Found->second)
+      if (Field.first >= Start &&
+          (Size == UnknownLength || Field.first - Start < Size)) {
+        PointsTo P = Field.second;
+        update(Aggregates[To][At + Field.first - Start], P);
+      }
+  }
+
+  void escapeValue(const Value *V) {
+    escape(get(V));
+    auto Found = Aggregates.find(V);
+    if (Found != Aggregates.end())
+      for (const auto &Field : Found->second)
+        escape(Field.second);
   }
 
   bool escape(unsigned O) {
@@ -608,17 +742,66 @@ private:
         escape(Pl.Object);
         continue;
       }
+      bool Contained = false;
+      for (const Place &Old : Into.Places)
+        if (Old.Object == Pl.Object && Old.Offset.contains(Pl.Offset)) {
+          Contained = true;
+          break;
+        }
+      if (Contained)
+        continue;
+      Into.Places.erase(
+          std::remove_if(Into.Places.begin(), Into.Places.end(),
+                         [&](Place Old) {
+                           return Old.Object == Pl.Object &&
+                                  Pl.Offset.contains(Old.Offset);
+                         }),
+          Into.Places.end());
       auto Where = std::lower_bound(Into.Places.begin(), Into.Places.end(), Pl);
       if (Where != Into.Places.end() && *Where == Pl)
         continue;
       Into.Places.insert(Where, Pl);
       Grew = true;
     }
+    if (!Into.Overflowed && Into.Places.size() > MaxPlaces)
+      widen(Into.Places);
     if (!Into.Overflowed && Into.Places.size() > MaxPlaces) {
       Into.Overflowed = Into.Unknown = Grew = true;
       escape(Into);
     }
     return Grew;
+  }
+
+  /// Replace the places in each allocation by one strided location that
+  /// contains them all: the lowest offset, stepping by the greatest common
+  /// divisor of the strides and of the distances between the offsets. A
+  /// pointer advanced through an array in a loop, unrolled or not, otherwise
+  /// gains one fixed offset per pass until it is no longer followed.
+  static void widen(SmallVectorImpl<Place> &Places) {
+    SmallVector<Place, 8> Widened;
+    for (size_t Begin = 0; Begin < Places.size();) {
+      size_t End = Begin + 1;
+      while (End < Places.size() && Places[End].Object == Places[Begin].Object)
+        ++End;
+      Location Low = Places[Begin].Offset;
+      bool Unbounded = false;
+      for (size_t i = Begin; i < End; ++i) {
+        Unbounded |= Places[i].Offset.Unbounded;
+        if (Places[i].Offset.First < Low.First)
+          Low = Places[i].Offset;
+      }
+      uint64_t Step = 0;
+      for (size_t i = Begin; i < End; ++i) {
+        const Location &L = Places[i].Offset;
+        Step = std::gcd(Step, L.Stride);
+        Step = std::gcd(Step, (uint64_t)((__int128)L.First - Low.First));
+      }
+      Location Merged = Unbounded ? Location::any(Low.First, Step)
+                                  : Location(Low.First, Step);
+      Widened.push_back({Places[Begin].Object, Merged});
+      Begin = End;
+    }
+    Places.assign(Widened.begin(), Widened.end());
   }
 
   /// Add \p From to a part of the analysis state.
@@ -738,6 +921,63 @@ private:
   }
 
   /// What a pointer loaded from \p Pl may refer to.
+  bool tagsMayAlias(const MDNode *A, const MDNode *B) {
+    if (!A || !B)
+      return true;
+#if LLVM_VERSION_MAJOR >= 20
+    bool Sanitized = false;
+    for (Function *F : Functions)
+      Sanitized |= F->hasFnAttribute(Attribute::SanitizeType);
+    TypeBasedAAResult TBAA(Sanitized);
+#else
+    TypeBasedAAResult TBAA;
+#endif
+    AAResults AA(GetTLI(Root));
+#if LLVM_VERSION_MAJOR >= 16
+    SimpleAAQueryInfo AAQI(AA);
+#else
+    SimpleAAQueryInfo AAQI;
+#endif
+    AAMDNodes AInfo, BInfo;
+    AInfo.TBAA = const_cast<MDNode *>(A);
+    BInfo.TBAA = const_cast<MDNode *>(B);
+    // Type-based alias analysis reads only the tags; the pointer is a
+    // placeholder of the context's pointer kind.
+#if LLVM_VERSION_MAJOR >= 17
+    auto *Ptr =
+        ConstantPointerNull::get(PointerType::get(Root.getContext(), 0));
+#else
+    auto *Ptr = ConstantPointerNull::get(Type::getInt8PtrTy(Root.getContext()));
+#endif
+    MemoryLocation LA(Ptr, LocationSize::beforeOrAfterPointer(), AInfo);
+    MemoryLocation LB(Ptr, LocationSize::beforeOrAfterPointer(), BInfo);
+#if LLVM_VERSION_MAJOR >= 16
+    return TBAA.alias(LA, LB, AAQI, nullptr) != AliasResult::NoAlias;
+#else
+    return TBAA.alias(LA, LB, AAQI) != AliasResult::NoAlias;
+#endif
+  }
+
+  bool mayAlias(const Object &O, Location A, const MDNode *B) {
+    auto Tags = O.PointerTags.find(A);
+    if (!B || Tags == O.PointerTags.end() || Tags->second.empty())
+      return true;
+    for (const MDNode *Tag : Tags->second)
+      if (tagsMayAlias(Tag, B))
+        return true;
+    return false;
+  }
+
+  bool mayAlias(const Object &O, Location A, Location B) {
+    auto Tags = O.PointerTags.find(B);
+    if (Tags == O.PointerTags.end() || Tags->second.empty())
+      return true;
+    for (const MDNode *Tag : Tags->second)
+      if (mayAlias(O, A, Tag))
+        return true;
+    return false;
+  }
+
   void contents(Place Pl, PointsTo &Result) {
     Object &O = Objects[Pl.Object];
     unsigned PointerSize = DL.getPointerSize();
@@ -746,13 +986,15 @@ private:
     } else {
       // Only bytes stored as this pointer are known to hold it.
       for (const Range &R : O.OtherWrites)
-        if (R.overlaps(Pl.Offset, PointerSize)) {
+        if (R.overlaps(Pl.Offset, PointerSize) &&
+            mayAlias(O, Pl.Offset, R.Tag)) {
           Result.Unknown = true;
           break;
         }
       for (auto &Field : O.Pointers)
-        if (Field.first != Pl.Offset &&
-            Range{Field.first, PointerSize}.overlaps(Pl.Offset, PointerSize)) {
+        if (Range{Field.first, PointerSize}.overlaps(Pl.Offset, PointerSize) &&
+            mayAlias(O, Pl.Offset, Field.first) &&
+            !Range{Field.first, PointerSize}.aligned(Pl.Offset)) {
           Result.Unknown = true;
           break;
         }
@@ -762,16 +1004,17 @@ private:
           break;
         }
     }
-    auto Found = O.Pointers.find(Pl.Offset);
-    if (Found != O.Pointers.end()) {
-      PointsTo Held = Found->second;
-      join(Result, Held);
-    }
+    for (const auto &Field : O.Pointers)
+      if (Range{Field.first, PointerSize}.overlaps(Pl.Offset, PointerSize) &&
+          mayAlias(O, Pl.Offset, Field.first)) {
+        PointsTo Held = Field.second;
+        join(Result, Held);
+      }
   }
 
   /// The pointers in \p Length bytes at \p Pl leave what the analysis
   /// follows, so whatever they refer to may be reached unseen.
-  void leak(Place Pl, uint64_t Length) {
+  void leak(Place Pl, uint64_t Length, const MDNode *Tag = nullptr) {
     Object &O = Objects[Pl.Object];
     // escapeContents does this for all of an escaped allocation.
     if (O.Escaped)
@@ -779,19 +1022,45 @@ private:
     unsigned PointerSize = DL.getPointerSize();
     SmallVector<unsigned, 2> Leaked;
     for (auto &Field : O.Pointers)
-      if (Range{Field.first, PointerSize}.overlaps(Pl.Offset, Length))
+      if (Range{Field.first, PointerSize}.overlaps(Pl.Offset, Length) &&
+          mayAlias(O, Field.first, Tag))
         for (Place Held : Field.second.Places)
           Leaked.push_back(Held.Object);
     for (unsigned L : Leaked)
       escape(L);
   }
 
+  /// Integer address arithmetic used only to compare addresses (for example
+  /// a vectorizer's alias check) neither accesses nor publishes the pointee.
+  bool onlyAddressComparisons(PtrToIntInst &PI) {
+    SmallVector<Value *, 8> Todo{&PI};
+    SmallPtrSet<Value *, 16> Seen;
+    while (!Todo.empty()) {
+      Value *V = Todo.pop_back_val();
+      if (!Seen.insert(V).second)
+        continue;
+      if (Seen.size() > 32)
+        return false;
+      for (User *U : V->users()) {
+        if (isa<ICmpInst>(U))
+          continue;
+        if ((isa<BinaryOperator>(U) || isa<CastInst>(U) || isa<PHINode>(U) ||
+             isa<SelectInst>(U) || isa<FreezeInst>(U)) &&
+            U->getType()->isIntegerTy())
+          Todo.push_back(U);
+        else
+          return false;
+      }
+    }
+    return true;
+  }
+
   /// A use of pointers the analysis does not model.
   void unknownUse(Instruction &I) {
     for (Value *Op : I.operands())
-      if (Op->getType()->isPointerTy())
-        escape(get(Op));
-    if (I.getType()->isPointerTy())
+      if (Op->getType()->isPointerTy() || Op->getType()->isAggregateType())
+        escapeValue(Op);
+    if (I.getType()->isPointerTy() || I.getType()->isAggregateType())
       setUnknown(I);
   }
 
@@ -816,6 +1085,44 @@ private:
       return visitGEP(*GEP);
     if (auto *CB = dyn_cast<CallBase>(&I))
       return visitCall(*CB);
+    if (auto *Insert = dyn_cast<InsertValueInst>(&I)) {
+      copyAggregate(Insert->getAggregateOperand(), Insert);
+      Value *V = Insert->getInsertedValueOperand();
+      uint64_t Offset = getAggregateElementOffset(
+          DL, Insert->getType(), Insert->getIndices());
+      if (V->getType()->isPointerTy()) {
+        PointsTo P = get(V);
+        update(Aggregates[Insert][Offset], P);
+      } else if (V->getType()->isAggregateType()) {
+        copyAggregate(V, Insert, Offset);
+      }
+      return;
+    }
+    if (auto *Extract = dyn_cast<ExtractValueInst>(&I)) {
+      Value *V = Extract->getAggregateOperand();
+      uint64_t Offset = getAggregateElementOffset(
+          DL, V->getType(), Extract->getIndices());
+      if (Extract->getType()->isPointerTy()) {
+        PointsTo P = get(V);
+        auto Found = Aggregates.find(V);
+        if (Found != Aggregates.end()) {
+          auto Field = Found->second.find(Offset);
+          if (Field != Found->second.end())
+            join(P, Field->second);
+        }
+        update(Values[Extract], P);
+      } else if (Extract->getType()->isAggregateType()) {
+        uint64_t Size;
+        if (!fixedStoreSize(DL, Extract->getType(), Size))
+          return unknownUse(I);
+        copyAggregate(V, Extract, 0, Offset, Size);
+      }
+      return;
+    }
+    if (isa<FreezeInst>(I) && I.getType()->isAggregateType()) {
+      copyAggregate(I.getOperand(0), &I);
+      return;
+    }
     if (isa<BitCastInst>(I) || isa<AddrSpaceCastInst>(I) ||
         isa<FreezeInst>(I)) {
       if (I.getType()->isPointerTy() &&
@@ -827,6 +1134,11 @@ private:
       return unknownUse(I);
     }
     if (auto *Phi = dyn_cast<PHINode>(&I)) {
+      if (Phi->getType()->isAggregateType()) {
+        for (Value *Incoming : Phi->incoming_values())
+          copyAggregate(Incoming, Phi);
+        return;
+      }
       if (!Phi->getType()->isPointerTy())
         return unknownUse(I);
       for (Value *Incoming : Phi->incoming_values()) {
@@ -836,6 +1148,11 @@ private:
       return;
     }
     if (auto *Sel = dyn_cast<SelectInst>(&I)) {
+      if (Sel->getType()->isAggregateType()) {
+        copyAggregate(Sel->getTrueValue(), Sel);
+        copyAggregate(Sel->getFalseValue(), Sel);
+        return;
+      }
       if (!Sel->getType()->isPointerTy())
         return unknownUse(I);
       PointsTo True = get(Sel->getTrueValue());
@@ -849,6 +1166,12 @@ private:
       if (V && !V->getType()->isPointerTy() && mayCarryPointer(V) &&
           CarryingReturns.insert(I.getFunction()).second)
         Changed = true;
+      if (V && V->getType()->isAggregateType()) {
+        Function *F = I.getFunction();
+        copyAggregate(V, F);
+        if (F == &Root || hasNonDerivativeAddressUse(*F) || RuleBodies.count(F))
+          escapeValue(V);
+      }
       if (V && V->getType()->isPointerTy()) {
         PointsTo From = get(V);
         Function *F = I.getFunction();
@@ -860,6 +1183,9 @@ private:
       }
       return;
     }
+    if (auto *PI = dyn_cast<PtrToIntInst>(&I))
+      if (onlyAddressComparisons(*PI))
+        return;
     // Comparing addresses neither reads nor publishes what they refer to.
     if (isa<ICmpInst>(I))
       return;
@@ -880,16 +1206,22 @@ private:
       Result.Unknown = Ptr.Unknown;
       for (Place Pl : Ptr.Places) {
         Objects[Pl.Object].PointerReads.insert(Pl.Offset);
+        if (Objects[Pl.Object].PointerTags[Pl.Offset]
+                .insert(LI.getMetadata(LLVMContext::MD_tbaa)).second)
+          Changed = true;
         contents(Pl, Result);
       }
       update(Values[&LI], Result);
       return;
     }
+    if (T->isAggregateType())
+      setUnknown(LI);
     for (Place Pl : Ptr.Places) {
-      Objects[Pl.Object].OtherReads.insert({Pl.Offset, Size});
+      Objects[Pl.Object].OtherReads.insert(
+          {Pl.Offset, Size, LI.getMetadata(LLVMContext::MD_tbaa)});
       // Any value but a floating point number may carry a pointer onwards.
       if (!T->isFloatingPointTy())
-        leak(Pl, Size);
+        leak(Pl, Size, LI.getMetadata(LLVMContext::MD_tbaa));
     }
   }
 
@@ -907,20 +1239,65 @@ private:
         escape(Held);
       if (Ptr.Const)
         ConstantWriters.insert(SI.getFunction());
-      for (Place Pl : Ptr.Places)
+      for (Place Pl : Ptr.Places) {
+        if (Objects[Pl.Object].PointerTags[Pl.Offset]
+                .insert(SI.getMetadata(LLVMContext::MD_tbaa)).second)
+          Changed = true;
         update(Objects[Pl.Object].Pointers[Pl.Offset], Held);
+      }
       return;
     }
+    if (T->isAggregateType())
+      escapeValue(V);
     bool Integer = T->isIntegerTy();
     if (Ptr.Const && !Integer)
       ConstantWriters.insert(SI.getFunction());
     bool Plain = Integer && !mayCarryPointer(V);
     for (Place Pl : Ptr.Places) {
       Object &O = Objects[Pl.Object];
-      otherWrite(O, {Pl.Offset, Size});
+      otherWrite(O, {Pl.Offset, Size, SI.getMetadata(LLVMContext::MD_tbaa)});
       if (!Plain)
         holdsOther(O);
     }
+  }
+
+  /// ScalarEvolution handles loop counters. A merge outside a loop may be
+  /// unknown to it even when each incoming value has a nonnegative range.
+  bool indexMinimum(Value *V, Ranges &R, int64_t &Min,
+                    SmallPtrSetImpl<Value *> &Seen) {
+    if (!V->getType()->isIntegerTy() ||
+        V->getType()->getIntegerBitWidth() > 64 || !Seen.insert(V).second ||
+        Seen.size() > 32)
+      return false;
+    APInt Bound = R.SE.getSignedRangeMin(R.SE.getSCEV(V));
+    if (!Bound.isNegative()) {
+      Min = Bound.getSExtValue();
+      return true;
+    }
+    if (auto *Add = dyn_cast<BinaryOperator>(V)) {
+      if (Add->getOpcode() == Instruction::Add && Add->hasNoSignedWrap()) {
+        int64_t Left, Right;
+        SmallPtrSet<Value *, 8> Other(Seen.begin(), Seen.end());
+        if (indexMinimum(Add->getOperand(0), R, Left, Seen) &&
+            indexMinimum(Add->getOperand(1), R, Right, Other) &&
+            (__int128)Left + Right <= INT64_MAX) {
+          Min = Left + Right;
+          return true;
+        }
+      }
+    }
+    auto *Phi = dyn_cast<PHINode>(V);
+    if (!Phi)
+      return false;
+    Min = INT64_MAX;
+    for (Value *Incoming : Phi->incoming_values()) {
+      int64_t M;
+      SmallPtrSet<Value *, 8> Path(Seen.begin(), Seen.end());
+      if (!indexMinimum(Incoming, R, M, Path))
+        return false;
+      Min = std::min(Min, M);
+    }
+    return true;
   }
 
   void visitGEP(GetElementPtrInst &GEP) {
@@ -931,16 +1308,68 @@ private:
     PointsTo Result;
     Result.Const = Base.Const;
     Result.Unknown = Base.Unknown;
-    APInt Offset(DL.getIndexTypeSizeInBits(GEP.getType()), 0);
-    if (GEP.accumulateConstantOffset(DL, Offset)) {
-      for (Place Pl : Base.Places)
-        Result.Places.push_back({Pl.Object, Pl.Offset + Offset.getSExtValue()});
-      std::sort(Result.Places.begin(), Result.Places.end());
-    } else if (!Base.Places.empty()) {
-      // An offset that is not known reaches any slot of the allocation.
-      escape(Base);
-      Result.Unknown = true;
+    unsigned Width = DL.getIndexTypeSizeInBits(GEP.getType());
+    APInt Offset(Width, 0);
+    bool Known = Width <= 64 && GEP.accumulateConstantOffset(DL, Offset);
+    uint64_t Stride = 0;
+    int64_t Residue = Known ? Offset.getSExtValue() : 0;
+    __int128 Minimum = Residue;
+    if (!Known && Width <= 64 && !Base.Places.empty()) {
+#if LLVM_VERSION_MAJOR >= 20
+      SmallMapVector<Value *, APInt, 4> Variables;
+#else
+      MapVector<Value *, APInt> Variables;
+#endif
+      bool Collected = collectOffset(cast<GEPOperator>(&GEP), DL, Width,
+                                     Variables, Offset);
+      if (Collected) {
+        Residue = Offset.getSExtValue();
+        Minimum = Residue;
+        Known = GEP.isInBounds();
+        auto &R = IndexRanges[GEP.getFunction()];
+        if (!R)
+          R = std::make_unique<Ranges>(*GEP.getFunction(),
+                                      GetTLI(*GEP.getFunction()));
+        for (auto &Variable : Variables) {
+          int64_t Min;
+          int64_t Scale = Variable.second.getSExtValue();
+          uint64_t Magnitude = Scale < 0 ? -uint64_t(Scale) : uint64_t(Scale);
+          Stride = std::gcd(Stride, Magnitude);
+          SmallPtrSet<Value *, 8> Seen;
+          if (Scale <= 0 || !indexMinimum(Variable.first, *R, Min, Seen)) {
+            Known = false;
+          } else {
+            Minimum += (__int128)Scale * Min;
+          }
+        }
+      } else {
+        Stride = 1;
+      }
     }
+    for (Place Pl : Base.Places) {
+      uint64_t Step = std::gcd(Pl.Offset.Stride, Stride);
+      if (Known && Minimum >= INT64_MIN && Minimum <= INT64_MAX &&
+          !Pl.Offset.Unbounded) {
+        __int128 First = (__int128)Pl.Offset.First + Minimum;
+        if (First >= INT64_MIN && First <= INT64_MAX) {
+          Result.Places.push_back({Pl.Object, {(int64_t)First, Step}});
+          continue;
+        }
+      }
+      // A GEP stays based on its allocation even without inbounds. Its
+      // accesses remain visible; possible wrap only broadens their offsets.
+      if (Width <= 64)
+        Result.Places.push_back(
+            {Pl.Object,
+             Location::any(uint64_t(Pl.Offset.First) +
+                               uint64_t(Known ? (int64_t)Minimum : Residue),
+                           Step)});
+      else {
+        escape(Pl.Object);
+        Result.Unknown = true;
+      }
+    }
+    std::sort(Result.Places.begin(), Result.Places.end());
     update(Values[&GEP], Result);
   }
 
@@ -952,6 +1381,18 @@ private:
     uint64_t Length = UnknownLength;
     if (auto *C = dyn_cast<ConstantInt>(MT.getLength()))
       Length = C->getZExtValue();
+    for (Place Pl : Source.Places)
+      if (Pl.Offset.Stride) {
+        escape(Source);
+        escape(Target);
+        return;
+      }
+    for (Place Pl : Target.Places)
+      if (Pl.Offset.Stride) {
+        escape(Source);
+        escape(Target);
+        return;
+      }
     if (Target.Const)
       ConstantWriters.insert(MT.getFunction());
     bool SeenTarget =
@@ -1079,6 +1520,8 @@ private:
     reach(*Callee);
     for (Argument &Arg : Callee->args())
       pass(CB.getArgOperand(Arg.getArgNo()), Arg);
+    if (CB.getType()->isAggregateType())
+      copyAggregate(Callee, &CB);
     if (CB.getType()->isPointerTy()) {
       PointsTo From = Returns[Callee];
       update(Values[&CB], From);
@@ -1094,7 +1537,18 @@ private:
                        O.OtherWrites.size() + O.ConstCopies.size() +
                        O.OtherReads.size() + O.CopiesOut.size() +
                        O.CopiedFrom.size() + O.CopiedOver.size();
-      if (!O.Escaped && Records > MaxAccesses)
+      bool Strided = false;
+      for (const auto &Field : O.Pointers)
+        Strided |= Field.first.Stride != 0;
+      for (const auto &Read : O.PointerReads)
+        Strided |= Read.Stride != 0;
+      for (const auto &R : O.OtherWrites)
+        Strided |= R.Offset.Stride != 0;
+      for (const auto &R : O.OtherReads)
+        Strided |= R.Offset.Stride != 0;
+      if (!O.Escaped &&
+          (Records > MaxAccesses ||
+           (Strided && (!O.CopiesOut.empty() || !O.CopiedOver.empty()))))
         escape(Index);
     }
   }
@@ -1134,17 +1588,18 @@ private:
               {{C.Target, C.TargetOffset + (Field.first - C.SourceOffset)},
                Held});
         }
-        int64_t End = C.SourceOffset + (int64_t)C.Length;
+        int64_t End = C.SourceOffset.First + (int64_t)C.Length;
         auto Carry = [&](const std::set<Range> &From, bool Const) {
           for (const Range &R : From) {
             if (!R.overlaps(C.SourceOffset, C.Length))
               continue;
-            int64_t Low = std::max(R.Offset, C.SourceOffset);
-            int64_t High = R.Size == UnknownLength
-                               ? End
-                               : std::min(R.Offset + (int64_t)R.Size, End);
+            int64_t Low = std::max(R.Offset.First, C.SourceOffset.First);
+            int64_t High =
+                R.Size == UnknownLength
+                    ? End
+                    : std::min(R.Offset.First + (int64_t)R.Size, End);
             Ranges.push_back({C.Target,
-                              {C.TargetOffset + (Low - C.SourceOffset),
+                              {C.TargetOffset + (Low - C.SourceOffset.First),
                                (uint64_t)(High - Low)},
                               Const});
           }
@@ -1152,9 +1607,12 @@ private:
         Carry(O.OtherWrites, false);
         Carry(O.ConstCopies, true);
       }
-      for (auto &Move : Moves)
-        update(Objects[Move.first.Object].Pointers[Move.first.Offset],
-               Move.second);
+      for (auto &Move : Moves) {
+        Object &Target = Objects[Move.first.Object];
+        if (Target.PointerTags[Move.first.Offset].insert(nullptr).second)
+          Changed = true;
+        update(Target.Pointers[Move.first.Offset], Move.second);
+      }
       for (const Carried &R : Ranges) {
         if (R.Const)
           constCopy(Objects[R.Target], R.Bytes);
@@ -1180,7 +1638,7 @@ private:
 
   /// Whether the bytes of the pointer at \p Offset of \p O were copied in
   /// whole from data of a constant argument.
-  bool constCopied(const Object &O, int64_t Offset) {
+  bool constCopied(const Object &O, Location Offset) {
     for (const Range &R : O.ConstCopies)
       if (R.covers(Offset, DL.getPointerSize()))
         return true;
@@ -1189,8 +1647,8 @@ private:
 
   /// Whether every pointer read back from the \p Length bytes at \p Offset
   /// of object \p Index, there or from a copy of them, reads a proven slot.
-  bool readsProven(unsigned Index, int64_t Offset, uint64_t Length,
-                   std::set<std::tuple<unsigned, int64_t, uint64_t>> &Seen) {
+  bool readsProven(unsigned Index, Location Offset, uint64_t Length,
+                   std::set<std::tuple<unsigned, Location, uint64_t>> &Seen) {
     const Object &O = Objects[Index];
     if (O.Escaped)
       return false;
@@ -1199,7 +1657,7 @@ private:
     if (!Seen.insert({Index, Offset, Length}).second)
       return true;
     unsigned PointerSize = DL.getPointerSize();
-    for (int64_t Read : O.PointerReads)
+    for (Location Read : O.PointerReads)
       if (Range{Read, PointerSize}.overlaps(Offset, Length)) {
         auto Found = Proven.find({Index, Read});
         if (Found == Proven.end() || !Found->second)
@@ -1208,11 +1666,11 @@ private:
     for (const Copy &C : O.CopiesOut) {
       if (!Range{C.SourceOffset, C.Length}.overlaps(Offset, Length))
         continue;
-      int64_t Low = std::max(C.SourceOffset, Offset);
-      int64_t High = C.SourceOffset + (int64_t)C.Length;
+      int64_t Low = std::max(C.SourceOffset.First, Offset.First);
+      int64_t High = C.SourceOffset.First + (int64_t)C.Length;
       if (Length != UnknownLength)
-        High = std::min(High, Offset + (int64_t)Length);
-      if (!readsProven(C.Target, C.TargetOffset + (Low - C.SourceOffset),
+        High = std::min(High, Offset.First + (int64_t)Length);
+      if (!readsProven(C.Target, C.TargetOffset + (Low - C.SourceOffset.First),
                        (uint64_t)(High - Low), Seen))
         return false;
     }
@@ -1222,28 +1680,34 @@ private:
   /// Whether the pointer at \p Offset of \p O is only ever read and written
   /// as that pointer. With \p ConstCopied, bytes copied in from data of a
   /// constant argument may hold it, if they hold it whole.
-  bool wholeField(const Object &O, int64_t Offset, bool ConstCopied = false) {
+  bool wholeField(const Object &O, Location Offset, bool ConstCopied = false) {
     unsigned PointerSize = DL.getPointerSize();
+    if (Offset.Stride &&
+        (Offset.Stride < PointerSize || !O.CopiesOut.empty() ||
+         !O.CopiedOver.empty()))
+      return false;
     for (const Range &R : O.OtherWrites)
-      if (R.overlaps(Offset, PointerSize))
+      if (R.overlaps(Offset, PointerSize) && mayAlias(O, Offset, R.Tag))
         return false;
     for (const Range &R : O.ConstCopies)
       if (R.overlaps(Offset, PointerSize) &&
           !(ConstCopied && R.covers(Offset, PointerSize)))
         return false;
     for (const Range &R : O.OtherReads)
-      if (R.overlaps(Offset, PointerSize))
+      if (R.overlaps(Offset, PointerSize) && mayAlias(O, Offset, R.Tag))
         return false;
     for (auto &Field : O.Pointers)
-      if (Field.first != Offset &&
-          Range{Field.first, PointerSize}.overlaps(Offset, PointerSize))
+      if (Range{Field.first, PointerSize}.overlaps(Offset, PointerSize) &&
+          mayAlias(O, Offset, Field.first) &&
+          !Range{Field.first, PointerSize}.aligned(Offset))
         return false;
-    for (int64_t Read : O.PointerReads)
-      if (Read != Offset &&
-          Range{Read, PointerSize}.overlaps(Offset, PointerSize))
+    for (Location Read : O.PointerReads)
+      if (Range{Read, PointerSize}.overlaps(Offset, PointerSize) &&
+          mayAlias(O, Offset, Read) &&
+          !Range{Read, PointerSize}.aligned(Offset))
         return false;
     // A copy must take or replace the pointer as a whole.
-    auto Splits = [&](int64_t Start, uint64_t Length) {
+    auto Splits = [&](Location Start, uint64_t Length) {
       bool Covers =
           Start <= Offset && Offset + PointerSize <= Start + (int64_t)Length;
       return !Covers && Range{Start, Length}.overlaps(Offset, PointerSize);
@@ -1264,23 +1728,29 @@ private:
     for (unsigned Index = 0; Index < Objects.size(); ++Index) {
       Object &O = Objects[Index];
       O.Constant = !O.Escaped && !O.HoldsOther;
-      for (auto &Field : O.Pointers)
-        Proven[{Index, Field.first}] = !O.Escaped && !Field.second.Unknown &&
-                                       !Field.second.Overflowed &&
-                                       wholeField(O, Field.first);
+      for (const auto &Field : O.Pointers)
+        Proven[{Index, Field.first}] = false;
+      for (Location Read : O.PointerReads)
+        Proven[{Index, Read}] = false;
     }
-    // A pointer read back from bytes copied in whole from data of a constant
-    // argument is constant data as well. No store puts it there, so the copy
-    // is what is marked (provenCopy).
     std::vector<Place> ConstFields;
-    for (unsigned Index = 0; Index < Objects.size(); ++Index) {
-      Object &O = Objects[Index];
-      for (int64_t Read : O.PointerReads)
-        if (!O.Pointers.count(Read) && constCopied(O, Read)) {
-          ConstFields.push_back({Index, Read});
-          Proven[{Index, Read}] =
-              !O.Escaped && wholeField(O, Read, /*ConstCopied*/ true);
-        }
+    for (auto &Slot : Proven) {
+      Place Pl = Slot.first;
+      Object &O = Objects[Pl.Object];
+      PointsTo Held;
+      contents(Pl, Held);
+      bool Copied = constCopied(O, Pl.Offset);
+      // A slot that no seen pointer store or copy of constant bytes reaches
+      // holds whatever the allocation started with, which is not known.
+      bool Written = Copied;
+      for (const auto &Field : O.Pointers)
+        Written |= Range{Field.first, PointerSize}.overlaps(Pl.Offset,
+                                                            PointerSize) &&
+                   mayAlias(O, Pl.Offset, Field.first);
+      Slot.second = Written && !O.Escaped && !Held.Unknown &&
+                    !Held.Overflowed && wholeField(O, Pl.Offset, Copied);
+      if (Copied)
+        ConstFields.push_back(Pl);
     }
     // A load is marked only if every slot it may read is proven, and a slot
     // whose store asks for no derivative pointer must not be read by a load
@@ -1313,20 +1783,22 @@ private:
         }
         if (All)
           continue;
-        for (Place Pl : Read->Places) {
-          auto Found = Proven.find(Pl);
-          if (Found != Proven.end() && Found->second) {
-            Found->second = false;
-            Shrunk = true;
-          }
-        }
+        for (Place Pl : Read->Places)
+          for (auto &Slot : Proven)
+            if (Slot.first.Object == Pl.Object && Slot.second &&
+                mayAlias(Objects[Pl.Object], Pl.Offset, Slot.first.Offset) &&
+                Range{Pl.Offset, PointerSize}.overlaps(Slot.first.Offset,
+                                                       PointerSize)) {
+              Slot.second = false;
+              Shrunk = true;
+            }
       }
       // A copy of such a pointer is read through the copy.
       for (Place Field : ConstFields) {
         bool &Holds = Proven[Field];
         if (!Holds)
           continue;
-        std::set<std::tuple<unsigned, int64_t, uint64_t>> Seen;
+        std::set<std::tuple<unsigned, Location, uint64_t>> Seen;
         for (const Copy &C : Objects[Field.Object].CopiesOut)
           if (Holds && Range{C.SourceOffset, C.Length}.covers(Field.Offset,
                                                               PointerSize) &&
@@ -1339,22 +1811,21 @@ private:
       }
       for (unsigned Index = 0; Index < Objects.size(); ++Index) {
         Object &O = Objects[Index];
-        for (auto &Field : O.Pointers) {
-          bool &Holds = Proven[{Index, Field.first}];
-          if (!Holds)
+        for (auto &Slot : Proven) {
+          if (Slot.first.Object != Index || !Slot.second)
             continue;
+          bool &Holds = Slot.second;
+          Location Offset = Slot.first.Offset;
+          PointsTo Contents;
+          contents(Slot.first, Contents);
           bool Still = true;
-          // A pointer to an allocation is constant data only if the
-          // allocation never holds anything active.
-          for (Place Held : Field.second.Places)
+          for (Place Held : Contents.Places)
             Still &= Objects[Held.Object].Constant;
-          // A copy of the slot is read through the copy.
           for (const Copy &C : O.CopiesOut) {
-            if (Field.first < C.SourceOffset ||
-                Field.first + PointerSize > C.SourceOffset + (int64_t)C.Length)
+            if (!Range{C.SourceOffset, C.Length}.covers(Offset, PointerSize))
               continue;
             auto Copied = Proven.find(
-                {C.Target, C.TargetOffset + (Field.first - C.SourceOffset)});
+                {C.Target, C.TargetOffset + (Offset - C.SourceOffset)});
             Still &= Copied != Proven.end() && Copied->second;
           }
           if (!Still) {
@@ -1365,8 +1836,9 @@ private:
         if (!O.Constant)
           continue;
         bool Still = true;
-        for (auto &Field : O.Pointers)
-          Still &= Proven[{Index, Field.first}];
+        for (const auto &Slot : Proven)
+          if (Slot.first.Object == Index)
+            Still &= Slot.second;
         for (unsigned Source : O.CopiedFrom)
           Still &= Objects[Source].Constant;
         if (!Still) {
