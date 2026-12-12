@@ -391,6 +391,9 @@ class ConstantPlaceAnalysis {
   /// it.
   SmallPtrSet<const Function *, 4> ConstantWriters;
 
+  // A fixed-size transfer at a variable index reads and writes corresponding
+  // pointer-sized slots. Both ends must agree on whether a shadow is needed.
+  std::set<std::pair<Place, Place>> IndexedCopies;
   std::map<Place, bool> Proven;
 
 public:
@@ -494,11 +497,9 @@ public:
     const PointsTo &P = get(Ptr);
     if (!P.onlyPlaces() || P.Overflowed)
       return false;
-    for (Place Pl : P.Places) {
-      auto Found = Proven.find(Pl);
-      if (Found == Proven.end() || !Found->second)
+    for (Place Pl : P.Places)
+      if (!proven(Pl))
         return false;
-    }
     return true;
   }
 
@@ -920,7 +921,6 @@ private:
       Changed = true;
   }
 
-  /// What a pointer loaded from \p Pl may refer to.
   bool tagsMayAlias(const MDNode *A, const MDNode *B) {
     if (!A || !B)
       return true;
@@ -978,7 +978,9 @@ private:
     return false;
   }
 
-  void contents(Place Pl, PointsTo &Result) {
+  /// What a pointer loaded from \p Pl may refer to. Return whether a
+  /// pointer store reaches it, including a store of null (no pointees).
+  bool contents(Place Pl, PointsTo &Result) {
     Object &O = Objects[Pl.Object];
     unsigned PointerSize = DL.getPointerSize();
     if (O.Escaped) {
@@ -1004,12 +1006,15 @@ private:
           break;
         }
     }
+    bool Written = false;
     for (const auto &Field : O.Pointers)
       if (Range{Field.first, PointerSize}.overlaps(Pl.Offset, PointerSize) &&
           mayAlias(O, Pl.Offset, Field.first)) {
         PointsTo Held = Field.second;
         join(Result, Held);
+        Written = true;
       }
+    return Written;
   }
 
   /// The pointers in \p Length bytes at \p Pl leave what the analysis
@@ -1373,6 +1378,69 @@ private:
     update(Values[&GEP], Result);
   }
 
+  /// Copy a record at a run-time index, e.g. a view passed by value.
+  /// Unlike a copy at two fixed offsets, subtracting the base of either
+  /// range from a possibly overlapping field would lose its stride. Instead
+  /// follow a bounded number of pointer-sized pieces from both bases. This
+  /// does not assume the pieces hold pointers: contents and wholeField still
+  /// check all overlapping writes and reads, including partial ones.
+  void visitIndexedTransfer(MemTransferInst &MT, const PointsTo &Source,
+                            const PointsTo &Target, uint64_t Length) {
+    unsigned Size = DL.getPointerSize();
+    if (Length % Size || Length / Size > MaxAccesses || Source.Const ||
+        Source.Unknown || Target.Const || Target.Unknown) {
+      escape(Source);
+      escape(Target);
+      return;
+    }
+    if (!Source.onlyPlaces() || !Target.onlyPlaces())
+      return;
+
+    // As with explicit loads and stores, a tag may disambiguate the field
+    // from a header before the array even when the index has no lower bound.
+    // Never use a tag for just part of the bytes, or for padding.
+    SmallVector<const MDNode *, 8> Tags(Length / Size, nullptr);
+    if (MDNode *Fields = MT.getMetadata(LLVMContext::MD_tbaa_struct)) {
+      for (unsigned I = 0; I + 2 < Fields->getNumOperands(); I += 3) {
+        auto *At =
+            mdconst::dyn_extract_or_null<ConstantInt>(Fields->getOperand(I));
+        auto *Len =
+            mdconst::dyn_extract_or_null<ConstantInt>(Fields->getOperand(I + 1));
+        if (At && At->getLimitedValue() < Length &&
+            At->getZExtValue() % Size == 0 && Len && Len->equalsInt(Size))
+          Tags[At->getZExtValue() / Size] =
+              dyn_cast_or_null<MDNode>(Fields->getOperand(I + 2));
+      }
+    }
+    for (uint64_t At = 0; At < Length; At += Size) {
+      const MDNode *Tag = Tags[At / Size];
+      for (Place From : Source.Places) {
+        From.Offset = From.Offset + At;
+        Object &O = Objects[From.Object];
+        O.PointerReads.insert(From.Offset);
+        if (O.PointerTags[From.Offset].insert(Tag).second)
+          Changed = true;
+        PointsTo Held;
+        bool Written = contents(From, Held);
+        for (Place To : Target.Places) {
+          To.Offset = To.Offset + At;
+          Object &Dest = Objects[To.Object];
+          Dest.CopiedFrom.insert(From.Object);
+          if (Dest.PointerTags[To.Offset].insert(Tag).second)
+            Changed = true;
+          // A cycle of copies is not evidence that a pointer was stored.
+          // Still propagate unknown bytes and copies of constant data.
+          if (Written || Held.Unknown || Held.Const) {
+            auto Slot = Dest.Pointers.try_emplace(To.Offset);
+            Changed |= Slot.second;
+            update(Slot.first->second, Held);
+          }
+          IndexedCopies.insert({From, To});
+        }
+      }
+    }
+  }
+
   void visitTransfer(MemTransferInst &MT) {
     if (MT.isVolatile())
       return unknownUse(MT);
@@ -1382,17 +1450,11 @@ private:
     if (auto *C = dyn_cast<ConstantInt>(MT.getLength()))
       Length = C->getZExtValue();
     for (Place Pl : Source.Places)
-      if (Pl.Offset.Stride) {
-        escape(Source);
-        escape(Target);
-        return;
-      }
+      if (Pl.Offset.Stride)
+        return visitIndexedTransfer(MT, Source, Target, Length);
     for (Place Pl : Target.Places)
-      if (Pl.Offset.Stride) {
-        escape(Source);
-        escape(Target);
-        return;
-      }
+      if (Pl.Offset.Stride)
+        return visitIndexedTransfer(MT, Source, Target, Length);
     if (Target.Const)
       ConstantWriters.insert(MT.getFunction());
     bool SeenTarget =
@@ -1721,6 +1783,26 @@ private:
     return true;
   }
 
+  bool proven(Place Pl) const {
+    auto Found = Proven.find(Pl);
+    return Found != Proven.end() && Found->second;
+  }
+
+  /// Invalidate only the overlapping slots in this allocation.
+  bool discardAliases(Place Pl) {
+    unsigned Size = DL.getPointerSize();
+    bool Shrunk = false;
+    auto It = Proven.lower_bound({Pl.Object, Location(INT64_MIN)});
+    for (; It != Proven.end() && It->first.Object == Pl.Object; ++It)
+      if (It->second &&
+          Range{Pl.Offset, Size}.overlaps(It->first.Offset, Size) &&
+          mayAlias(Objects[Pl.Object], Pl.Offset, It->first.Offset)) {
+        It->second = false;
+        Shrunk = true;
+      }
+    return Shrunk;
+  }
+
   /// The largest set of slots and allocations that hold constant data given
   /// that the others in the set do.
   void prove() {
@@ -1738,16 +1820,11 @@ private:
       Place Pl = Slot.first;
       Object &O = Objects[Pl.Object];
       PointsTo Held;
-      contents(Pl, Held);
+      bool Written = contents(Pl, Held);
       bool Copied = constCopied(O, Pl.Offset);
       // A slot that no seen pointer store or copy of constant bytes reaches
       // holds whatever the allocation started with, which is not known.
-      bool Written = Copied;
-      for (const auto &Field : O.Pointers)
-        Written |= Range{Field.first, PointerSize}.overlaps(Pl.Offset,
-                                                            PointerSize) &&
-                   mayAlias(O, Pl.Offset, Field.first);
-      Slot.second = Written && !O.Escaped && !Held.Unknown &&
+      Slot.second = (Written || Copied) && !O.Escaped && !Held.Unknown &&
                     !Held.Overflowed && wholeField(O, Pl.Offset, Copied);
       if (Copied)
         ConstFields.push_back(Pl);
@@ -1777,22 +1854,20 @@ private:
       bool Shrunk = false;
       for (const PointsTo *Read : Reads) {
         bool All = !Read->Const && !Read->Unknown && !Read->Overflowed;
-        for (Place Pl : Read->Places) {
-          auto Found = Proven.find(Pl);
-          All &= Found != Proven.end() && Found->second;
-        }
-        if (All)
-          continue;
         for (Place Pl : Read->Places)
-          for (auto &Slot : Proven)
-            if (Slot.first.Object == Pl.Object && Slot.second &&
-                mayAlias(Objects[Pl.Object], Pl.Offset, Slot.first.Offset) &&
-                Range{Pl.Offset, PointerSize}.overlaps(Slot.first.Offset,
-                                                       PointerSize)) {
-              Slot.second = false;
-              Shrunk = true;
-            }
+          All &= proven(Pl);
+        if (!All)
+          for (Place Pl : Read->Places)
+            Shrunk |= discardAliases(Pl);
       }
+      // A transfer can copy an unproven slot to a proven one or vice
+      // versa. As for a load with several possible sources, drop every
+      // overlapping slot that the same transfer may access.
+      for (const auto &Edge : IndexedCopies)
+        if (!proven(Edge.first) || !proven(Edge.second)) {
+          Shrunk |= discardAliases(Edge.first);
+          Shrunk |= discardAliases(Edge.second);
+        }
       // A copy of such a pointer is read through the copy.
       for (Place Field : ConstFields) {
         bool &Holds = Proven[Field];
