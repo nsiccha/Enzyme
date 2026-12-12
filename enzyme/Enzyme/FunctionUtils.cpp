@@ -4139,7 +4139,9 @@ static bool cannotWriteWhatLoads(StoreInst *SI, Instruction *before,
   if (!LI || !SI->getMetadata(LLVMContext::MD_tbaa) ||
       !LI->getMetadata(LLVMContext::MD_tbaa))
     return false;
-#if LLVM_VERSION_MAJOR >= 20
+#if LLVM_VERSION_MAJOR >= 24
+  TypeBasedAAResult TBAA(SI->getContext(), /*UsingTypeSanitizer*/ false);
+#elif LLVM_VERSION_MAJOR >= 20
   TypeBasedAAResult TBAA(/*UsingTypeSanitizer*/ false);
 #else
   TypeBasedAAResult TBAA;

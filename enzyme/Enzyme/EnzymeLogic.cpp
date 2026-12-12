@@ -2100,7 +2100,9 @@ struct CacheAnalysis {
   /// an access with tag read, through ptr, reads. TBAA compares only the
   /// tags, not ptr.
   bool tbaaTagsMayAlias(const MDNode *read, const MDNode *write, Value *ptr) {
-#if LLVM_VERSION_MAJOR >= 20
+#if LLVM_VERSION_MAJOR >= 24
+    TypeBasedAAResult TBAA(ptr->getContext(), /*UsingTypeSanitizer*/ false);
+#elif LLVM_VERSION_MAJOR >= 20
     TypeBasedAAResult TBAA(/*UsingTypeSanitizer*/ false);
 #else
     TypeBasedAAResult TBAA;

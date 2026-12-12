@@ -715,8 +715,7 @@ public:
   // tape, and Julia's GC verifier forbids converting a loaded pointer to an
   // integer or to another address space, but not the reverse.
   llvm::Type *derivedShadowLaneAddressType(llvm::Type *shadowTy) {
-    return llvm::PointerType::get(llvm::Type::getInt8Ty(shadowTy->getContext()),
-                                  0);
+    return getInt8PtrTy(shadowTy->getContext());
   }
 
   llvm::Type *derivedShadowAddressType(llvm::Type *shadowTy) {
@@ -733,7 +732,7 @@ public:
     llvm::Value *src = gutils->invertPointerM(I.getOperand(0), B);
     auto rule = [&](llvm::Value *p) -> llvm::Value * {
       auto AS = llvm::cast<llvm::PointerType>(p->getType())->getAddressSpace();
-      auto ip = B.CreatePointerCast(p, llvm::PointerType::get(laneTy, AS));
+      auto ip = B.CreatePointerCast(p, getPointerType(laneTy, AS));
       return B.CreateLoad(laneTy, ip, I.getName() + "'ipa");
     };
     return applyChainRule(laneTy, B, rule, src);
@@ -750,8 +749,8 @@ public:
     auto ptrTy = gutils->getWidth() > 1
                      ? llvm::cast<llvm::ArrayType>(shadowTy)->getElementType()
                      : shadowTy;
-    auto i8p = llvm::PointerType::get(
-        llvm::Type::getInt8Ty(ptrTy->getContext()),
+    auto i8p = getInt8PtrTy(
+        ptrTy->getContext(),
         llvm::cast<llvm::PointerType>(ptrTy)->getAddressSpace());
     auto rule = [&](llvm::Value *a) -> llvm::Value * {
       return B.CreatePointerCast(B.CreateAddrSpaceCast(a, i8p), ptrTy);
