@@ -270,8 +270,6 @@ entry:
 ; CHECK-NEXT: %[[i8:[0-9]+]] = load double, ptr %[[i7]], align 8, !invariant.group !{{[0-9]+}}, !enzyme_type !{{[0-9]+}}
 ; CHECK-NEXT: %[[i9:[0-9]+]] = fmul fast double %[[i6]], %[[i8]]
 ; CHECK-NEXT: %[[i10]] = fadd fast double %"yk'de.0", %[[i9]]
-; CHECK-NEXT: %yk_gep_unwrap = getelementptr inbounds double, ptr %y, i64 %"iv'ac.0"
-; CHECK-NEXT: %yk_unwrap = load double, ptr %yk_gep_unwrap, align 8, !alias.scope !{{[0-9]+}}, !noalias !{{[0-9]+}}, !invariant.group !{{[0-9]+}}
 ; CHECK-NEXT: %[[i11:[0-9]+]] = fmul fast double %[[i6]], %yk_unwrap
 ; CHECK-NEXT: %idx_unwrap = mul nuw nsw i64 %"iv1'ac.0", 2
 ; CHECK-NEXT: %"x_gep'ipg_unwrap" = getelementptr inbounds double, ptr %"x'", i64 %idx_unwrap
@@ -285,6 +283,8 @@ entry:
 ; CHECK-NEXT: br label %invertloop2
 ; CHECK: invertcleanup: ; preds = %exit, %incinvertloop1
 ; CHECK-NEXT: %"iv'ac.0" = phi i64 [ 3, %exit ], [ %[[i5]], %incinvertloop1 ]
+; CHECK-NEXT: %yk_gep_unwrap = getelementptr inbounds double, ptr %y, i64 %"iv'ac.0"
+; CHECK-NEXT: %yk_unwrap = load double, ptr %yk_gep_unwrap, align 8, !alias.scope !{{[0-9]+}}, !noalias !{{[0-9]+}}, !invariant.group !{{[0-9]+}}
 ; CHECK-NEXT: br label %invertloop2
 ; CHECK-NEXT: }
 
@@ -375,8 +375,6 @@ entry:
 ; CHECK-NEXT: %[[i8:[0-9]+]] = load double, ptr %[[i7]], align 8, !invariant.group !{{[0-9]+}}, !enzyme_type !{{[0-9]+}}
 ; CHECK-NEXT: %[[i9:[0-9]+]] = fmul fast double %[[i6]], %[[i8]]
 ; CHECK-NEXT: %[[i10]] = fadd fast double %"yk'de.0", %[[i9]]
-; CHECK-NEXT: %yk_gep_unwrap = getelementptr inbounds double, ptr %y, i64 %"iv'ac.0"
-; CHECK-NEXT: %yk_unwrap = load double, ptr %yk_gep_unwrap, align 8, !alias.scope !{{[0-9]+}}, !noalias !{{[0-9]+}}, !invariant.group !{{[0-9]+}}
 ; CHECK-NEXT: %[[i11:[0-9]+]] = fmul fast double %[[i6]], %yk_unwrap
 ; CHECK-NEXT: %idx_unwrap = mul nsw i64 %"iv1'ac.0", %stride
 ; CHECK-NEXT: %"x_gep'ipg_unwrap" = getelementptr inbounds double, ptr %"x'", i64 %idx_unwrap
@@ -390,6 +388,8 @@ entry:
 ; CHECK-NEXT: br label %invertloop2
 ; CHECK: invertcleanup: ; preds = %exit, %incinvertloop1
 ; CHECK-NEXT: %"iv'ac.0" = phi i64 [ 3, %exit ], [ %[[i5]], %incinvertloop1 ]
+; CHECK-NEXT: %yk_gep_unwrap = getelementptr inbounds double, ptr %y, i64 %"iv'ac.0"
+; CHECK-NEXT: %yk_unwrap = load double, ptr %yk_gep_unwrap, align 8, !alias.scope !{{[0-9]+}}, !noalias !{{[0-9]+}}, !invariant.group !{{[0-9]+}}
 ; CHECK-NEXT: br label %invertloop2
 ; CHECK-NEXT: }
 
@@ -461,8 +461,6 @@ entry:
 ; CHECK-NEXT: %[[i8:[0-9]+]] = load double, ptr %[[i7]], align 8, !invariant.group !{{[0-9]+}}, !enzyme_type !{{[0-9]+}}
 ; CHECK-NEXT: %[[i9:[0-9]+]] = fmul fast double %[[i6]], %[[i8]]
 ; CHECK-NEXT: %[[i10]] = fadd fast double %"yk'de.0", %[[i9]]
-; CHECK-NEXT: %yk_gep_unwrap = getelementptr inbounds double, ptr %y, i64 %"iv'ac.0"
-; CHECK-NEXT: %yk_unwrap = load double, ptr %yk_gep_unwrap, align 8, !alias.scope !{{[0-9]+}}, !noalias !{{[0-9]+}}, !invariant.group !{{[0-9]+}}
 ; CHECK-NEXT: %[[i11:[0-9]+]] = fmul fast double %[[i6]], %yk_unwrap
 ; CHECK-NEXT: %idx_unwrap = sub nsw i64 3, %"iv1'ac.0"
 ; CHECK-NEXT: %"x_gep'ipg_unwrap" = getelementptr inbounds double, ptr %"x'", i64 %idx_unwrap
@@ -476,6 +474,8 @@ entry:
 ; CHECK-NEXT: br label %invertloop2
 ; CHECK: invertcleanup: ; preds = %exit, %incinvertloop1
 ; CHECK-NEXT: %"iv'ac.0" = phi i64 [ 3, %exit ], [ %[[i5]], %incinvertloop1 ]
+; CHECK-NEXT: %yk_gep_unwrap = getelementptr inbounds double, ptr %y, i64 %"iv'ac.0"
+; CHECK-NEXT: %yk_unwrap = load double, ptr %yk_gep_unwrap, align 8, !alias.scope !{{[0-9]+}}, !noalias !{{[0-9]+}}, !invariant.group !{{[0-9]+}}
 ; CHECK-NEXT: br label %invertloop2
 ; CHECK-NEXT: }
 
@@ -551,8 +551,6 @@ entry:
 ; CHECK-NEXT: %[[i12:[0-9]+]] = load double, ptr %[[i11]], align 8, !invariant.group !{{[0-9]+}}, !enzyme_type !{{[0-9]+}}
 ; CHECK-NEXT: %[[i13:[0-9]+]] = fmul fast double %[[i8]], %[[i12]]
 ; CHECK-NEXT: %[[i14]] = fadd fast double %"yk'de.0", %[[i13]]
-; CHECK-NEXT: %yk_gep_unwrap = getelementptr inbounds double, ptr %y, i64 %"iv'ac.0"
-; CHECK-NEXT: %yk_unwrap = load double, ptr %yk_gep_unwrap, align 8, !alias.scope !{{[0-9]+}}, !noalias !{{[0-9]+}}, !invariant.group !{{[0-9]+}}
 ; CHECK-NEXT: %[[i15:[0-9]+]] = fmul fast double %[[i8]], %yk_unwrap
 ; CHECK-NEXT: %idx_unwrap = mul nuw nsw i64 %"iv1'ac.0", %"iv'ac.0"
 ; CHECK-NEXT: %"x_gep'ipg_unwrap" = getelementptr inbounds double, ptr %"x'", i64 %idx_unwrap
@@ -566,6 +564,8 @@ entry:
 ; CHECK-NEXT: br label %invertloop2
 ; CHECK: invertcleanup: ; preds = %exit, %incinvertloop1
 ; CHECK-NEXT: %"iv'ac.0" = phi i64 [ 3, %exit ], [ %[[i7]], %incinvertloop1 ]
+; CHECK-NEXT: %yk_gep_unwrap = getelementptr inbounds double, ptr %y, i64 %"iv'ac.0"
+; CHECK-NEXT: %yk_unwrap = load double, ptr %yk_gep_unwrap, align 8, !alias.scope !{{[0-9]+}}, !noalias !{{[0-9]+}}, !invariant.group !{{[0-9]+}}
 ; CHECK-NEXT: br label %invertloop2
 ; CHECK-NEXT: }
 
@@ -645,8 +645,6 @@ entry:
 ; CHECK-NEXT: %[[i14:[0-9]+]] = load double, ptr %[[i13]], align 8, !invariant.group !{{[0-9]+}}, !enzyme_type !{{[0-9]+}}
 ; CHECK-NEXT: %[[i15:[0-9]+]] = fmul fast double %[[i10]], %[[i14]]
 ; CHECK-NEXT: %[[i16]] = fadd fast double %"yk'de.1", %[[i15]]
-; CHECK-NEXT: %yk_gep_unwrap = getelementptr inbounds double, ptr %y, i64 %"iv'ac.0"
-; CHECK-NEXT: %yk_unwrap = load double, ptr %yk_gep_unwrap, align 8, !alias.scope !{{[0-9]+}}, !noalias !{{[0-9]+}}, !invariant.group !{{[0-9]+}}
 ; CHECK-NEXT: %[[i17:[0-9]+]] = fmul fast double %[[i10]], %yk_unwrap
 ; CHECK-NEXT: %[[i18:[0-9]+]] = fadd fast double %"xj'de.1", %[[i17]]
 ; CHECK-NEXT: %idx_unwrap = mul nuw nsw i64 %"iv1'ac.0", 2
@@ -668,5 +666,7 @@ entry:
 ; CHECK-NEXT: %"xj'de.2" = phi double [ 0.000000e+00, %exit ], [ %"xj'de.0", %incinvertloop1 ]
 ; CHECK-NEXT: %"prod'de.2" = phi double [ 0.000000e+00, %exit ], [ %"prod'de.0", %incinvertloop1 ]
 ; CHECK-NEXT: %"iv'ac.0" = phi i64 [ 3, %exit ], [ %[[i6]], %incinvertloop1 ]
+; CHECK-NEXT: %yk_gep_unwrap = getelementptr inbounds double, ptr %y, i64 %"iv'ac.0"
+; CHECK-NEXT: %yk_unwrap = load double, ptr %yk_gep_unwrap, align 8, !alias.scope !{{[0-9]+}}, !noalias !{{[0-9]+}}, !invariant.group !{{[0-9]+}}
 ; CHECK-NEXT: br label %invertlatch
 ; CHECK-NEXT: }
