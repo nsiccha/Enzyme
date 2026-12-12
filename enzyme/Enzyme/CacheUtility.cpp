@@ -614,14 +614,8 @@ void CacheUtility::erase(Instruction *I) {
     packedForwardValues.erase(AI);
   }
   scopeMap.erase(I);
-  // The invariant groups of a cache are keyed by its address. Forget them with
-  // it: a later cache allocated at the same address would otherwise take this
-  // one's group, which depends on where the allocator puts it.
   ValueInvariantGroups.erase(I);
-  for (auto it = CachePointerInvariantGroups.lower_bound(
-           std::make_pair((Value *)I, std::numeric_limits<int>::min()));
-       it != CachePointerInvariantGroups.end() && it->first.first == I;)
-    it = CachePointerInvariantGroups.erase(it);
+  CachePointerInvariantGroups.erase(I);
   SE.eraseValueFromMap(I);
 
   if (!I->use_empty()) {
@@ -1886,8 +1880,7 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
                         : alloc;
     group->table = root;
     auto invariant = MDNode::getDistinct(alloc->getContext(), {});
-    CachePointerInvariantGroups[std::make_pair((Value *)root, buffers)] =
-        invariant;
+    CachePointerInvariantGroups[root][buffers] = invariant;
     if (allocateInternal) {
       if (shared) {
         group->width = entry.CreateAlloca(i64, nullptr, name + "_groupwidth");
