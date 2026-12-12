@@ -1,5 +1,5 @@
 ; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefixes=PACKED,CHECK
-; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-pack-dynamic-caches=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefixes=CHUNKS,CHECK
+; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -mtriple=nvptx64-nvidia-cuda -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefixes=CHUNKS,CHECK
 
 ; In split mode the augmented pass allocates the cache of %v and the reverse or
 ; forward split pass indexes it, so they must lay it out the same way. In @f
@@ -97,32 +97,40 @@ exit:
 ; PACKED-NEXT: [[START]] = ptrtoint ptr [[RAW]] to i64
 ; PACKED-NEXT: [[BASE]] = load ptr, ptr [[TABLE]],
 
-; The cache of %v holds one allocation per outer iteration.
+; NVPTX uses an allocation per outer iteration. The inner bound is known
+; on entry, so the dynamic-trip-count setting would not disable packing
+; on the host. The augmented pass stores the newly allocated chunk in
+; the table and writes through it directly.
 ; CHUNKS-LABEL: define internal ptr @augmented_f(
 ; CHUNKS: outer:
 ; CHUNKS-NEXT: [[OUTER:%.+]] = phi i64
+; CHUNKS: [[SLOT:%.+]] = getelementptr inbounds ptr, ptr %{{.+}}, i64 [[OUTER]]{{$}}
+; CHUNKS: [[CHUNK:%.+]] = {{.*}}call {{.*}}ptr @malloc(
+; CHUNKS-NEXT: store ptr [[CHUNK]], ptr [[SLOT]],
 ; CHUNKS: inner:
 ; CHUNKS-NEXT: [[INNER:%.+]] = phi i64
-; CHUNKS: [[SLOT:%.+]] = getelementptr {{.+}}, ptr %{{.+}}, i64 [[OUTER]]{{$}}
-; CHUNKS-NEXT: [[CHUNK:%.+]] = load ptr, ptr [[SLOT]],
-; CHUNKS-NEXT: [[ELEMENT:%.+]] = getelementptr {{.+}}, ptr [[CHUNK]], i64 [[INNER]]{{$}}
+; CHUNKS: [[ELEMENT:%.+]] = getelementptr inbounds double, ptr [[CHUNK]], i64 [[INNER]]{{$}}
 ; CHUNKS-NEXT: store double %v, ptr [[ELEMENT]],
 
 ; CHUNKS-LABEL: define internal void @fwddiffef(
 ; CHUNKS: outer:
 ; CHUNKS-NEXT: [[OUTER:%.+]] = phi i64
+; CHUNKS: [[SLOT:%.+]] = getelementptr inbounds ptr, ptr %{{.+}}, i64 [[OUTER]]{{$}}
 ; CHUNKS: inner:
 ; CHUNKS-NEXT: [[INNER:%.+]] = phi i64
-; CHUNKS: [[SLOT:%.+]] = getelementptr {{.+}}, ptr %{{.+}}, i64 [[OUTER]]{{$}}
-; CHUNKS-NEXT: [[CHUNK:%.+]] = load ptr, ptr [[SLOT]],
-; CHUNKS-NEXT: [[ELEMENT:%.+]] = getelementptr {{.+}}, ptr [[CHUNK]], i64 [[INNER]]{{$}}
+; CHUNKS: [[CHUNK:%.+]] = load ptr, ptr [[SLOT]],
+; CHUNKS-NEXT: [[ELEMENT:%.+]] = getelementptr inbounds double, ptr [[CHUNK]], i64 [[INNER]]{{$}}
 ; CHUNKS-NEXT: %{{.+}} = load double, ptr [[ELEMENT]],
 
 ; CHUNKS-LABEL: define internal void @diffef(
 ; CHUNKS: invertinner:
-; CHUNKS: [[CHUNK:%.+]] = load ptr, ptr %{{.+}}
-; CHUNKS-NEXT: [[ELEMENT:%.+]] = getelementptr {{.+}}, ptr [[CHUNK]], i64 %{{.+}}
+; CHUNKS-NEXT: [[INNER:%.+]] = phi i64
+; CHUNKS: [[SLOT:%.+]] = getelementptr inbounds ptr, ptr %{{.+}}, i64 [[OUTER:%.+]]
+; CHUNKS-NEXT: [[CHUNK:%.+]] = load ptr, ptr [[SLOT]],
+; CHUNKS-NEXT: [[ELEMENT:%.+]] = getelementptr inbounds double, ptr [[CHUNK]], i64 [[INNER]]{{$}}
 ; CHUNKS-NEXT: %{{.+}} = load double, ptr [[ELEMENT]],
+; CHUNKS: invertouter.latch:
+; CHUNKS-NEXT: [[OUTER]] = phi i64
 
 ; Like @f, but computes %n in a loop that runs before the loop nest.
 define void @h(i1 %again) {
