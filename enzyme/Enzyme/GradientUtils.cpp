@@ -8522,7 +8522,7 @@ BasicBlock *GradientUtils::reverseLoopEntryForRecompute(
   // which still have the same values here. So the recomputation only reads
   // memory the primal read, and evaluates nothing the primal did not.
   SmallPtrSet<BasicBlock *, 8> exits;
-  getExitBlocks(L, exits);
+  getExitBlocks(L, exits, notForAnalysis);
   if (exits.size() != 1)
     return nullptr;
   BasicBlock *origExit = *exits.begin();
@@ -9875,13 +9875,13 @@ static bool safeToRecomputeOnAllPaths(Value *cond, BasicBlock *ctx,
 
 bool GradientUtils::branchByRecomputedPredicates(
     BasicBlock *ctx, IRBuilder<> &BuilderM,
-    const std::map<BasicBlock *,
-                   std::vector<std::pair</*pred*/ BasicBlock *,
-                                         /*successor*/ BasicBlock *>>>
+    const MapVector<BasicBlock *,
+                    std::vector<std::pair</*pred*/ BasicBlock *,
+                                          /*successor*/ BasicBlock *>>>
         &targetToPreds,
     const std::map<std::pair<BasicBlock *, BasicBlock *>,
                    std::set<BasicBlock *>> &done,
-    const std::map<BasicBlock *, PHINode *> *replacePHIs) {
+    const MapVector<BasicBlock *, PHINode *> *replacePHIs) {
   if (!EnzymeRecomputeBranchPredicates)
     return false;
   // Outside a loop the cache is a single slot, which later passes fold into
