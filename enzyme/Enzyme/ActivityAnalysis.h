@@ -27,6 +27,7 @@
 #ifndef ENZYME_ACTIVE_VAR_H
 #define ENZYME_ACTIVE_VAR_H 1
 
+#include <cassert>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -44,6 +45,8 @@
 
 #include "llvm/Support/CommandLine.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/IR/InstVisitor.h"
 

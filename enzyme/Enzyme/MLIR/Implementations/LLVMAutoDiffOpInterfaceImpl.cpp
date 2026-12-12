@@ -447,7 +447,10 @@ struct LoadOpInterfaceReverse
         } else {
           LLVM::AtomicRMWOp::create(builder, loadOp.getLoc(),
                                     LLVM::AtomicBinOp::fadd, addrGradient,
-                                    gradient, LLVM::AtomicOrdering::monotonic);
+                                    gradient, LLVM::AtomicOrdering::monotonic,
+                                    /*syncscope=*/StringRef(),
+                                    /*alignment=*/0, /*isVolatile=*/false,
+                                    /*ignoreDenormalMode=*/true);
         }
       }
     }

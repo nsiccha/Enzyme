@@ -614,14 +614,8 @@ void CacheUtility::erase(Instruction *I) {
     packedForwardValues.erase(AI);
   }
   scopeMap.erase(I);
-  // The invariant groups of a cache are keyed by its address. Forget them with
-  // it: a later cache allocated at the same address would otherwise take this
-  // one's group, which depends on where the allocator puts it.
   ValueInvariantGroups.erase(I);
-  for (auto it = CachePointerInvariantGroups.lower_bound(
-           std::make_pair((Value *)I, std::numeric_limits<int>::min()));
-       it != CachePointerInvariantGroups.end() && it->first.first == I;)
-    it = CachePointerInvariantGroups.erase(it);
+  CachePointerInvariantGroups.erase(I);
   SE.eraseValueFromMap(I);
 
   if (!I->use_empty()) {
@@ -1528,7 +1522,7 @@ bool CacheUtility::getContext(BasicBlock *BB, LoopContext &loopContext,
     llvm::errs() << "L: " << *L << "\n";
   }
   assert(loopContexts[L].preheader && "loop must have preheader");
-  getExitBlocks(L, loopContexts[L].exitBlocks);
+  getExitBlocks(L, loopContexts[L].exitBlocks, SE.GuaranteedUnreachable);
 
   loopContexts[L].offset = nullptr;
   loopContexts[L].allocLimit = nullptr;
@@ -1886,8 +1880,7 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
                         : alloc;
     group->table = root;
     auto invariant = MDNode::getDistinct(alloc->getContext(), {});
-    CachePointerInvariantGroups[std::make_pair((Value *)root, buffers)] =
-        invariant;
+    CachePointerInvariantGroups[root][buffers] = invariant;
     if (allocateInternal) {
       if (shared) {
         group->width = entry.CreateAlloca(i64, nullptr, name + "_groupwidth");
@@ -2258,15 +2251,10 @@ AllocaInst *CacheUtility::createCacheForScope(
 
         // Mark the store as invariant since the allocation is static and
         // will not be changed
-        if (CachePointerInvariantGroups.find(std::make_pair(
-                (Value *)alloc, i)) == CachePointerInvariantGroups.end()) {
-          MDNode *invgroup = MDNode::getDistinct(alloc->getContext(), {});
-          CachePointerInvariantGroups[std::make_pair((Value *)alloc, i)] =
-              invgroup;
-        }
-        storealloc->setMetadata(
-            LLVMContext::MD_invariant_group,
-            CachePointerInvariantGroups[std::make_pair((Value *)alloc, i)]);
+        MDNode *&invgroup = CachePointerInvariantGroups[alloc][i];
+        if (!invgroup)
+          invgroup = MDNode::getDistinct(alloc->getContext(), {});
+        storealloc->setMetadata(LLVMContext::MD_invariant_group, invgroup);
         scopeInstructions[alloc].push_back(storealloc);
         for (auto post : PostCacheStore(storealloc, allocationBuilder)) {
           scopeInstructions[alloc].push_back(post);
@@ -2416,17 +2404,13 @@ AllocaInst *CacheUtility::createCacheForScope(
 
     // Free the memory, if requested
     if (shouldFree) {
-      if (CachePointerInvariantGroups.find(std::make_pair((Value *)alloc, i)) ==
-          CachePointerInvariantGroups.end()) {
-        MDNode *invgroup = MDNode::getDistinct(alloc->getContext(), {});
-        CachePointerInvariantGroups[std::make_pair((Value *)alloc, i)] =
-            invgroup;
-      }
+      MDNode *&invgroup = CachePointerInvariantGroups[alloc][i];
+      if (!invgroup)
+        invgroup = MDNode::getDistinct(alloc->getContext(), {});
       Type *nextType = types[i + 1];
-      auto freecall = freeCache(
-          containedloops.back().first.preheader, sublimits, i, alloc, nextType,
-          byteSizeOfType, storeInto,
-          CachePointerInvariantGroups[std::make_pair((Value *)alloc, i)]);
+      auto freecall =
+          freeCache(containedloops.back().first.preheader, sublimits, i, alloc,
+                    nextType, byteSizeOfType, storeInto, invgroup);
       if (freecall) {
         auto ident =
             MDNode::getDistinct(freecall->getContext(),
@@ -2807,14 +2791,14 @@ CacheUtility::getSubLimits(bool inForwardPass, IRBuilder<> *RB,
                   break;
                 pred = node->getIDom()->getBlock();
               }
-              auto BI = dyn_cast<BranchInst>(pred->getTerminator());
-              if (BI && BI->isConditional() &&
+              auto *BI = pred->getTerminator();
+              if (BI && isConditionalBranch(BI) &&
                   BI->getSuccessor(0) != BI->getSuccessor(1)) {
                 for (unsigned s = 0; s < 2; ++s) {
                   BasicBlock *succ = BI->getSuccessor(s);
                   if (direct ? succ == cur
                              : DT.dominates(BasicBlockEdge(pred, succ), cur)) {
-                    conditions.emplace_back(BI->getCondition(), s == 0);
+                    conditions.emplace_back(getBranchCondition(BI), s == 0);
                     break;
                   }
                 }
@@ -3029,12 +3013,10 @@ void CacheUtility::storeInstructionInCache(LimitContext ctx,
   // If the value stored doesnt change (per efficient bool cache),
   // mark it as invariant, unless another store may overwrite this slot.
   if (tostore == val && !OverwrittenCaches.count(cache)) {
-    if (ValueInvariantGroups.find(cache) == ValueInvariantGroups.end()) {
-      MDNode *invgroup = MDNode::getDistinct(cache->getContext(), {});
-      ValueInvariantGroups[cache] = invgroup;
-    }
-    storeinst->setMetadata(LLVMContext::MD_invariant_group,
-                           ValueInvariantGroups[cache]);
+    MDNode *&invgroup = ValueInvariantGroups[cache];
+    if (!invgroup)
+      invgroup = MDNode::getDistinct(cache->getContext(), {});
+    storeinst->setMetadata(LLVMContext::MD_invariant_group, invgroup);
   }
 
   // Set alignment
@@ -3191,14 +3173,11 @@ Value *CacheUtility::getCachePointer(llvm::Type *T, bool inForwardPass,
     }
 
     // Set appropriate invairant lookup flags
-    if (CachePointerInvariantGroups.find(std::make_pair(cache, i)) ==
-        CachePointerInvariantGroups.end()) {
-      MDNode *invgroup = MDNode::getDistinct(cache->getContext(), {});
-      CachePointerInvariantGroups[std::make_pair(cache, i)] = invgroup;
-    }
-    cast<LoadInst>(next)->setMetadata(
-        LLVMContext::MD_invariant_group,
-        CachePointerInvariantGroups[std::make_pair(cache, i)]);
+    MDNode *&invgroup = CachePointerInvariantGroups[cache][i];
+    if (!invgroup)
+      invgroup = MDNode::getDistinct(cache->getContext(), {});
+    cast<LoadInst>(next)->setMetadata(LLVMContext::MD_invariant_group,
+                                      invgroup);
 
     // Set dereferenceable and alignment flags
     ConstantInt *byteSizeOfType = ConstantInt::get(
@@ -3281,12 +3260,10 @@ llvm::Value *CacheUtility::loadFromCachePointer(Type *T,
   // Apply requisite invariant, alignment, etc
   CacheLookups.insert(result);
   if (!OverwrittenCaches.count(cache)) {
-    if (ValueInvariantGroups.find(cache) == ValueInvariantGroups.end()) {
-      MDNode *invgroup = MDNode::getDistinct(cache->getContext(), {});
-      ValueInvariantGroups[cache] = invgroup;
-    }
-    result->setMetadata(LLVMContext::MD_invariant_group,
-                        ValueInvariantGroups[cache]);
+    MDNode *&invgroup = ValueInvariantGroups[cache];
+    if (!invgroup)
+      invgroup = MDNode::getDistinct(cache->getContext(), {});
+    result->setMetadata(LLVMContext::MD_invariant_group, invgroup);
   }
   ConstantInt *byteSizeOfType = ConstantInt::get(
       Type::getInt64Ty(cache->getContext()),
