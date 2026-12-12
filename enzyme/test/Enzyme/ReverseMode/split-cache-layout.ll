@@ -1,10 +1,13 @@
-; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s
+; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefixes=PACKED,CHECK
+; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-pack-dynamic-caches=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefixes=CHUNKS,CHECK
 
 ; In split mode the augmented pass allocates the cache of %v and the reverse or
 ; forward split pass indexes it, so they must lay it out the same way. In @f
 ; the inner trip count %n is cached per outer iteration, so the cache of %v
-; needs one allocation per outer iteration. In @h %n is available before the
-; loop nest, so a single allocation works.
+; needs a separate range per outer iteration. The default packed cache
+; records offsets in a shared buffer. Without packing each range is a
+; separate allocation. In @h %n is available before the loop nest, so a
+; flat array works with either setting.
 
 @bounds = global [2 x i32] zeroinitializer
 @g = global [4 x double] zeroinitializer, !enzyme_shadow !0
@@ -49,32 +52,77 @@ exit:
   ret void
 }
 
+; The packed cache stores the start of each range and adds the inner
+; induction variable to that offset in both directions.
+; PACKED-LABEL: define internal ptr @augmented_f(
+; PACKED: outer:
+; PACKED: [[USED:%.+]] = phi i64
+; PACKED: [[OUTER:%.+]] = phi i64 [ %{{.+}}, %outer.latch ], [ 0, %entry ]
+; PACKED: [[SLOT:%.+]] = add i64 [[OUTER]], 1
+; PACKED-NEXT: [[ENTRY:%.+]] = getelementptr inbounds ptr, ptr [[TABLE:%.+]], i64 [[SLOT]]
+; PACKED: store ptr [[BUFFER:%.+]], ptr [[TABLE]],
+; PACKED-NEXT: [[OFFSET:%.+]] = inttoptr i64 [[USED]] to ptr
+; PACKED-NEXT: store ptr [[OFFSET]], ptr [[ENTRY]],
+; PACKED: inner:
+; PACKED-NEXT: [[INNER:%.+]] = phi i64
+; PACKED: [[INDEX:%.+]] = add nuw i64 [[USED]], [[INNER]]
+; PACKED-NEXT: [[ELEMENT:%.+]] = getelementptr inbounds double, ptr [[BUFFER]], i64 [[INDEX]]{{$}}
+; PACKED-NEXT: store double %v, ptr [[ELEMENT]],
+
+; PACKED-LABEL: define internal void @fwddiffef(
+; PACKED: outer:
+; PACKED-NEXT: [[OUTER:%.+]] = phi i64
+; PACKED: inner:
+; PACKED-NEXT: [[INNER:%.+]] = phi i64
+; PACKED: [[SLOT:%.+]] = add i64 [[OUTER]], 1
+; PACKED-NEXT: [[ENTRY:%.+]] = getelementptr inbounds ptr, ptr [[TABLE:%.+]], i64 [[SLOT]]
+; PACKED-NEXT: [[RAW:%.+]] = load ptr, ptr [[ENTRY]],
+; PACKED-NEXT: [[START:%.+]] = ptrtoint ptr [[RAW]] to i64
+; PACKED-NEXT: [[BASE:%.+]] = load ptr, ptr [[TABLE]],
+; PACKED-NEXT: [[INDEX:%.+]] = add nuw i64 [[START]], [[INNER]]
+; PACKED-NEXT: [[ELEMENT:%.+]] = getelementptr inbounds double, ptr [[BASE]], i64 [[INDEX]]{{$}}
+; PACKED-NEXT: %{{.+}} = load double, ptr [[ELEMENT]],
+
+; PACKED-LABEL: define internal void @diffef(
+; PACKED: invertinner:
+; PACKED-NEXT: [[INNER:%.+]] = phi i64
+; PACKED: [[INDEX:%.+]] = add nuw i64 [[START:%.+]], [[INNER]]
+; PACKED-NEXT: [[ELEMENT:%.+]] = getelementptr inbounds double, ptr [[BASE:%.+]], i64 [[INDEX]]{{$}}
+; PACKED-NEXT: %{{.+}} = load double, ptr [[ELEMENT]],
+; PACKED: invertouter.latch:
+; PACKED-NEXT: [[OUTER:%.+]] = phi i64
+; PACKED: [[SLOT:%.+]] = add i64 [[OUTER]], 1
+; PACKED-NEXT: [[ENTRY:%.+]] = getelementptr inbounds ptr, ptr [[TABLE:%.+]], i64 [[SLOT]]
+; PACKED-NEXT: [[RAW:%.+]] = load ptr, ptr [[ENTRY]],
+; PACKED-NEXT: [[START]] = ptrtoint ptr [[RAW]] to i64
+; PACKED-NEXT: [[BASE]] = load ptr, ptr [[TABLE]],
+
 ; The cache of %v holds one allocation per outer iteration.
-; CHECK-LABEL: define internal ptr @augmented_f(
-; CHECK: outer:
-; CHECK-NEXT: [[OUTER:%.+]] = phi i64
-; CHECK: inner:
-; CHECK-NEXT: [[INNER:%.+]] = phi i64
-; CHECK: [[SLOT:%.+]] = getelementptr {{.+}}, ptr %{{.+}}, i64 [[OUTER]]{{$}}
-; CHECK-NEXT: [[CHUNK:%.+]] = load ptr, ptr [[SLOT]],
-; CHECK-NEXT: [[ELEMENT:%.+]] = getelementptr {{.+}}, ptr [[CHUNK]], i64 [[INNER]]{{$}}
-; CHECK-NEXT: store double %v, ptr [[ELEMENT]],
+; CHUNKS-LABEL: define internal ptr @augmented_f(
+; CHUNKS: outer:
+; CHUNKS-NEXT: [[OUTER:%.+]] = phi i64
+; CHUNKS: inner:
+; CHUNKS-NEXT: [[INNER:%.+]] = phi i64
+; CHUNKS: [[SLOT:%.+]] = getelementptr {{.+}}, ptr %{{.+}}, i64 [[OUTER]]{{$}}
+; CHUNKS-NEXT: [[CHUNK:%.+]] = load ptr, ptr [[SLOT]],
+; CHUNKS-NEXT: [[ELEMENT:%.+]] = getelementptr {{.+}}, ptr [[CHUNK]], i64 [[INNER]]{{$}}
+; CHUNKS-NEXT: store double %v, ptr [[ELEMENT]],
 
-; CHECK-LABEL: define internal void @fwddiffef(
-; CHECK: outer:
-; CHECK-NEXT: [[OUTER:%.+]] = phi i64
-; CHECK: inner:
-; CHECK-NEXT: [[INNER:%.+]] = phi i64
-; CHECK: [[SLOT:%.+]] = getelementptr {{.+}}, ptr %{{.+}}, i64 [[OUTER]]{{$}}
-; CHECK-NEXT: [[CHUNK:%.+]] = load ptr, ptr [[SLOT]],
-; CHECK-NEXT: [[ELEMENT:%.+]] = getelementptr {{.+}}, ptr [[CHUNK]], i64 [[INNER]]{{$}}
-; CHECK-NEXT: %{{.+}} = load double, ptr [[ELEMENT]],
+; CHUNKS-LABEL: define internal void @fwddiffef(
+; CHUNKS: outer:
+; CHUNKS-NEXT: [[OUTER:%.+]] = phi i64
+; CHUNKS: inner:
+; CHUNKS-NEXT: [[INNER:%.+]] = phi i64
+; CHUNKS: [[SLOT:%.+]] = getelementptr {{.+}}, ptr %{{.+}}, i64 [[OUTER]]{{$}}
+; CHUNKS-NEXT: [[CHUNK:%.+]] = load ptr, ptr [[SLOT]],
+; CHUNKS-NEXT: [[ELEMENT:%.+]] = getelementptr {{.+}}, ptr [[CHUNK]], i64 [[INNER]]{{$}}
+; CHUNKS-NEXT: %{{.+}} = load double, ptr [[ELEMENT]],
 
-; CHECK-LABEL: define internal void @diffef(
-; CHECK: invertinner:
-; CHECK: [[CHUNK:%.+]] = load ptr, ptr %{{.+}}
-; CHECK-NEXT: [[ELEMENT:%.+]] = getelementptr {{.+}}, ptr [[CHUNK]], i64 %{{.+}}
-; CHECK-NEXT: %{{.+}} = load double, ptr [[ELEMENT]],
+; CHUNKS-LABEL: define internal void @diffef(
+; CHUNKS: invertinner:
+; CHUNKS: [[CHUNK:%.+]] = load ptr, ptr %{{.+}}
+; CHUNKS-NEXT: [[ELEMENT:%.+]] = getelementptr {{.+}}, ptr [[CHUNK]], i64 %{{.+}}
+; CHUNKS-NEXT: %{{.+}} = load double, ptr [[ELEMENT]],
 
 ; Like @f, but computes %n in a loop that runs before the loop nest.
 define void @h(i1 %again) {
