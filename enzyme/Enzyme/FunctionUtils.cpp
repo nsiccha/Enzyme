@@ -3121,10 +3121,11 @@ static ConstantRange rangeGiven(Value *V, Argument *arg,
 // gives the array's storage pointer a constant.
 static bool edgeExcludes(BasicBlock *Pred, BasicBlock *BB, Instruction *I,
                          std::unique_ptr<DominatorTree> &DT) {
-  auto BI = dyn_cast<BranchInst>(Pred->getTerminator());
-  if (!BI || !BI->isConditional() || BI->getSuccessor(0) == BI->getSuccessor(1))
+  auto *BI = Pred->getTerminator();
+  if (!BI || !isConditionalBranch(BI) ||
+      BI->getSuccessor(0) == BI->getSuccessor(1))
     return false;
-  auto Cmp = dyn_cast<ICmpInst>(BI->getCondition());
+  auto Cmp = dyn_cast<ICmpInst>(getBranchCondition(BI));
   if (!Cmp)
     return false;
   CmpInst::Predicate pred = BI->getSuccessor(0) == BB
@@ -3146,11 +3147,11 @@ static bool edgeExcludes(BasicBlock *Pred, BasicBlock *BB, Instruction *I,
     DT = std::make_unique<DominatorTree>(*I->getFunction());
   BasicBlock *target = I->getParent();
   for (auto node = DT->getNode(target); node; node = node->getIDom()) {
-    auto Branch = dyn_cast<BranchInst>(node->getBlock()->getTerminator());
-    if (!Branch || !Branch->isConditional() ||
+    auto *Branch = node->getBlock()->getTerminator();
+    if (!Branch || !isConditionalBranch(Branch) ||
         Branch->getSuccessor(0) == Branch->getSuccessor(1))
       continue;
-    auto Cond = dyn_cast<ICmpInst>(Branch->getCondition());
+    auto Cond = dyn_cast<ICmpInst>(getBranchCondition(Branch));
     if (!Cond || !Cond->getOperand(0)->getType()->isIntegerTy())
       continue;
     for (unsigned s = 0; s < 2; s++) {

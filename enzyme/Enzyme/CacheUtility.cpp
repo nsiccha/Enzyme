@@ -2798,14 +2798,14 @@ CacheUtility::getSubLimits(bool inForwardPass, IRBuilder<> *RB,
                   break;
                 pred = node->getIDom()->getBlock();
               }
-              auto BI = dyn_cast<BranchInst>(pred->getTerminator());
-              if (BI && BI->isConditional() &&
+              auto *BI = pred->getTerminator();
+              if (BI && isConditionalBranch(BI) &&
                   BI->getSuccessor(0) != BI->getSuccessor(1)) {
                 for (unsigned s = 0; s < 2; ++s) {
                   BasicBlock *succ = BI->getSuccessor(s);
                   if (direct ? succ == cur
                              : DT.dominates(BasicBlockEdge(pred, succ), cur)) {
-                    conditions.emplace_back(BI->getCondition(), s == 0);
+                    conditions.emplace_back(getBranchCondition(BI), s == 0);
                     break;
                   }
                 }
