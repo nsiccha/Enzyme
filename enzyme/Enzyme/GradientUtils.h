@@ -803,6 +803,17 @@ public:
                        bool tryLegalRecomputeCheck = true,
                        llvm::BasicBlock *scope = nullptr) override;
 
+  /// The limit (last value of the induction variable) of the dynamic loop of
+  /// \p lc, read in the reverse pass at \p position, a block of the forward
+  /// pass outside that loop. A loop around it that \p position also lies
+  /// outside of had ended too, at its own last iteration, so that loop's
+  /// index is its limit, not its reverse counter: the counter is only set
+  /// while the reverse of that loop runs.
+  llvm::Value *lookupExitedLoopLimit(const LoopContext &lc,
+                                     llvm::IRBuilder<> &BuilderM,
+                                     llvm::BasicBlock *position,
+                                     const llvm::ValueToValueMapTy &available);
+
   llvm::Value *invertPointerM(llvm::Value *val, llvm::IRBuilder<> &BuilderM);
   llvm::Value *invertPointerM(llvm::Value *val, llvm::IRBuilder<> &BuilderM,
                               TypeTree look);
