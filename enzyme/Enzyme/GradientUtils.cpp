@@ -11852,16 +11852,16 @@ void GradientUtils::computeForwardingProperties(
     } else if (auto CI = dyn_cast<CallInst>(cur)) {
       StringRef funcName = getFuncNameFromCall(CI);
       if (isDeallocationFunction(funcName, TLI)) {
-        // A free that may also release another allocation, e.g. through a
-        // phi, cannot stay in the forward pass: the reverse pass frees that
-        // other allocation as well.
+        // A second local allocation can be kept for reverse and freed
+        // there. An argument has no such local owner. When it is the
+        // alternative to V, keep the primal free on the path that takes it.
+        // Shadow ownership is checked separately at the free in split mode.
         SmallVector<const Value *, 2> objects;
         getUnderlyingObjects(CI->getArgOperand(0), objects);
         for (auto obj : objects) {
-          if (obj == V || isa<ConstantPointerNull>(obj))
+          if (obj == V || isa<ConstantPointerNull>(obj) || isa<Argument>(obj))
             continue;
           promotable = false;
-          shadowpromotable = false;
           EmitWarning("NotPromotable", *cur, " Could not promote allocation ",
                       *V, " due to free of a merged pointer ", *cur);
           break;
