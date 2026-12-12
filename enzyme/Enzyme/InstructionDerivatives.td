@@ -23,6 +23,7 @@ class StaticSelect<string condition_> : Operation</*primal*/0, /*shadow*/0, /*cu
 
 def SelectIfActive : StaticSelect<"!gutils->isConstantValue(imVal)">;
 def SelectIfReassoc : StaticSelect<"getFast().allowReassoc()">;
+def IsVectorTyped : StaticSelect<"isa<VectorType>(imVal->getType())">;
 
 class Attribute<string name_> {
   string name = name_;
@@ -1276,11 +1277,15 @@ def : IntrPattern<(Op $x, $y),
 def : IntrPattern<(Op $x, $y),
                   [["powi"]],
                   [
-                    (Select 
-                      (Or (ICmpEQ $y, (ConstantInt<0> $y) ), (And (GlobalExpr</*needsprimal*/0, /*needsshadow*/0, "ConstantInt::get(Type::getInt1Ty(gutils->newFunc->getContext()), gutils->strongZero)">), (FCmpOEQ (DiffeRet), (ConstantFP<"0"> $x) ) ) ),
+                    (Select
+                      (ICmpEQ $y, (ConstantInt<0> $y)),
                       (ConstantFP<"0"> $x),
-                      (FMul (DiffeRet),
-                        (FMul (SIToFP $y, (TypeOf $x)), (Call<(SameFunc)> $x, (ISub $y, (ConstantInt<1> $y))))
+                      (CheckedMul (DiffeRet),
+                        (FMul
+                          (IsVectorTyped $x,
+                            (SIToFP (VectorSplat (VectorSize (TypeOf $x)), $y), (TypeOf $x)),
+                            (SIToFP $y, (TypeOf $x))),
+                          (Call<(SameFunc)> $x, (ISub $y, (ConstantInt<1> $y))))
                       )
                      ),
                     (InactiveArg)

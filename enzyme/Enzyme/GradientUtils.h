@@ -45,6 +45,7 @@
 #endif
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
@@ -466,6 +467,13 @@ public:
   llvm::ValueMap<const llvm::Instruction *, AssertingReplacingVH>
       unwrappedLoads;
 
+  /// Caches of loads that were hoisted out of the loop their address is a
+  /// recurrence of, and are indexed by its induction variable. Maps the cache
+  /// to the number of iterations of that loop and that induction variable.
+  llvm::ValueMap<llvm::AllocaInst *,
+                 std::pair<llvm::WeakTrackingVH, llvm::WeakTrackingVH>>
+      hoistedLoadCaches;
+
   void replaceAWithB(llvm::Value *A, llvm::Value *B,
                      bool storeInCache = false) override;
 
@@ -819,13 +827,15 @@ public:
       TypeAnalysis &TA, llvm::Function *F, DerivativeMode mode,
       bool runtimeActivity, bool strongZero, unsigned width, bool AtomicAdd);
 
+  // Target and PHI maps use MapVector so code emission follows insertion order.
   void branchToCorrespondingTarget(
       llvm::BasicBlock *ctx, llvm::IRBuilder<> &BuilderM,
-      const std::map<llvm::BasicBlock *,
-                     std::vector<std::pair</*pred*/ llvm::BasicBlock *,
-                                           /*successor*/ llvm::BasicBlock *>>>
+      const llvm::MapVector<
+          llvm::BasicBlock *,
+          std::vector<std::pair</*pred*/ llvm::BasicBlock *,
+                                /*successor*/ llvm::BasicBlock *>>>
           &targetToPreds,
-      const std::map<llvm::BasicBlock *, llvm::PHINode *> *replacePHIs =
+      const llvm::MapVector<llvm::BasicBlock *, llvm::PHINode *> *replacePHIs =
           nullptr);
 
 private:
@@ -838,13 +848,14 @@ private:
   /// not take, or when the region is not an acyclic part of one iteration.
   bool branchByRecomputedPredicates(
       llvm::BasicBlock *ctx, llvm::IRBuilder<> &BuilderM,
-      const std::map<llvm::BasicBlock *,
-                     std::vector<std::pair</*pred*/ llvm::BasicBlock *,
-                                           /*successor*/ llvm::BasicBlock *>>>
+      const llvm::MapVector<
+          llvm::BasicBlock *,
+          std::vector<std::pair</*pred*/ llvm::BasicBlock *,
+                                /*successor*/ llvm::BasicBlock *>>>
           &targetToPreds,
       const std::map<std::pair<llvm::BasicBlock *, llvm::BasicBlock *>,
                      std::set<llvm::BasicBlock *>> &done,
-      const std::map<llvm::BasicBlock *, llvm::PHINode *> *replacePHIs);
+      const llvm::MapVector<llvm::BasicBlock *, llvm::PHINode *> *replacePHIs);
 
 public:
   void getReverseBuilder(llvm::IRBuilder<> &Builder2, bool original = true);
