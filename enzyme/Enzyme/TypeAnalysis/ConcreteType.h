@@ -345,6 +345,18 @@ public:
       return Changed;
     }
 
+    // float op float => Unknown
+    // An integer operation on the bits of two floats mixes both, as in the
+    // sign test (a ^ b) < 0 that signbit(a) == signbit(b) folds to, or a ULP
+    // distance a - b. The result holds neither float, and only a use can say
+    // what it is.
+    if (isFloat() && RHS.isFloat()) {
+      SubTypeEnum = BaseType::Unknown;
+      SubType = SubTypeT();
+      Changed = true;
+      return Changed;
+    }
+
     // Unknown op Anything => Unknown
     if ((SubTypeEnum == BaseType::Unknown &&
          RHS.SubTypeEnum == BaseType::Anything) ||
