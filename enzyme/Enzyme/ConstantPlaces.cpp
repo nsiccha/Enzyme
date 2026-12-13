@@ -73,17 +73,24 @@ using namespace llvm;
 
 namespace {
 
-/// The most slots one pointer is followed to. A pointer that may refer to
-/// more is treated as unknown, and what it referred to as escaped.
+/// The most slots one pointer is followed to before the slots in each
+/// allocation are merged into one strided location (widen).
 constexpr unsigned MaxPlaces = 8;
+
+/// The most allocations one pointer is followed to. A pointer that may refer
+/// to more is treated as unknown, and what it referred to as escaped. The head
+/// of a list that links blocks allocated in many places, such as the owner
+/// list of a context, refers to each of them.
+constexpr unsigned MaxObjects = 1024;
 
 /// The most passes over the reachable functions, and over the slots when
 /// proving them, before giving up.
 constexpr unsigned MaxRounds = 64;
 
 /// The most pointer slots, other accesses and copies recorded for one
-/// allocation before it is treated as escaped. With MaxPlaces and MaxRounds
-/// this keeps the analysis linear in the size of the reachable functions.
+/// allocation before it is treated as escaped. With MaxPlaces, MaxObjects
+/// and MaxRounds this keeps the analysis linear in the size of the reachable
+/// functions.
 constexpr size_t MaxAccesses = 128;
 
 /// Length of a memory transfer whose length is not a constant.
@@ -156,7 +163,8 @@ struct PointsTo {
   bool Const = false;
   /// Anything the analysis does not follow.
   bool Unknown = false;
-  /// More than MaxPlaces slots were merged; Places is no longer extended.
+  /// More than MaxObjects allocations were merged; Places is no longer
+  /// extended.
   bool Overflowed = false;
   /// Slots of followed allocations, sorted.
   SmallVector<Place, 2> Places;
@@ -269,6 +277,12 @@ struct Object {
   /// Set by prove(): this allocation only ever holds integers and pointers
   /// to constant data.
   bool Constant = false;
+  /// Pointers a custom rule stores into the shadow of this allocation,
+  /// through the shadow argument Enzyme passes it (followRule).
+  PointsTo ShadowHeld;
+  /// Its shadow may be read as anything but floating point data: by the
+  /// derivative of a load or copy from it in differentiated code.
+  bool ShadowRead = false;
 };
 
 static bool fixedStoreSize(const DataLayout &DL, Type *T, uint64_t &Size) {
@@ -368,6 +382,16 @@ class ConstantPlaceAnalysis {
   /// called function, its augmented forward pass and its reverse pass
   /// (followRule). What they return reaches code that is not seen.
   SmallPtrSet<const Function *, 8> RuleBodies;
+  /// Augmented forward passes whose result is only the tape that Enzyme
+  /// passes to the reverse pass (followRule).
+  SmallPtrSet<const Function *, 8> TapeAugments;
+  /// Stores through a shadow argument of a custom rule, with the allocations
+  /// whose shadow they write; Unknown when the address may be derived from
+  /// anything else (followRule).
+  DenseMap<const StoreInst *, PointsTo> ShadowStores;
+  /// The functions Enzyme differentiates (differentiated()), as of the start
+  /// of the current pass over the reachable functions.
+  SmallPtrSet<Function *, 16> Differentiated;
 
   struct Ranges {
     DominatorTree DT;
@@ -423,6 +447,8 @@ public:
       if (Round == MaxRounds)
         return false;
       Changed = false;
+      // A function reached in this pass makes another one.
+      Differentiated = differentiated();
       // Functions grows while it is walked.
       for (size_t i = 0; i < Functions.size(); ++i)
         for (Instruction &I : instructions(*Functions[i]))
@@ -566,10 +592,12 @@ private:
   /// \p F itself if the call is inactive. All three are followed in place of
   /// the call. The rule takes each argument of \p F followed by its shadow,
   /// except an argument of floating-point type, which has none; Enzyme passes
-  /// the primal again for the shadow of a constant argument. The shadow of a
-  /// slot proven to hold constant data is never written, so what the call
-  /// passes for a shadow that a rule reads escapes. Returns false, leaving the
-  /// call unknown, for a rule of another shape.
+  /// the primal again for the shadow of a constant argument. A shadow that a
+  /// rule only reads data through, compares, or stores through is followed as
+  /// that argument, which it may be (shadowFollowed); so a slot whose shadow
+  /// the rule reads is not proven, since its shadow is never written once it
+  /// is. What the call passes for any other shadow escapes. Returns false,
+  /// leaving the call unknown, for a rule of another shape.
   bool followRule(CallBase &CB, Function &F) {
     if (F.hasFnAttribute("enzyme_inactive") || !knownBody(CB, F))
       return false;
@@ -621,23 +649,191 @@ private:
     SmallVector<bool, 16> IsPrimal(Params, false);
     for (auto &Taken : Layout)
       IsPrimal[Taken.first] = true;
+    // A function returning void has no primal or shadow return, so what its
+    // augmented forward pass returns is the tape (EnzymeLogic), which Enzyme
+    // keeps for the reverse pass and passes it after the arguments. A pointer
+    // is passed as it is.
+    Argument *Tape = nullptr;
+    if (F.getReturnType()->isVoidTy() &&
+        Augment->getReturnType()->isPointerTy() &&
+        Gradient->arg_size() == Params + 1 &&
+        Gradient->getArg(Params)->getType() == Augment->getReturnType()) {
+      Tape = Gradient->getArg(Params);
+      if (TapeAugments.insert(Augment).second)
+        Changed = true;
+      PointsTo Kept = Returns[Augment];
+      update(Values[Tape], Kept);
+    } else {
+      PointsTo Kept = Returns[Augment];
+      escape(Kept);
+    }
     for (Function *G : {Augment, Gradient}) {
-      // A shadow, the differential return and the tape are not followed.
+      // Which shadows are followed, and the stores through them.
+      SmallPtrSet<Argument *, 8> Followed;
+      SmallVector<std::pair<SmallVector<StoreInst *, 4>, bool>, 8> Through(
+          F.arg_size());
+      for (Argument &Arg : F.args()) {
+        int Shadow = Layout[Arg.getArgNo()].second;
+        if (Shadow >= 0 && Arg.getType()->isPointerTy() &&
+            shadowFollowed(*G->getArg(Shadow), Through[Arg.getArgNo()].first,
+                           Through[Arg.getArgNo()].second))
+          Followed.insert(G->getArg(Shadow));
+      }
+      // Any other shadow and the differential return are not followed.
       for (Argument &Formal : G->args())
-        if (Formal.getArgNo() >= Params || !IsPrimal[Formal.getArgNo()])
+        if (&Formal != Tape && !Followed.count(&Formal) &&
+            (Formal.getArgNo() >= Params || !IsPrimal[Formal.getArgNo()]))
           unknownFormal(Formal);
       for (Argument &Arg : F.args()) {
         Value *Actual = CB.getArgOperand(Arg.getArgNo());
         auto [Primal, Shadow] = Layout[Arg.getArgNo()];
         pass(Actual, *G->getArg(Primal));
-        if (Shadow >= 0 && !G->getArg(Shadow)->use_empty() &&
-            Actual->getType()->isPointerTy())
-          escape(get(Actual));
+        if (Shadow < 0 || !Actual->getType()->isPointerTy())
+          continue;
+        PointsTo Of = get(Actual);
+        if (!Followed.count(G->getArg(Shadow))) {
+          escape(Of);
+          continue;
+        }
+        // Constant data is not followed: what is written through its shadow,
+        // which may be itself, escapes, as through an unknown pointer.
+        PointsTo As;
+        As.Unknown = Of.Unknown || Of.Const;
+        As.Places = Of.Places;
+        update(Values[G->getArg(Shadow)], As);
+        auto &[Stores, Only] = Through[Arg.getArgNo()];
+        for (StoreInst *SI : Stores) {
+          PointsTo Written = As;
+          // An address that may be derived from something else keeps what it
+          // stores nowhere known.
+          Written.Unknown |= !Only;
+          update(ShadowStores[SI], Written);
+        }
       }
     }
     // The primal result comes out of the augmented forward pass.
     if (CB.getType()->isPointerTy() || CB.getType()->isAggregateType())
       setUnknown(CB);
+    return true;
+  }
+
+  /// Whether the body behind \p Formal, a shadow argument of a custom rule,
+  /// only loads values that carry no pointer through the shadow it is passed,
+  /// compares it, and stores through it, following it into the functions it
+  /// is passed to (a wrapper Enzyme puts in front of a rule passes every
+  /// argument on, EnzymeLogic "fixaugment_"). \p Stores receives the stores
+  /// through it; \p Only is whether their addresses are only ever derived from
+  /// the shadow, as when every call of a function on the way passes it one.
+  bool shadowFollowed(Argument &Formal, SmallVectorImpl<StoreInst *> &Stores,
+                      bool &Only) {
+    const unsigned MaxValues = 64;
+    SmallVector<Value *, 8> Todo{&Formal};
+    SmallPtrSet<Value *, 16> Derived{&Formal};
+    SmallVector<Argument *, 4> Formals{&Formal};
+    SmallVector<Value *, 4> Merges;
+    auto Derive = [&](Value *V) {
+      if (Derived.insert(V).second)
+        Todo.push_back(V);
+    };
+    while (!Todo.empty()) {
+      if (Derived.size() > MaxValues)
+        return false;
+      Value *V = Todo.pop_back_val();
+      for (Use &U : V->uses()) {
+        auto *I = dyn_cast<Instruction>(U.getUser());
+        if (!I)
+          return false;
+        if (isa<GetElementPtrInst>(I) && U.getOperandNo() == 0) {
+          Derive(I);
+          continue;
+        }
+        if (isa<BitCastInst>(I) || isa<AddrSpaceCastInst>(I)) {
+          Derive(I);
+          continue;
+        }
+        if (isa<PHINode>(I) || (isa<SelectInst>(I) && U.getOperandNo() != 0)) {
+          Merges.push_back(I);
+          Derive(I);
+          continue;
+        }
+        if (isa<ICmpInst>(I))
+          continue;
+        if (auto *PI = dyn_cast<PtrToIntInst>(I))
+          if (onlyAddressComparisons(*PI))
+            continue;
+        if (auto *LI = dyn_cast<LoadInst>(I)) {
+          Type *T = LI->getType();
+          bool Data = T->isFPOrFPVectorTy() ||
+                      (T->isIntegerTy() &&
+                       T->getIntegerBitWidth() < DL.getPointerSizeInBits());
+          if (!Data || LI->isVolatile() || LI->isAtomic())
+            return false;
+          continue;
+        }
+        if (auto *SI = dyn_cast<StoreInst>(I)) {
+          if (U.getOperandNo() != SI->getPointerOperandIndex() ||
+              SI->isVolatile() || SI->isAtomic())
+            return false;
+          Stores.push_back(SI);
+          continue;
+        }
+        if (auto *II = dyn_cast<IntrinsicInst>(I)) {
+          switch (II->getIntrinsicID()) {
+          case Intrinsic::lifetime_start:
+          case Intrinsic::lifetime_end:
+            continue;
+          default:
+            return false;
+          }
+        }
+        if (auto *CB = dyn_cast<CallBase>(I)) {
+          auto *Callee =
+              dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+          if (!CB->isArgOperand(&U) || CB->hasOperandBundles() ||
+              !followed(*CB, Callee))
+            return false;
+          Argument *Next = Callee->getArg(CB->getArgOperandNo(&U));
+          Formals.push_back(Next);
+          Derive(Next);
+          continue;
+        }
+        return false;
+      }
+    }
+    // An address is only derived from the shadow if what is merged into it
+    // is, and if every call that runs passes the shadow to the functions on
+    // the way. Code that is not reached does not run, and the derivatives
+    // Enzyme made are the callers that pass shadows: the rule's own pass is
+    // called by them alone.
+    Only = !hasNonDerivativeAddressUse(*Formal.getParent());
+    for (const Use &U : Formal.getParent()->uses())
+      if (auto *Call = dyn_cast<CallBase>(U.getUser()))
+        if (Reachable.count(Call->getFunction()))
+          Only = false;
+    for (Value *M : Merges) {
+      if (auto *Phi = dyn_cast<PHINode>(M)) {
+        for (Value *In : Phi->incoming_values())
+          Only &= Derived.count(In) != 0;
+      } else {
+        auto *Sel = cast<SelectInst>(M);
+        Only &= Derived.count(Sel->getTrueValue()) &&
+                Derived.count(Sel->getFalseValue());
+      }
+    }
+    for (Argument *A : Formals) {
+      if (A == &Formal)
+        continue;
+      Function *Callee = A->getParent();
+      if (hasNonDerivativeAddressUse(*Callee))
+        Only = false;
+      for (const Use &U : Callee->uses()) {
+        auto *Call = dyn_cast<CallBase>(U.getUser());
+        if (Call && Call->isCallee(&U) &&
+            Reachable.count(Call->getFunction()) &&
+            !Derived.count(Call->getArgOperand(A->getArgNo())))
+          Only = false;
+      }
+    }
     return true;
   }
 
@@ -743,30 +939,29 @@ private:
         escape(Pl.Object);
         continue;
       }
-      bool Contained = false;
-      for (const Place &Old : Into.Places)
-        if (Old.Object == Pl.Object && Old.Offset.contains(Pl.Offset)) {
-          Contained = true;
-          break;
-        }
-      if (Contained)
+      // Places are sorted, so those of one allocation are adjacent.
+      auto Begin = std::lower_bound(
+          Into.Places.begin(), Into.Places.end(), Pl.Object,
+          [](const Place &Old, unsigned Object) { return Old.Object < Object; });
+      auto End = Begin;
+      while (End != Into.Places.end() && End->Object == Pl.Object)
+        ++End;
+      if (std::any_of(Begin, End, [&](const Place &Old) {
+            return Old.Offset.contains(Pl.Offset);
+          }))
         continue;
-      Into.Places.erase(
-          std::remove_if(Into.Places.begin(), Into.Places.end(),
-                         [&](Place Old) {
-                           return Old.Object == Pl.Object &&
-                                  Pl.Offset.contains(Old.Offset);
-                         }),
-          Into.Places.end());
-      auto Where = std::lower_bound(Into.Places.begin(), Into.Places.end(), Pl);
-      if (Where != Into.Places.end() && *Where == Pl)
-        continue;
-      Into.Places.insert(Where, Pl);
+      End = Into.Places.erase(std::remove_if(Begin, End,
+                                             [&](const Place &Old) {
+                                               return Pl.Offset.contains(
+                                                   Old.Offset);
+                                             }),
+                              End);
+      Into.Places.insert(std::lower_bound(Begin, End, Pl), Pl);
       Grew = true;
     }
     if (!Into.Overflowed && Into.Places.size() > MaxPlaces)
       widen(Into.Places);
-    if (!Into.Overflowed && Into.Places.size() > MaxPlaces) {
+    if (!Into.Overflowed && Into.Places.size() > MaxObjects) {
       Into.Overflowed = Into.Unknown = Grew = true;
       escape(Into);
     }
@@ -1020,19 +1215,27 @@ private:
   /// The pointers in \p Length bytes at \p Pl leave what the analysis
   /// follows, so whatever they refer to may be reached unseen.
   void leak(Place Pl, uint64_t Length, const MDNode *Tag = nullptr) {
+    SmallVector<unsigned, 2> Leaked;
+    leaked(Pl, Length, Tag, Leaked);
+    for (unsigned L : Leaked)
+      escape(L);
+  }
+
+  /// Add to \p Leaked the allocations, not yet escaped, that the pointers in
+  /// \p Length bytes at \p Pl refer to.
+  void leaked(Place Pl, uint64_t Length, const MDNode *Tag,
+              SmallVectorImpl<unsigned> &Leaked) {
     Object &O = Objects[Pl.Object];
     // escapeContents does this for all of an escaped allocation.
     if (O.Escaped)
       return;
     unsigned PointerSize = DL.getPointerSize();
-    SmallVector<unsigned, 2> Leaked;
     for (auto &Field : O.Pointers)
       if (Range{Field.first, PointerSize}.overlaps(Pl.Offset, Length) &&
           mayAlias(O, Field.first, Tag))
         for (Place Held : Field.second.Places)
-          Leaked.push_back(Held.Object);
-    for (unsigned L : Leaked)
-      escape(L);
+          if (!Objects[Held.Object].Escaped)
+            Leaked.push_back(Held.Object);
   }
 
   /// Integer address arithmetic used only to compare addresses (for example
@@ -1182,8 +1385,10 @@ private:
         Function *F = I.getFunction();
         update(Returns[F], From);
         // The caller of the differentiated function, or a caller that is not
-        // seen, receives the pointer; so does Enzyme, from a custom rule.
-        if (F == &Root || hasNonDerivativeAddressUse(*F) || RuleBodies.count(F))
+        // seen, receives the pointer; so does Enzyme, from a custom rule,
+        // except a tape it passes to the reverse pass (followRule).
+        if (F == &Root || hasNonDerivativeAddressUse(*F) ||
+            (RuleBodies.count(F) && !TapeAugments.count(F)))
           escape(From);
       }
       return;
@@ -1209,6 +1414,7 @@ private:
       // A pointer kept in constant data refers to constant data.
       Result.Const = Ptr.Const;
       Result.Unknown = Ptr.Unknown;
+      shadowRead(LI, Ptr);
       for (Place Pl : Ptr.Places) {
         Objects[Pl.Object].PointerReads.insert(Pl.Offset);
         if (Objects[Pl.Object].PointerTags[Pl.Offset]
@@ -1221,13 +1427,225 @@ private:
     }
     if (T->isAggregateType())
       setUnknown(LI);
+    if (!T->isFPOrFPVectorTy())
+      shadowRead(LI, Ptr);
+    // Any value but a floating point number may carry a pointer onwards,
+    // unless it never becomes one again.
+    SmallVector<unsigned, 4> Leaked;
     for (Place Pl : Ptr.Places) {
       Objects[Pl.Object].OtherReads.insert(
           {Pl.Offset, Size, LI.getMetadata(LLVMContext::MD_tbaa)});
-      // Any value but a floating point number may carry a pointer onwards.
       if (!T->isFloatingPointTy())
-        leak(Pl, Size, LI.getMetadata(LLVMContext::MD_tbaa));
+        leaked(Pl, Size, LI.getMetadata(LLVMContext::MD_tbaa), Leaked);
     }
+    if (Leaked.empty() || (T->isIntegerTy() && staysInteger(LI)))
+      return;
+    for (unsigned L : Leaked)
+      escape(L);
+  }
+
+  /// The derivative of \p I, in differentiated code, reads the shadow of
+  /// what it reads through \p Ptr.
+  void shadowRead(Instruction &I, const PointsTo &Ptr) {
+    if (!Differentiated.count(I.getFunction()))
+      return;
+    for (Place Pl : Ptr.Places) {
+      Object &O = Objects[Pl.Object];
+      if (!O.ShadowRead) {
+        O.ShadowRead = true;
+        Changed = true;
+      }
+    }
+  }
+
+  /// Whether the integer loaded by \p LI never becomes a pointer again: here
+  /// and in the followed functions it is passed to or returned from, alone or
+  /// in a struct or array, it only reaches arithmetic, conversions,
+  /// comparisons, branches, offsets of other addresses and sizes, or followed
+  /// memory from which it is only loaded back as an integer that does the
+  /// same.
+  bool staysInteger(LoadInst &LI) {
+    const unsigned MaxValues = 64;
+    unsigned PointerBits = DL.getPointerSizeInBits();
+    // A value that holds the bits, and the indices at which an aggregate
+    // holds them.
+    SmallVector<std::pair<Value *, std::vector<unsigned>>, 8> Todo;
+    std::set<std::pair<Value *, std::vector<unsigned>>> Seen;
+    auto Next = [&](Value *V, ArrayRef<unsigned> At) {
+      std::pair<Value *, std::vector<unsigned>> Item{
+          V, std::vector<unsigned>(At.begin(), At.end())};
+      if (Seen.insert(Item).second)
+        Todo.push_back(Item);
+    };
+    Next(&LI, {});
+    // Bytes of followed allocations the integer was stored into, and how
+    // many of them were looked up.
+    SmallVector<std::pair<Place, uint64_t>, 4> Kept;
+    size_t Looked = 0;
+    while (!Todo.empty() || Looked < Kept.size()) {
+      if (Seen.size() > MaxValues)
+        return false;
+      if (Todo.empty()) {
+        // Every access of a followed allocation that has not escaped is seen.
+        auto Reads = [&](const PointsTo &P, uint64_t Size) {
+          for (Place Q : P.Places)
+            for (size_t K = Looked; K < Kept.size(); ++K)
+              if (Kept[K].first.Object == Q.Object &&
+                  Range{Kept[K].first.Offset, Kept[K].second}.overlaps(
+                      Q.Offset, Size))
+                return true;
+          return false;
+        };
+        for (Function *F : Functions)
+          for (Instruction &I : instructions(*F)) {
+            if (auto *L = dyn_cast<LoadInst>(&I)) {
+              uint64_t Size;
+              if (!fixedStoreSize(DL, L->getType(), Size))
+                Size = UnknownLength;
+              if (!Reads(get(L->getPointerOperand()), Size))
+                continue;
+              if (L->getType()->isFPOrFPVectorTy())
+                continue;
+              if (!L->getType()->isIntegerTy())
+                return false;
+              Next(L, {});
+            } else if (auto *MT = dyn_cast<MemTransferInst>(&I)) {
+              if (Reads(get(MT->getRawSource()), UnknownLength))
+                return false;
+            }
+          }
+        Looked = Kept.size();
+        continue;
+      }
+      auto [V, At] = Todo.pop_back_val();
+      for (Use &U : V->uses()) {
+        auto *I = dyn_cast<Instruction>(U.getUser());
+        if (!I)
+          return false;
+        if (auto *IV = dyn_cast<InsertValueInst>(I)) {
+          ArrayRef<unsigned> Into = IV->getIndices();
+          if (U.getOperandNo() == InsertValueInst::getInsertedValueOperandIndex()) {
+            std::vector<unsigned> Deeper(Into.begin(), Into.end());
+            Deeper.insert(Deeper.end(), At.begin(), At.end());
+            Next(IV, Deeper);
+          } else if (Into.size() > At.size() ||
+                     !std::equal(Into.begin(), Into.end(), At.begin()))
+            // Unless the bits are replaced.
+            Next(IV, At);
+          continue;
+        }
+        if (auto *EV = dyn_cast<ExtractValueInst>(I)) {
+          ArrayRef<unsigned> From = EV->getIndices();
+          // Only what holds the bits.
+          if (From.size() <= At.size() &&
+              std::equal(From.begin(), From.end(), At.begin()))
+            Next(EV, ArrayRef<unsigned>(At).drop_front(From.size()));
+          continue;
+        }
+        if (isa<ICmpInst>(I) || isa<SwitchInst>(I) || isa<BranchInst>(I))
+          continue;
+        // An address keeps the provenance of its base, not of its offsets.
+        if (isa<GetElementPtrInst>(I) && U.getOperandNo() != 0)
+          continue;
+        if (auto *Sel = dyn_cast<SelectInst>(I)) {
+          if (U.getOperandNo() != 0)
+            Next(Sel, At);
+          continue;
+        }
+        if (isa<BinaryOperator>(I) || isa<PHINode>(I) || isa<FreezeInst>(I)) {
+          Next(I, At);
+          continue;
+        }
+        if (auto *C = dyn_cast<CastInst>(I)) {
+          Type *T = C->getType();
+          if (T->isFPOrFPVectorTy() ||
+              (T->isIntegerTy() && T->getIntegerBitWidth() < PointerBits))
+            continue;
+          if (!T->isIntegerTy())
+            return false;
+          Next(C, At);
+          continue;
+        }
+        // The length of a memory transfer or set is not stored anywhere.
+        if (isa<MemIntrinsic>(I) && U.getOperandNo() == 2)
+          continue;
+        if (auto *II = dyn_cast<IntrinsicInst>(I)) {
+          switch (II->getIntrinsicID()) {
+          case Intrinsic::smax:
+          case Intrinsic::smin:
+          case Intrinsic::umax:
+          case Intrinsic::umin:
+          case Intrinsic::abs:
+            Next(II, At);
+            continue;
+          case Intrinsic::assume:
+            continue;
+          default:
+            return false;
+          }
+        }
+        if (auto *CB = dyn_cast<CallBase>(I)) {
+          if (!CB->isArgOperand(&U) || CB->hasOperandBundles())
+            return false;
+          // An allocation or a release is taken not to publish its arguments
+          // (visitCall).
+          TargetLibraryInfo &TLI =
+              const_cast<TargetLibraryInfo &>(GetTLI(*CB->getFunction()));
+          if ((CB->getType()->isPointerTy() && isAllocationCall(CB, TLI)) ||
+              isDeallocationFunction(getFuncNameFromCall(CB), TLI))
+            continue;
+          auto *Callee =
+              dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+          if (!followed(*CB, Callee))
+            return false;
+          Next(Callee->getArg(CB->getArgOperandNo(&U)), At);
+          continue;
+        }
+        if (auto *SI = dyn_cast<StoreInst>(I)) {
+          if (U.getOperandNo() != 0 || SI->isVolatile() || SI->isAtomic())
+            return false;
+          // The bytes of the part that holds the bits.
+          Type *T = V->getType();
+          uint64_t Offset = 0;
+          for (unsigned Index : At) {
+            if (auto *ST = dyn_cast<StructType>(T)) {
+              Offset += DL.getStructLayout(ST)->getElementOffset(Index);
+              T = ST->getElementType(Index);
+            } else if (auto *AT = dyn_cast<ArrayType>(T)) {
+              T = AT->getElementType();
+              Offset += Index * (uint64_t)DL.getTypeAllocSize(T);
+            } else
+              return false;
+          }
+          uint64_t Size;
+          if (!fixedStoreSize(DL, T, Size))
+            return false;
+          const PointsTo &To = get(SI->getPointerOperand());
+          if (!To.onlyPlaces() || To.Overflowed)
+            return false;
+          for (Place Pl : To.Places) {
+            if (Objects[Pl.Object].Escaped)
+              return false;
+            Kept.push_back({{Pl.Object, Pl.Offset + (int64_t)Offset}, Size});
+          }
+          continue;
+        }
+        if (auto *Ret = dyn_cast<ReturnInst>(I)) {
+          Function *F = Ret->getFunction();
+          if (F == &Root || hasNonDerivativeAddressUse(*F) ||
+              RuleBodies.count(F))
+            return false;
+          // The callers that run; F's address is not taken.
+          for (const Use &FU : F->uses())
+            if (auto *Call = dyn_cast<CallBase>(FU.getUser()))
+              if (Call->isCallee(&FU) && Reachable.count(Call->getFunction()))
+                Next(Call, At);
+          continue;
+        }
+        return false;
+      }
+    }
+    return true;
   }
 
   void visitStore(StoreInst &SI) {
@@ -1239,7 +1657,19 @@ private:
     PointsTo Ptr = get(SI.getPointerOperand());
     if (T->isPointerTy()) {
       PointsTo Held = get(V);
-      // A pointer kept where it is not followed may be used unseen.
+      // A pointer kept where it is not followed may be used unseen. One that
+      // a custom rule stores through a shadow is kept in the shadow of the
+      // allocation, where derivatives of loads from it read it back
+      // (escapeContents), or, when Enzyme passed the argument itself for its
+      // shadow, in the allocation, which Ptr holds (followRule).
+      auto Shadow = ShadowStores.find(&SI);
+      if (Shadow != ShadowStores.end()) {
+        if (Shadow->second.Unknown)
+          escape(Held);
+        else
+          for (Place Pl : Shadow->second.Places)
+            update(Objects[Pl.Object].ShadowHeld, Held);
+      }
       if (Ptr.Unknown || Ptr.Const)
         escape(Held);
       if (Ptr.Const)
@@ -1384,17 +1814,15 @@ private:
   /// follow a bounded number of pointer-sized pieces from both bases. This
   /// does not assume the pieces hold pointers: contents and wholeField still
   /// check all overlapping writes and reads, including partial ones.
-  void visitIndexedTransfer(MemTransferInst &MT, const PointsTo &Source,
+  /// Returns false, having changed nothing, for a copy it does not follow.
+  bool visitIndexedTransfer(MemTransferInst &MT, const PointsTo &Source,
                             const PointsTo &Target, uint64_t Length) {
     unsigned Size = DL.getPointerSize();
     if (Length % Size || Length / Size > MaxAccesses || Source.Const ||
-        Source.Unknown || Target.Const || Target.Unknown) {
-      escape(Source);
-      escape(Target);
-      return;
-    }
+        Source.Unknown || Target.Const || Target.Unknown)
+      return false;
     if (!Source.onlyPlaces() || !Target.onlyPlaces())
-      return;
+      return true;
 
     // As with explicit loads and stores, a tag may disambiguate the field
     // from a header before the array even when the index has no lower bound.
@@ -1439,6 +1867,7 @@ private:
         }
       }
     }
+    return true;
   }
 
   void visitTransfer(MemTransferInst &MT) {
@@ -1449,27 +1878,34 @@ private:
     uint64_t Length = UnknownLength;
     if (auto *C = dyn_cast<ConstantInt>(MT.getLength()))
       Length = C->getZExtValue();
+    // The derivative of a copy in differentiated code reads the shadow of
+    // its source, also at a run-time index.
+    shadowRead(MT, Source);
+    bool Strided = false;
     for (Place Pl : Source.Places)
-      if (Pl.Offset.Stride)
-        return visitIndexedTransfer(MT, Source, Target, Length);
+      Strided |= Pl.Offset.Stride != 0;
     for (Place Pl : Target.Places)
-      if (Pl.Offset.Stride)
-        return visitIndexedTransfer(MT, Source, Target, Length);
+      Strided |= Pl.Offset.Stride != 0;
+    if (Strided && visitIndexedTransfer(MT, Source, Target, Length))
+      return;
+    // A copy of unknown length, or a strided copy visitIndexedTransfer does
+    // not follow, is not followed byte for byte: its source bytes are read,
+    // and its target bytes written, as by code that is not seen.
+    bool Tracked = !Strided && Length != UnknownLength;
     if (Target.Const)
       ConstantWriters.insert(MT.getFunction());
-    bool SeenTarget =
-        !Target.Unknown && !Target.Const && Length != UnknownLength;
-    bool SeenSource =
-        !Source.Unknown && !Source.Const && Length != UnknownLength;
-    bool ConstSource = Source.Const && !Source.Unknown &&
-                       Source.Places.empty() && Length != UnknownLength;
+    bool SeenTarget = Tracked && !Target.Unknown && !Target.Const;
+    bool SeenSource = Tracked && !Source.Unknown && !Source.Const;
+    bool ConstSource =
+        Tracked && Source.Const && !Source.Unknown && Source.Places.empty();
     for (Place From : Source.Places) {
       Object &O = Objects[From.Object];
       if (!SeenTarget) {
-        O.OtherReads.insert({From.Offset, Length});
+        if (O.OtherReads.insert({From.Offset, Length}).second)
+          Changed = true;
         leak(From, Length);
       }
-      if (Length != UnknownLength)
+      if (Tracked)
         for (Place To : Target.Places)
           O.CopiesOut.insert({To.Object, To.Offset, From.Offset, Length});
     }
@@ -1482,6 +1918,8 @@ private:
         otherWrite(O, {To.Offset, Length});
         holdsOther(O);
       }
+      if (!Tracked)
+        continue;
       for (Place From : Source.Places)
         O.CopiedFrom.insert(From.Object);
       if (SeenSource && !Source.Places.empty())
@@ -1684,15 +2122,19 @@ private:
     }
   }
 
-  /// Whatever an escaped allocation holds may be reached through it.
+  /// Whatever an escaped allocation holds may be reached through it. So may
+  /// what a custom rule keeps in its shadow, if that is read: unseen, or as
+  /// a shadow pointer by the derivative of differentiated code.
   void escapeContents() {
     for (unsigned O = 0; O < Objects.size(); ++O) {
-      if (!Objects[O].Escaped)
-        continue;
       SmallVector<unsigned, 4> Held;
-      for (auto &Field : Objects[O].Pointers)
-        for (Place Pl : Field.second.Places)
+      if (Objects[O].Escaped || Objects[O].ShadowRead)
+        for (Place Pl : Objects[O].ShadowHeld.Places)
           Held.push_back(Pl.Object);
+      if (Objects[O].Escaped)
+        for (auto &Field : Objects[O].Pointers)
+          for (Place Pl : Field.second.Places)
+            Held.push_back(Pl.Object);
       for (unsigned H : Held)
         escape(H);
     }
