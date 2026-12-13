@@ -1546,7 +1546,7 @@ private:
             Next(EV, ArrayRef<unsigned>(At).drop_front(From.size()));
           continue;
         }
-        if (isa<ICmpInst>(I) || isa<SwitchInst>(I) || isa<BranchInst>(I))
+        if (isa<ICmpInst>(I) || isa<SwitchInst>(I) || isAnyBranch(I))
           continue;
         // An address keeps the provenance of its base, not of its offsets.
         if (isa<GetElementPtrInst>(I) && U.getOperandNo() != 0)
