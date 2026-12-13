@@ -698,24 +698,104 @@ public:
   // can be reread from the new storage, which holds the same values, but the
   // reverse pass of what ran before the resize must add its adjoints into the
   // shadow storage that li read.
+  //
+  // A later call of a function that may resize an array counts as a resize
+  // when it may write the header li reads: Julia often leaves a push! loop in
+  // a function of its own, and that function moves the array just the same.
+  // The reverse function of split mode runs that function's reverse, which
+  // puts the shadow back on the storage li read and frees the storage the
+  // shadow was moved to, before the reverse of what came before the call.
   bool isJuliaArrayResizedAfter(llvm::Instruction &li) {
     auto obj = getBaseObject(li.getOperand(0));
+    auto header = llvm::MemoryLocation::getBeforeOrAfter(li.getOperand(0));
     bool resized = false;
     allFollowersOf(&li, [&](llvm::Instruction *inst2) {
       auto CB = llvm::dyn_cast<llvm::CallBase>(inst2);
-      if (!CB || CB->arg_size() == 0 ||
-          !isJuliaArrayResize(getFuncNameFromCall(CB)))
+      if (!CB)
         return false;
-      auto array = getBaseObject(CB->getArgOperand(0));
-      if (array == obj || !gutils->OrigAA->isNoAlias(
-                              llvm::MemoryLocation::getBeforeOrAfter(array),
-                              llvm::MemoryLocation::getBeforeOrAfter(obj))) {
+      if (CB->arg_size() > 0 && isJuliaArrayResize(getFuncNameFromCall(CB))) {
+        auto array = getBaseObject(CB->getArgOperand(0));
+        if (array == obj || !gutils->OrigAA->isNoAlias(
+                                llvm::MemoryLocation::getBeforeOrAfter(array),
+                                llvm::MemoryLocation::getBeforeOrAfter(obj))) {
+          resized = true;
+          return true;
+        }
+        return false;
+      }
+      if (llvm::isModSet(gutils->OrigAA->getModRefInfo(CB, header)) &&
+          mayReachJuliaArrayResize(CB)) {
         resized = true;
         return true;
       }
       return false;
     });
     return resized;
+  }
+
+  // Functions with a body, by whether a call of them may resize a Julia array
+  // (mayReachJuliaArrayResize).
+  std::map<llvm::Function *, bool> juliaArrayResizers;
+
+  // Whether a call that is not itself a resize may resize a Julia array: it
+  // reaches a resize through the bodies of the functions it calls, or it runs
+  // code no body shows. That is an indirect call, or a call of an external
+  // function that may write memory and is none of the allocators, write
+  // barriers and other runtime helpers below. Julia's dynamic dispatch
+  // (ijl_apply_generic, ijl_invoke) is such a call and may run a push!.
+  bool mayReachJuliaArrayResize(llvm::CallBase *CB) {
+    using namespace llvm;
+    SmallVector<Function *, 4> todo;
+    SmallPtrSet<Function *, 4> seen;
+    // Whether call itself may resize an array, else queue the body it runs.
+    auto resizes = [&](CallBase *call) -> bool {
+      if (call->onlyReadsMemory() || call->doesNotReturn())
+        return false;
+      auto F = getFunctionFromCall(call);
+      if (!F)
+        return true;
+      auto name = getFuncNameFromCall(call);
+      if (isJuliaArrayResize(name))
+        return true;
+      if (F->isIntrinsic() || F->onlyReadsMemory() || F->doesNotReturn())
+        return false;
+      if (F->empty())
+        return !(startsWith(name, "julia.") || isJuliaWriteBarrier(name) ||
+                 isAllocationFunction(name, gutils->TLI) ||
+                 isDeallocationFunction(name, gutils->TLI) ||
+                 isDebugFunction(F) || isMemFreeLibMFunction(name) ||
+                 startsWith(name, "ijl_box_") || startsWith(name, "jl_box_"));
+      auto found = juliaArrayResizers.find(F);
+      if (found != juliaArrayResizers.end())
+        return found->second;
+      if (seen.insert(F).second)
+        todo.push_back(F);
+      return false;
+    };
+    bool result = resizes(CB);
+    while (!result && !todo.empty()) {
+      auto F = todo.pop_back_val();
+      for (auto &BB : *F) {
+        for (auto &I : BB)
+          if (auto call = dyn_cast<CallBase>(&I))
+            if (resizes(call)) {
+              result = true;
+              break;
+            }
+        if (result)
+          break;
+      }
+    }
+    // Without a resize in reach, no function reached has one in its own
+    // reach either; with one, only the called function is known to reach it.
+    if (!result) {
+      for (auto F : seen)
+        juliaArrayResizers[F] = false;
+    } else if (auto F = getFunctionFromCall(CB)) {
+      if (!F->empty())
+        juliaArrayResizers[F] = true;
+    }
+    return result;
   }
 
   // The type of one lane's address of a derived (addrspace 13) shadow pointer,
