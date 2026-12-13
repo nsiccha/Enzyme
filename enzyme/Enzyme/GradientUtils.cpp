@@ -62,6 +62,7 @@
 #include "llvm/Support/AMDGPUMetadata.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/GenericDomTreeConstruction.h"
 #include "llvm/Support/TimeProfiler.h"
 
 #if LLVM_VERSION_MAJOR >= 14
@@ -12832,6 +12833,45 @@ bool GradientUtils::strongZeroFor(const llvm::Value *orig) {
   return selectMasked.count(orig);
 }
 
+namespace {
+// A throwing bounds check is an exit for LLVM's postdominator tree, but
+// cannot start the reverse pass. Run LLVM's usual postdominator construction
+// from just the normal returns. The reverse traversal then visits exactly
+// the blocks that can reach a return, without changing the primal CFG.
+struct ReturningPostDominatorTree : PostDominatorTree {
+  explicit ReturningPostDominatorTree(Function &F) {
+    Parent = &F;
+#if LLVM_VERSION_MAJOR >= 20
+    BlockNumberEpoch = F.getBlockNumberEpoch();
+#endif
+    for (auto &BB : F)
+      if (isa<ReturnInst>(BB.getTerminator()))
+        addRoot(&BB);
+    if (Roots.empty())
+      return;
+
+    using Builder = DomTreeBuilder::SemiNCAInfo<PostDomTreeBase<BasicBlock>>;
+#if LLVM_VERSION_MAJOR >= 24
+    Builder tree(*this, nullptr);
+#else
+    Builder tree(nullptr);
+#endif
+    tree.doFullDFSWalk(*this, Builder::AlwaysDescend);
+#if LLVM_VERSION_MAJOR >= 18
+    tree.runSemiNCA();
+#else
+    tree.runSemiNCA(*this);
+#endif
+    RootNode = createNode(nullptr);
+#if LLVM_VERSION_MAJOR >= 24
+    tree.attachNewSubtree(*this);
+#else
+    tree.attachNewSubtree(*this, RootNode);
+#endif
+  }
+};
+} // namespace
+
 // LLVM can speculate an instruction ahead of a conditional without forming a
 // select. For example, LICM hoists a square out of a loop while its only user
 // stays in one arm inside the loop. If execution skips that arm, the adjoint
@@ -12976,6 +13016,13 @@ void GradientUtils::computeSelectMasked() {
   for (const Value *V : noDerivative)
     selectMasked.insert(V);
 
+  // Share one tree across the worklist. Reuse the cached analysis when
+  // there are no exceptional exits.
+  std::optional<ReturningPostDominatorTree> returning;
+  PostDominatorTree *PDT = OrigPDT;
+  if (!notForAnalysis.empty())
+    PDT = &returning.emplace(*oldFunc);
+
   // Visit users first, so that protection propagates along a hoisted
   // expression, and revisit the operands of every newly protected
   // instruction. A phi merges paths and cannot itself be hoisted.
@@ -12987,7 +13034,7 @@ void GradientUtils::computeSelectMasked() {
   while (!pending.empty()) {
     auto *I = pending.pop_back_val();
     if (selectMasked.count(I) ||
-        !hasConditionalUses(*I, *OrigDT, *OrigPDT, selectMasked, noDerivative))
+        !hasConditionalUses(*I, *OrigDT, *PDT, selectMasked, noDerivative))
       continue;
     selectMasked.insert(I);
     for (const Value *op : I->operands())
