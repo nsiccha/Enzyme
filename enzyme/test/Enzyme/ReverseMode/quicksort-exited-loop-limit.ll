@@ -11,8 +11,11 @@
 ; partition's reverse counter is not set before its reverse starts.
 ; The second function sorts the active doubles themselves: there the stale
 ; counter gave wrong derivatives without crashing.
+; The third sorts indices by keys it only compares: its partition is wholly
+; inactive, and was read at its first round.
 ; CHECK-LABEL: define internal void @diffeqs(
 ; CHECK-LABEL: define internal void @diffeqsd(
+; CHECK-LABEL: define internal void @diffeqsk(
 
 declare ptr @malloc(i64)
 declare void @free(ptr)
@@ -338,9 +341,186 @@ define void @wtest(ptr %x, ptr %dx, i64 %n) {
   ret void
 }
 
+; The third sorts indices by keys it only compares, and adds the key at each
+; round's first position. The indices are a constant argument, so the
+; partition and its scans are wholly inactive and their reverse runs a single
+; iteration; the first position each recursive call is given must still be
+; rebuilt from the scan's trip count at the partition's last round, not its
+; first.
+define internal double @qsk(ptr %p, ptr %k, i64 %first, i64 %last, i64 %depth) {
+entry:
+  %p.prev = getelementptr i8, ptr %p, i64 -8
+  %len = sub nsw i64 %last, %first
+  %short = icmp slt i64 %len, 17
+  %spent = icmp eq i64 %depth, 0
+  %stop = or i1 %short, %spent
+  br i1 %stop, label %done, label %rounds.ph
+
+rounds.ph:
+  %kfirst = getelementptr inbounds double, ptr %k, i64 %first
+  %first1 = add nsw i64 %first, 1
+  %pfirst1 = getelementptr inbounds i64, ptr %p, i64 %first1
+  %pfirst = getelementptr i64, ptr %p, i64 %first
+  br label %round
+
+round:
+  %len.r = phi i64 [ %len, %rounds.ph ], [ %len.next, %recurse ]
+  %last.r = phi i64 [ %last, %rounds.ph ], [ %cut, %recurse ]
+  %s = phi double [ 0.000000e+00, %rounds.ph ], [ %s.next, %recurse ]
+  %depth.r = phi i64 [ %depth, %rounds.ph ], [ %dec, %recurse ]
+  %kf = load double, ptr %kfirst, align 8
+  %s.k = fadd double %s, %kf
+  %dec = add nsw i64 %depth.r, -1
+  %half = lshr i64 %len.r, 1
+  %ia = load i64, ptr %pfirst1, align 8
+  %ka.p = getelementptr inbounds double, ptr %k, i64 %ia
+  %ka = load double, ptr %ka.p, align 8
+  %pmid = getelementptr i64, ptr %pfirst, i64 %half
+  %ib = load i64, ptr %pmid, align 8
+  %kb.p = getelementptr inbounds double, ptr %k, i64 %ib
+  %kb = load double, ptr %kb.p, align 8
+  %ab = fcmp olt double %ka, %kb
+  %plast = getelementptr i64, ptr %p.prev, i64 %last.r
+  %ic = load i64, ptr %plast, align 8
+  %kc.p = getelementptr inbounds double, ptr %k, i64 %ic
+  %kc = load double, ptr %kc.p, align 8
+  br i1 %ab, label %ab.lt, label %ab.ge
+
+ab.lt:
+  %bc = fcmp olt double %kb, %kc
+  br i1 %bc, label %pick.b, label %ab.lt.c
+
+pick.b:
+  %r.b = load i64, ptr %pfirst, align 8
+  store i64 %ib, ptr %pfirst, align 8
+  store i64 %r.b, ptr %pmid, align 8
+  br label %partition
+
+ab.lt.c:
+  %ac = fcmp olt double %ka, %kc
+  %r.ac = load i64, ptr %pfirst, align 8
+  br i1 %ac, label %pick.c, label %pick.a
+
+pick.c:
+  store i64 %ic, ptr %pfirst, align 8
+  store i64 %r.ac, ptr %plast, align 8
+  br label %partition
+
+pick.a:
+  store i64 %ia, ptr %pfirst, align 8
+  store i64 %r.ac, ptr %pfirst1, align 8
+  br label %partition
+
+ab.ge:
+  %ac2 = fcmp olt double %ka, %kc
+  br i1 %ac2, label %pick.a2, label %ab.ge.c
+
+pick.a2:
+  %r.a2 = load i64, ptr %pfirst, align 8
+  store i64 %ia, ptr %pfirst, align 8
+  store i64 %r.a2, ptr %pfirst1, align 8
+  br label %partition
+
+ab.ge.c:
+  %bc2 = fcmp olt double %kb, %kc
+  %r.bc = load i64, ptr %pfirst, align 8
+  br i1 %bc2, label %pick.c2, label %pick.b2
+
+pick.c2:
+  store i64 %ic, ptr %pfirst, align 8
+  store i64 %r.bc, ptr %plast, align 8
+  br label %partition
+
+pick.b2:
+  store i64 %ib, ptr %pfirst, align 8
+  store i64 %r.bc, ptr %pmid, align 8
+  br label %partition
+
+partition:
+  %hi = phi i64 [ %down, %swap ], [ %last.r, %pick.b ], [ %last.r, %pick.c ], [ %last.r, %pick.a ], [ %last.r, %pick.a2 ], [ %last.r, %pick.c2 ], [ %last.r, %pick.b2 ]
+  %lo = phi i64 [ %up.next, %swap ], [ %first1, %pick.b ], [ %first1, %pick.c ], [ %first1, %pick.a ], [ %first1, %pick.a2 ], [ %first1, %pick.c2 ], [ %first1, %pick.b2 ]
+  %ipiv = load i64, ptr %pfirst, align 8
+  %kpiv.p = getelementptr inbounds double, ptr %k, i64 %ipiv
+  %kpiv = load double, ptr %kpiv.p, align 8
+  br label %scanup
+
+scanup:
+  %up = phi i64 [ %lo, %partition ], [ %up.next, %scanup ]
+  %pup = getelementptr inbounds i64, ptr %p, i64 %up
+  %iup = load i64, ptr %pup, align 8
+  %kup.p = getelementptr inbounds double, ptr %k, i64 %iup
+  %kup = load double, ptr %kup.p, align 8
+  %below = fcmp olt double %kup, %kpiv
+  %up.next = add nsw i64 %up, 1
+  br i1 %below, label %scanup, label %scandown.ph
+
+scandown.ph:
+  %pup.end = getelementptr inbounds i64, ptr %p, i64 %up
+  br label %scandown
+
+scandown:
+  %dn = phi i64 [ %down, %scandown ], [ %hi, %scandown.ph ]
+  %down = add nsw i64 %dn, -1
+  %pdown = getelementptr inbounds i64, ptr %p, i64 %down
+  %idown = load i64, ptr %pdown, align 8
+  %kdown.p = getelementptr inbounds double, ptr %k, i64 %idown
+  %kdown = load double, ptr %kdown.p, align 8
+  %above = fcmp olt double %kpiv, %kdown
+  br i1 %above, label %scandown, label %met
+
+met:
+  %crossed = icmp slt i64 %up, %down
+  br i1 %crossed, label %swap, label %recurse
+
+swap:
+  %pdown.s = getelementptr inbounds i64, ptr %p, i64 %down
+  store i64 %idown, ptr %pup.end, align 8
+  store i64 %iup, ptr %pdown.s, align 8
+  br label %partition
+
+recurse:
+  %cut = phi i64 [ %up, %met ]
+  %right = call double @qsk(ptr %p, ptr %k, i64 %cut, i64 %last.r, i64 %dec)
+  %s.next = fadd double %s.k, %right
+  %len.next = sub nsw i64 %cut, %first
+  %short.next = icmp slt i64 %len.next, 17
+  %spent.next = icmp eq i64 %dec, 0
+  %stop.next = select i1 %short.next, i1 true, i1 %spent.next
+  br i1 %stop.next, label %done, label %round
+
+done:
+  %res = phi double [ 0.000000e+00, %entry ], [ %s.next, %recurse ]
+  ret double %res
+}
+
+; The sum of the keys at the first position of each round of each call.
+define double @kloss(ptr %x, ptr %p, i64 %n) {
+entry:
+  br label %fill
+
+fill:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %fill ]
+  %slot = getelementptr inbounds i64, ptr %p, i64 %i
+  store i64 %i, ptr %slot, align 8
+  %i.next = add nuw nsw i64 %i, 1
+  %filled = icmp eq i64 %i.next, %n
+  br i1 %filled, label %sort, label %fill
+
+sort:
+  %s = call double @qsk(ptr %p, ptr %x, i64 0, i64 %n, i64 64)
+  ret double %s
+}
+
+define void @ktest(ptr %x, ptr %dx, ptr %p, i64 %n) {
+  call void (...) @__enzyme_autodiff(ptr @kloss, metadata !"enzyme_dup", ptr %x, ptr %dx, metadata !"enzyme_const", ptr %p, metadata !"enzyme_const", i64 %n)
+  ret void
+}
+
 ; Each x[k] is summed once, so every partial derivative of loss is one (exit
 ; code bit 1). Then each partial derivative of wloss is the weight of the
-; position its double was moved to (bit 2).
+; position its double was moved to (bit 2). Each partial derivative of kloss
+; counts the rounds starting at its key's position, so the sum of each key
+; times its derivative is kloss itself (bit 4).
 define i32 @main() {
 entry:
   %x = call ptr @malloc(i64 8024)
@@ -427,8 +607,43 @@ wcheck:
   %bad2.next = or i32 %bad2, %w2
   %c.next = add nuw i64 %c, 1
   %wchecked = icmp eq i64 %c.next, 1003
-  br i1 %wchecked, label %exit, label %wcheck
+  br i1 %wchecked, label %kinit, label %wcheck
 
-exit:
-  ret i32 %bad2.next
+kinit:
+  %e = phi i64 [ 0, %wcheck ], [ %e.next, %kinit ]
+  %es = mul i64 %e, 7919
+  %ev = urem i64 %es, 1003
+  %ef = uitofp i64 %ev to double
+  %xe = getelementptr inbounds double, ptr %x, i64 %e
+  store double %ef, ptr %xe, align 8
+  %dxe = getelementptr inbounds double, ptr %dx, i64 %e
+  store double 0.000000e+00, ptr %dxe, align 8
+  %e.next = add nuw i64 %e, 1
+  %kinited = icmp eq i64 %e.next, 1003
+  br i1 %kinited, label %kgrad, label %kinit
+
+kgrad:
+  %p = call ptr @malloc(i64 8024)
+  call void @ktest(ptr %x, ptr %dx, ptr %p, i64 1003)
+  %kl = call double @kloss(ptr %x, ptr %p, i64 1003)
+  br label %kdot
+
+kdot:
+  %f = phi i64 [ 0, %kgrad ], [ %f.next, %kdot ]
+  %dot = phi double [ 0.000000e+00, %kgrad ], [ %dot.next, %kdot ]
+  %xf = getelementptr inbounds double, ptr %x, i64 %f
+  %xfv = load double, ptr %xf, align 8
+  %dxf = getelementptr inbounds double, ptr %dx, i64 %f
+  %df = load double, ptr %dxf, align 8
+  %term = fmul double %xfv, %df
+  %dot.next = fadd double %dot, %term
+  %f.next = add nuw i64 %f, 1
+  %dotted = icmp eq i64 %f.next, 1003
+  br i1 %dotted, label %kcheck, label %kdot
+
+kcheck:
+  %wrong3 = fcmp une double %dot.next, %kl
+  %w3 = select i1 %wrong3, i32 4, i32 0
+  %bad3 = or i32 %bad2.next, %w3
+  ret i32 %bad3
 }

@@ -8354,13 +8354,15 @@ Value *GradientUtils::lookupExitedLoopLimit(
     }
   // Each of them ran its last iteration before position, within the last
   // iteration of the loop around it, so read their limits from the outermost.
+  // That holds for a wholly inactive dynamic loop too: its reverse runs a
+  // single iteration (assumeDynamicLoopOfSizeOne), but the caches read here
+  // keep an entry for each of its iterations, and what it left at its exit is
+  // what its last iteration computed.
   for (auto I = exited.rbegin(), E = exited.rend(); I != E; ++I) {
     Loop *L = LI.getLoopFor(I->header);
     Value *lim;
     if (!I->dynamic)
       lim = lookupM(I->trueLimit, BuilderM, atExit);
-    else if (assumeDynamicLoopOfSizeOne(L))
-      lim = ConstantInt::get(I->var->getType(), 0);
     else
       lim = lookupValueFromCache(
           I->var->getType(), /*forwardPass*/ false, BuilderM,
