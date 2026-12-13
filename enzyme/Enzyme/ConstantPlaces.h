@@ -42,6 +42,8 @@
 /// active pointers (a C++ lambda capturing by reference, a context struct)
 /// therefore hands its callees a pointer they must treat as active, and the
 /// only derivative storage Enzyme has for it is the constant data itself.
+/// The same holds for a pointer chosen at run time between constant and other
+/// data, the constant data of a global included.
 ///
 /// Starting from \p Root and the activities of its arguments, follow the
 /// pointers to data of constant arguments through \p Root and the functions
@@ -55,9 +57,16 @@
 /// copies of the functions concerned, in which loads from those slots are
 /// marked "enzyme_inactive", pointer stores into them and copies of constant
 /// data whose pointers are only read back from such slots are marked
-/// ConstantPlaceStoreMD, and the arguments in \p ConstantData carry
-/// ConstantArgumentDataAttr. The copies are appended to \p Clones; the
-/// original functions are not changed. Returns nullptr if nothing is proven.
+/// ConstantPlaceStoreMD. In the copies, a read through a pointer chosen between
+/// constant and other data also becomes a branch that reads either through a
+/// pointer of its own.
+///
+/// The arguments in \p ConstantData, and the loads and calls that give back a
+/// pointer to constant data kept in memory, carry ConstantArgumentDataAttr in
+/// the copies, and instructions that move the address of such memory carry
+/// ConstantArgumentAddressMD. The copies are appended to \p Clones; the
+/// original functions are not changed. Returns nullptr if the copies would not
+/// differ.
 llvm::Function *specializeConstantPlaces(
     llvm::Function &Root, llvm::ArrayRef<DIFFE_TYPE> ArgActivity,
     llvm::function_ref<const llvm::TargetLibraryInfo &(llvm::Function &)>

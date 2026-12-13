@@ -39,6 +39,13 @@
 // The marks describe one differentiation request, so they are placed on
 // copies of the functions concerned, never on the functions themselves.
 //
+// The same holds within one function for a pointer chosen at run time between
+// constant and other data (c ? x : past, or c ? x : table with a constant
+// global). Its derivative pointer would have to be the constant data itself
+// where that side is chosen. In the copies, a read through such a pointer
+// becomes a branch that reads the constant data or the other data, each through
+// a pointer that is never the other (MergeSplitter).
+//
 //===----------------------------------------------------------------------===//
 
 #include "ConstantPlaces.h"
@@ -46,18 +53,22 @@
 #include "LibraryFuncs.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/TypeBasedAliasAnalysis.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/ValueHandle.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 
 #include <algorithm>
@@ -92,6 +103,15 @@ constexpr unsigned MaxRounds = 64;
 /// and MaxRounds this keeps the analysis linear in the size of the reachable
 /// functions.
 constexpr size_t MaxAccesses = 128;
+
+/// The most times the functions are followed again after reads through merged
+/// pointers were split. A pointer read through a merged one is merged in turn,
+/// so each round reaches one load further.
+constexpr unsigned MaxSplits = 8;
+
+/// The most merged pointers one call may read through for it to be split.
+/// Each one doubles the number of its copies.
+constexpr size_t MaxMergedArguments = 3;
 
 /// Length of a memory transfer whose length is not a constant.
 constexpr uint64_t UnknownLength = std::numeric_limits<uint64_t>::max();
@@ -163,6 +183,8 @@ struct PointsTo {
   bool Const = false;
   /// Anything the analysis does not follow.
   bool Unknown = false;
+  /// Something Unknown that is not the data of a constant global.
+  bool Elsewhere = false;
   /// More than MaxObjects allocations were merged; Places is no longer
   /// extended.
   bool Overflowed = false;
@@ -170,6 +192,7 @@ struct PointsTo {
   SmallVector<Place, 2> Places;
 
   bool onlyPlaces() const { return !Const && !Unknown && !Places.empty(); }
+  void setUnknown() { Unknown = Elsewhere = true; }
 };
 
 /// A range of bytes of an allocation.
@@ -352,6 +375,18 @@ static bool hasNonDerivativeAddressUse(const Function &F) {
   return false;
 }
 
+/// The pointers of one function that may refer to constant data or to other
+/// data, depending on a choice made in that function, and the reads through
+/// them.
+struct MergedPointers {
+  /// The merges of constant and other pointers, and what is computed from them.
+  SmallPtrSet<const Value *, 16> Merged;
+  /// The operands of Merged that only refer to constant data, or to nothing.
+  SmallPtrSet<const Value *, 16> Constant;
+  /// The operands that only read through a pointer in Merged.
+  MapVector<Instruction *, SmallVector<unsigned, 1>> Reads;
+};
+
 class ConstantPlaceAnalysis {
   Function &Root;
   const DataLayout &DL;
@@ -419,6 +454,12 @@ class ConstantPlaceAnalysis {
   // pointer-sized slots. Both ends must agree on whether a shadow is needed.
   std::set<std::pair<Place, Place>> IndexedCopies;
   std::map<Place, bool> Proven;
+  /// Set by run(): nothing is written through a pointer to constant data that
+  /// marking it, or splitting a merge with it, could hide (ConstantWriters).
+  bool MayMark = false;
+  /// Allocations that lead to memory which a pointer to constant data is read
+  /// back from by a load that is not proven (findReadBack).
+  std::set<unsigned> ReadBack;
 
 public:
   ConstantPlaceAnalysis(
@@ -440,7 +481,7 @@ public:
           ArgActivity[Arg.getArgNo()] == DIFFE_TYPE::CONSTANT)
         P.Const = true;
       else
-        P.Unknown = true;
+        P.setUnknown();
     }
 
     for (unsigned Round = 0;; ++Round) {
@@ -465,7 +506,8 @@ public:
         return false;
       ConstantWritten |= ConstantWriters.count(F) != 0;
     }
-    if (Prove && !ConstantWritten)
+    MayMark = Prove && !ConstantWritten;
+    if (MayMark)
       prove();
     return true;
   }
@@ -496,6 +538,121 @@ public:
   /// Whether \p Arg may refer to data of a constant argument of Root.
   bool constantData(const Argument &Arg) {
     return Arg.getType()->isPointerTy() && get(&Arg).Const;
+  }
+
+  /// Whether \p I, a load or call, may read a pointer to data of a constant
+  /// argument back out of followed memory, or return one. Nothing in the code
+  /// around \p I shows that such a pointer comes from the argument.
+  bool recoversConstantData(const Instruction &I) {
+    if (auto *LI = dyn_cast<LoadInst>(&I))
+      return LI->getType()->isPointerTy() && get(LI).Const &&
+             !get(LI->getPointerOperand()).Places.empty();
+    if (!isa<CallBase>(I) || isa<IntrinsicInst>(I))
+      return false;
+    if (get(&I).Const)
+      return true;
+    auto Found = Aggregates.find(&I);
+    return Found != Aggregates.end() &&
+           llvm::any_of(Found->second,
+                        [](const auto &Field) { return Field.second.Const; });
+  }
+
+  /// Find the allocations that hold a pointer to constant data which code in
+  /// \p Differentiated reads back, though not only such pointers, and those
+  /// such an allocation can be reached from. Where the address of one stands
+  /// in for a derivative pointer, the constant data does as well.
+  void findReadBack(ArrayRef<Function *> Differentiated) {
+    for (Function *F : Differentiated)
+      for (Instruction &I : instructions(*F))
+        if (auto *LI = dyn_cast<LoadInst>(&I))
+          if (recoversConstantData(I) && !provenPlaces(LI->getPointerOperand()))
+            for (Place Pl : get(LI->getPointerOperand()).Places)
+              ReadBack.insert(Pl.Object);
+    for (bool Grown = !ReadBack.empty(); Grown;) {
+      Grown = false;
+      for (unsigned i = 0; i < Objects.size(); ++i) {
+        const Object &O = Objects[i];
+        if (ReadBack.count(i))
+          for (unsigned From : O.CopiedFrom)
+            Grown |= ReadBack.insert(From).second;
+        else if (llvm::any_of(O.Pointers, [&](const auto &Field) {
+                   return inReadBack(Field.second);
+                 }))
+          Grown |= ReadBack.insert(i).second;
+      }
+    }
+  }
+
+  /// Whether \p I keeps, or chooses between, addresses of which one leads to a
+  /// pointer to constant data that is read back (findReadBack).
+  bool movesReadBack(const Instruction &I) {
+    auto Leads = [&](const Value *V) {
+      return V->getType()->isPointerTy() && inReadBack(get(V));
+    };
+    if (ReadBack.empty())
+      return false;
+    if (auto *SI = dyn_cast<StoreInst>(&I))
+      return Leads(SI->getValueOperand());
+    if (auto *MT = dyn_cast<MemTransferInst>(&I))
+      return Leads(MT->getRawSource());
+    return (isa<PHINode>(I) || isa<SelectInst>(I) || isa<InsertValueInst>(I) ||
+            isa<ReturnInst>(I)) &&
+           llvm::any_of(I.operands(), [&](const Use &U) { return Leads(U); });
+  }
+
+  /// Find the pointers in \p F that are chosen at run time between constant
+  /// and other data, and the reads through them. With \p Slots, find those
+  /// chosen between slots that lead to constant data only and slots that lead
+  /// to other data instead, and the pointers read through them.
+  void findMerges(Function &F, bool Slots, MergedPointers &M) {
+    if (!MayMark)
+      return;
+    auto ConstantSide = [&](const Value *V) {
+      return Slots ? constantSlots(V) : constantSide(V);
+    };
+    SmallVector<Instruction *, 8> Todo;
+    for (Instruction &I : instructions(F)) {
+      if (!I.getType()->isPointerTy() ||
+          (!isa<PHINode>(I) && !isa<SelectInst>(I)))
+        continue;
+      bool AnyConstant = false, AnyOther = false;
+      for (const Use &Arm : mergedOperands(I)) {
+        // Null, or a pointer of which nothing is known to be data.
+        const PointsTo &P = get(Arm);
+        if (!P.Const && !P.Unknown && P.Places.empty())
+          continue;
+        (ConstantSide(Arm) ? AnyConstant : AnyOther) = true;
+      }
+      if (AnyConstant && AnyOther && M.Merged.insert(&I).second)
+        Todo.push_back(&I);
+    }
+    while (!Todo.empty()) {
+      Instruction *V = Todo.pop_back_val();
+      for (Use &U : V->uses()) {
+        auto *I = dyn_cast<Instruction>(U.getUser());
+        if (!I)
+          continue;
+        bool Derived =
+            I->getType()->isPointerTy() &&
+            ((isa<GetElementPtrInst>(I) && U.getOperandNo() == 0) ||
+             isa<BitCastInst>(I) || isa<AddrSpaceCastInst>(I) ||
+             isa<FreezeInst>(I) || isa<PHINode>(I) || isa<SelectInst>(I));
+        if (Derived) {
+          if (M.Merged.insert(I).second)
+            Todo.push_back(I);
+        } else if (onlyReads(*I, U) &&
+                   (!Slots || !isa<LoadInst>(I) || loadsMerged(*I))) {
+          M.Reads[I].push_back(U.getOperandNo());
+        }
+      }
+    }
+    M.Reads.remove_if([](const auto &Read) {
+      return Read.second.size() > MaxMergedArguments;
+    });
+    for (const Value *V : M.Merged)
+      for (const Use &Op : mergedOperands(*cast<Instruction>(V)))
+        if (!M.Merged.count(Op) && ConstantSide(Op))
+          M.Constant.insert(Op);
   }
 
   /// Whether \p MT copies data of a constant argument into followed memory
@@ -530,6 +687,94 @@ public:
   }
 
 private:
+  /// The operands of \p I, a merge or an address computation, that its pointer
+  /// is derived from.
+  static iterator_range<User::const_op_iterator>
+  mergedOperands(const Instruction &I) {
+    if (isa<PHINode>(I))
+      return I.operands();
+    if (isa<SelectInst>(I))
+      return make_range(I.op_begin() + 1, I.op_end());
+    return make_range(I.op_begin(), I.op_begin() + 1);
+  }
+
+  /// Whether \p V only refers to data of a constant argument, to a constant
+  /// global, or to nothing.
+  bool constantSide(const Value *V) {
+    const PointsTo &P = get(V);
+    return !P.Elsewhere && P.Places.empty();
+  }
+
+  bool inReadBack(const PointsTo &P) const {
+    return llvm::any_of(P.Places,
+                        [&](Place Pl) { return ReadBack.count(Pl.Object); });
+  }
+
+  /// Whether \p V only refers to slots of followed allocations from which no
+  /// pointers but those to constant data or constant globals are reached, and
+  /// one is.
+  bool constantSlots(const Value *V) {
+    const PointsTo &P = get(V);
+    if (!P.onlyPlaces())
+      return false;
+    bool AnyConstant = false;
+    std::set<unsigned> Seen;
+    SmallVector<unsigned, 4> Todo;
+    auto Follow = [&](const PointsTo &To) {
+      AnyConstant |= To.Const || To.Unknown;
+      for (Place Pl : To.Places)
+        if (Seen.insert(Pl.Object).second)
+          Todo.push_back(Pl.Object);
+      return !To.Elsewhere;
+    };
+    Follow(P);
+    while (!Todo.empty()) {
+      const Object &O = Objects[Todo.pop_back_val()];
+      if (O.Escaped)
+        return false;
+      AnyConstant |= !O.ConstCopies.empty();
+      for (const auto &Field : O.Pointers)
+        if (!Follow(Field.second))
+          return false;
+    }
+    return AnyConstant;
+  }
+
+  /// Whether \p I loads a pointer that may refer to anything but followed
+  /// allocations.
+  bool loadsMerged(const Instruction &I) {
+    auto *LI = dyn_cast<LoadInst>(&I);
+    if (!LI || !LI->isSimple() || !LI->getType()->isPointerTy())
+      return false;
+    return get(LI).Const || get(LI).Unknown;
+  }
+
+  /// Whether \p I does nothing with its pointer operand \p U but read
+  /// through it, so that \p I may be repeated for each pointer that \p U
+  /// merges.
+  bool onlyReads(const Instruction &I, const Use &U) {
+    Type *T = I.getType();
+    bool NoPointer =
+        T->isVoidTy() || T->isFPOrFPVectorTy() || T->isIntOrIntVectorTy();
+    if (auto *LI = dyn_cast<LoadInst>(&I))
+      return LI->isSimple() && (NoPointer || T->isPointerTy());
+    if (!NoPointer)
+      return false;
+    if (auto *MT = dyn_cast<MemTransferInst>(&I))
+      return &U == &MT->getRawSourceUse() && !MT->isVolatile();
+    auto *CI = dyn_cast<CallInst>(&I);
+    if (!CI || isa<IntrinsicInst>(CI) || !CI->isArgOperand(&U))
+      return false;
+    auto *Callee =
+        dyn_cast<Function>(CI->getCalledOperand()->stripPointerCasts());
+    unsigned Arg = CI->getArgOperandNo(&U);
+    return Callee && !Callee->getName().contains("__enzyme_") &&
+           !CI->hasOperandBundles() && !CI->isMustTailCall() &&
+           !CI->isConvergent() && !CI->cannotDuplicate() &&
+           !CI->isByValArgument(Arg) && CI->onlyReadsMemory(Arg) &&
+           CI->doesNotCapture(Arg);
+  }
+
   void reach(Function &F) {
     if (!Reachable.insert(&F).second)
       return;
@@ -698,7 +943,8 @@ private:
         // Constant data is not followed: what is written through its shadow,
         // which may be itself, escapes, as through an unknown pointer.
         PointsTo As;
-        As.Unknown = Of.Unknown || Of.Const;
+        if (Of.Unknown || Of.Const)
+          As.setUnknown();
         As.Places = Of.Places;
         update(Values[G->getArg(Shadow)], As);
         auto &[Stores, Only] = Through[Arg.getArgNo()];
@@ -706,7 +952,8 @@ private:
           PointsTo Written = As;
           // An address that may be derived from something else keeps what it
           // stores nowhere known.
-          Written.Unknown |= !Only;
+          if (!Only)
+            Written.setUnknown();
           update(ShadowStores[SI], Written);
         }
       }
@@ -856,15 +1103,15 @@ private:
   /// \p Formal receives what the analysis does not see.
   void unknownFormal(Argument &Formal) {
     if (Formal.getType()->isAggregateType()) {
-      if (!Values[&Formal].Unknown) {
-        Values[&Formal].Unknown = true;
+      if (!Values[&Formal].Elsewhere) {
+        Values[&Formal].setUnknown();
         Changed = true;
       }
     } else if (!Formal.getType()->isPointerTy()) {
       if (CarryingFormals.insert(&Formal).second)
         Changed = true;
-    } else if (!Values[&Formal].Unknown) {
-      Values[&Formal].Unknown = true;
+    } else if (!Values[&Formal].Elsewhere) {
+      Values[&Formal].setUnknown();
       Changed = true;
     }
   }
@@ -873,14 +1120,21 @@ private:
     static const PointsTo Nothing;
     static const PointsTo Anything = [] {
       PointsTo P;
+      P.setUnknown();
+      return P;
+    }();
+    static const PointsTo ConstantGlobal = [] {
+      PointsTo P;
       P.Unknown = true;
       return P;
     }();
     if (isa<ConstantPointerNull>(V) || isa<UndefValue>(V) ||
         isa<ConstantAggregateZero>(V))
       return Nothing;
-    if (isa<Constant>(V))
-      return Anything;
+    if (isa<Constant>(V)) {
+      auto *G = dyn_cast<GlobalVariable>(getUnderlyingObject(V));
+      return G && G->isConstant() ? ConstantGlobal : Anything;
+    }
     auto Found = Values.find(V);
     return Found == Values.end() ? Nothing : Found->second;
   }
@@ -930,8 +1184,12 @@ private:
       Into.Const = Grew = true;
     if (From.Unknown && !Into.Unknown)
       Into.Unknown = Grew = true;
-    if (From.Overflowed && !Into.Overflowed)
-      Into.Overflowed = Into.Unknown = Grew = true;
+    if (From.Elsewhere && !Into.Elsewhere)
+      Into.Elsewhere = Grew = true;
+    if (From.Overflowed && !Into.Overflowed) {
+      Into.Overflowed = Grew = true;
+      Into.setUnknown();
+    }
     for (Place Pl : From.Places) {
       if (Into.Overflowed) {
         // What the pointer may refer to is no longer listed, so writes
@@ -962,7 +1220,8 @@ private:
     if (!Into.Overflowed && Into.Places.size() > MaxPlaces)
       widen(Into.Places);
     if (!Into.Overflowed && Into.Places.size() > MaxObjects) {
-      Into.Overflowed = Into.Unknown = Grew = true;
+      Into.Overflowed = Grew = true;
+      Into.setUnknown();
       escape(Into);
     }
     return Grew;
@@ -1183,20 +1442,20 @@ private:
     Object &O = Objects[Pl.Object];
     unsigned PointerSize = DL.getPointerSize();
     if (O.Escaped) {
-      Result.Unknown = true;
+      Result.setUnknown();
     } else {
       // Only bytes stored as this pointer are known to hold it.
       for (const Range &R : O.OtherWrites)
         if (R.overlaps(Pl.Offset, PointerSize) &&
             mayAlias(O, Pl.Offset, R.Tag)) {
-          Result.Unknown = true;
+          Result.setUnknown();
           break;
         }
       for (auto &Field : O.Pointers)
         if (Range{Field.first, PointerSize}.overlaps(Pl.Offset, PointerSize) &&
             mayAlias(O, Pl.Offset, Field.first) &&
             !Range{Field.first, PointerSize}.aligned(Pl.Offset)) {
-          Result.Unknown = true;
+          Result.setUnknown();
           break;
         }
       for (const Range &R : O.ConstCopies)
@@ -1278,8 +1537,8 @@ private:
 
   void setUnknown(Instruction &I) {
     PointsTo &P = Values[&I];
-    if (!P.Unknown) {
-      P.Unknown = true;
+    if (!P.Elsewhere) {
+      P.setUnknown();
       Changed = true;
     }
   }
@@ -1417,7 +1676,8 @@ private:
       PointsTo Result;
       // A pointer kept in constant data refers to constant data.
       Result.Const = Ptr.Const;
-      Result.Unknown = Ptr.Unknown;
+      if (Ptr.Unknown)
+        Result.setUnknown();
       shadowRead(LI, Ptr);
       for (Place Pl : Ptr.Places) {
         Objects[Pl.Object].PointerReads.insert(Pl.Offset);
@@ -1747,6 +2007,7 @@ private:
     PointsTo Result;
     Result.Const = Base.Const;
     Result.Unknown = Base.Unknown;
+    Result.Elsewhere = Base.Elsewhere;
     unsigned Width = DL.getIndexTypeSizeInBits(GEP.getType());
     APInt Offset(Width, 0);
     bool Known = Width <= 64 && GEP.accumulateConstantOffset(DL, Offset);
@@ -1805,7 +2066,7 @@ private:
                            Step)});
       else {
         escape(Pl.Object);
-        Result.Unknown = true;
+        Result.setUnknown();
       }
     }
     std::sort(Result.Places.begin(), Result.Places.end());
@@ -2373,6 +2634,191 @@ private:
   }
 };
 
+/// Splits the reads through merged pointers in a copy of a function: each
+/// becomes a branch on whether the pointer refers to constant data, with the
+/// read through a pointer that is only ever constant on one side and one that
+/// never is on the other. What the function computes does not change, whatever
+/// the analysis found: it only decides which operand belongs to which side.
+class MergeSplitter {
+  /// A pointer as a constant and an other pointer, and which of them it is.
+  /// The one that it is not is poison, and no read goes through it.
+  struct Sides {
+    WeakTrackingVH Constant, Other, IsConstant;
+  };
+  SmallPtrSet<Value *, 16> Merged, Constant;
+  MapVector<Instruction *, SmallVector<unsigned, 1>> Reads;
+  DenseMap<Value *, Sides> Split;
+
+  Sides split(Value *V) {
+    auto Found = Split.find(V);
+    if (Found != Split.end())
+      return Found->second;
+    LLVMContext &Ctx = V->getContext();
+    Value *Neither = PoisonValue::get(V->getType());
+    if (!Merged.count(V)) {
+      bool IsConstant = Constant.count(V);
+      return {IsConstant ? V : Neither, IsConstant ? Neither : V,
+              ConstantInt::getBool(Ctx, IsConstant)};
+    }
+    auto *I = cast<Instruction>(V);
+    IRBuilder<> B(I);
+    if (auto *Phi = dyn_cast<PHINode>(I)) {
+      unsigned N = Phi->getNumIncomingValues();
+      PHINode *C = B.CreatePHI(I->getType(), N, I->getName() + ".const");
+      PHINode *O = B.CreatePHI(I->getType(), N, I->getName() + ".other");
+      PHINode *Is = B.CreatePHI(B.getInt1Ty(), N, I->getName() + ".isconst");
+      // A loop may lead back here.
+      Split[V] = {C, O, Is};
+      for (unsigned i = 0; i < N; ++i) {
+        Sides In = split(Phi->getIncomingValue(i));
+        BasicBlock *From = Phi->getIncomingBlock(i);
+        C->addIncoming(In.Constant, From);
+        O->addIncoming(In.Other, From);
+        Is->addIncoming(In.IsConstant, From);
+      }
+      // A pointer that is advanced in a loop stays on the side it started on.
+      if (Value *Same = Is->hasConstantValue()) {
+        Is->replaceAllUsesWith(Same);
+        Is->eraseFromParent();
+      }
+      return Split[V];
+    }
+    Sides Result;
+    if (auto *Sel = dyn_cast<SelectInst>(I)) {
+      Sides T = split(Sel->getTrueValue()), F = split(Sel->getFalseValue());
+      Value *If = Sel->getCondition();
+      auto Pick = [&](Value *True, Value *False, const char *Name) -> Value * {
+        if (True == False || isa<PoisonValue>(False))
+          return True;
+        if (isa<PoisonValue>(True))
+          return False;
+        return B.CreateSelect(If, True, False, I->getName() + Name);
+      };
+      Result.Constant = Pick(T.Constant, F.Constant, ".const");
+      Result.Other = Pick(T.Other, F.Other, ".other");
+      auto *IsT = dyn_cast<ConstantInt>(T.IsConstant);
+      auto *IsF = dyn_cast<ConstantInt>(F.IsConstant);
+      if (IsT && IsF && IsT != IsF)
+        Result.IsConstant =
+            IsT->isOne() ? If : B.CreateNot(If, I->getName() + ".isconst");
+      else
+        Result.IsConstant = Pick(T.IsConstant, F.IsConstant, ".isconst");
+    } else {
+      Sides Of = split(I->getOperand(0));
+      auto Derive = [&](Value *From, const char *Name) -> Value * {
+        if (isa<PoisonValue>(From))
+          return Neither;
+        Instruction *Copy = I->clone();
+        Copy->setOperand(0, From);
+        return B.Insert(Copy, I->getName() + Name);
+      };
+      Result.Constant = Derive(Of.Constant, ".const");
+      Result.Other = Derive(Of.Other, ".other");
+      Result.IsConstant = Of.IsConstant;
+    }
+    Split[V] = Result;
+    return Result;
+  }
+
+  /// Repeat \p I for either side of its operand \p Op. The copies are added
+  /// to \p Copies.
+  static void branch(Instruction *I, unsigned Op, const Sides &Of,
+                     SmallVectorImpl<Instruction *> &Copies) {
+    if (auto *Known = dyn_cast<ConstantInt>(Of.IsConstant)) {
+      I->setOperand(Op, Known->isOne() ? Of.Constant : Of.Other);
+      Copies.push_back(I);
+      return;
+    }
+    LLVMContext &Ctx = I->getContext();
+    BasicBlock *Head = I->getParent();
+    Function *F = Head->getParent();
+    BasicBlock *Tail =
+        Head->splitBasicBlock(I->getIterator(), Head->getName() + ".read");
+    Head->getTerminator()->eraseFromParent();
+    BasicBlock *SideOf[2];
+    for (bool IsConstant : {true, false}) {
+      BasicBlock *Side = BasicBlock::Create(
+          Ctx, Head->getName() + (IsConstant ? ".const" : ".other"), F, Tail);
+      SideOf[IsConstant] = Side;
+      IRBuilder<> B(Side);
+      B.SetCurrentDebugLocation(I->getDebugLoc());
+      Instruction *Copy = I->clone();
+      Copy->setOperand(Op, IsConstant ? Of.Constant : Of.Other);
+      B.Insert(Copy, I->getName());
+      B.CreateBr(Tail);
+      Copies.push_back(Copy);
+    }
+    IRBuilder<> B(Head);
+    B.SetCurrentDebugLocation(I->getDebugLoc());
+    B.CreateCondBr(Of.IsConstant, SideOf[true], SideOf[false]);
+    if (!I->getType()->isVoidTy()) {
+      IRBuilder<> Join(I);
+      PHINode *Result = Join.CreatePHI(I->getType(), 2);
+      Result->takeName(I);
+      Result->addIncoming(Copies[Copies.size() - 2], SideOf[true]);
+      Result->addIncoming(Copies[Copies.size() - 1], SideOf[false]);
+      I->replaceAllUsesWith(Result);
+    }
+    I->eraseFromParent();
+  }
+
+public:
+  /// \p Map takes the function \p M describes to its copy.
+  MergeSplitter(const MergedPointers &M, ValueToValueMapTy &Map) {
+    auto Copied = [&](const Value *V) -> Value * {
+      auto Found = Map.find(V);
+      return Found == Map.end() ? const_cast<Value *>(V) : &*Found->second;
+    };
+    for (const Value *V : M.Merged)
+      Merged.insert(Copied(V));
+    for (const Value *V : M.Constant)
+      Constant.insert(Copied(V));
+    for (auto &Read : M.Reads)
+      Reads.insert({cast<Instruction>(Copied(Read.first)), Read.second});
+  }
+
+  void run() {
+    // All pointers are split before any block is.
+    for (auto &Read : Reads)
+      for (unsigned Op : Read.second)
+        split(Read.first->getOperand(Op));
+    for (auto &Read : Reads) {
+      SmallVector<Instruction *, 2> Versions{Read.first};
+      for (unsigned Op : Read.second) {
+        SmallVector<Instruction *, 4> Next;
+        for (Instruction *I : Versions) {
+          Sides Of = Split.find(I->getOperand(Op))->second;
+          branch(I, Op, Of, Next);
+        }
+        Versions.assign(Next.begin(), Next.end());
+      }
+    }
+    // A merged pointer that nothing else uses would still be asked for its
+    // derivative.
+    SmallPtrSet<Value *, 16> Live;
+    SmallVector<Value *, 16> Todo;
+    for (Value *V : Merged)
+      if (llvm::any_of(V->users(), [&](User *U) { return !Merged.count(U); }))
+        Todo.push_back(V);
+    while (!Todo.empty()) {
+      Value *V = Todo.pop_back_val();
+      if (!Live.insert(V).second)
+        continue;
+      for (Value *Op : cast<Instruction>(V)->operands())
+        if (Merged.count(Op))
+          Todo.push_back(Op);
+    }
+    SmallVector<Instruction *, 16> Dead;
+    for (Value *V : Merged)
+      if (!Live.count(V))
+        Dead.push_back(cast<Instruction>(V));
+    for (Instruction *I : Dead)
+      I->replaceAllUsesWith(PoisonValue::get(I->getType()));
+    for (Instruction *I : Dead)
+      I->eraseFromParent();
+  }
+};
+
 } // namespace
 
 Function *specializeConstantPlaces(
@@ -2382,125 +2828,190 @@ Function *specializeConstantPlaces(
     SmallPtrSetImpl<Argument *> &ConstantData) {
   if (Root.isDeclaration())
     return nullptr;
-  bool AnyConstant = false;
+  // Without one, only choices between constant globals and other data matter.
+  bool ConstantArgument = false;
   for (Argument &Arg : Root.args())
-    AnyConstant |= Arg.getType()->isPointerTy() &&
-                   Arg.getArgNo() < ArgActivity.size() &&
-                   ArgActivity[Arg.getArgNo()] == DIFFE_TYPE::CONSTANT;
-  if (!AnyConstant)
-    return nullptr;
+    ConstantArgument |= Arg.getType()->isPointerTy() &&
+                        Arg.getArgNo() < ArgActivity.size() &&
+                        ArgActivity[Arg.getArgNo()] == DIFFE_TYPE::CONSTANT;
 
-  ConstantPlaceAnalysis Analysis(Root, GetTLI);
-  if (!Analysis.run(ArgActivity, Prove))
-    return nullptr;
-  // Only these are marked and copied (differentiated()).
-  SmallVector<Function *, 16> Differentiated;
-  {
-    auto Set = Analysis.differentiated();
-    for (Function *F : Analysis.functions())
-      if (Set.count(F))
-        Differentiated.push_back(F);
-  }
-
-  for (Function *F : Differentiated)
-    for (Argument &Arg : F->args())
-      if (Analysis.constantData(Arg))
-        ConstantData.insert(&Arg);
-
-  SmallVector<Instruction *, 16> Loads, Stores;
-  SmallPtrSet<Function *, 8> Needed;
-  for (Function *F : Differentiated)
-    for (Instruction &I : instructions(*F)) {
-      if (auto *LI = dyn_cast<LoadInst>(&I)) {
-        if (LI->getType()->isPointerTy() &&
-            Analysis.provenPlaces(LI->getPointerOperand())) {
-          Loads.push_back(LI);
-          Needed.insert(F);
-        }
-      } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
-        if (SI->getValueOperand()->getType()->isPointerTy() &&
-            Analysis.provenPlaces(SI->getPointerOperand())) {
-          Stores.push_back(SI);
-          Needed.insert(F);
-        }
-      } else if (auto *MT = dyn_cast<MemTransferInst>(&I)) {
-        if (Analysis.provenCopy(*MT)) {
-          Stores.push_back(MT);
-          Needed.insert(F);
-        }
-      }
-    }
-  if (Loads.empty() && Stores.empty())
-    return nullptr;
-
-  // A function that receives constant data is copied as well, so that a
-  // pointer to it for which there is still no derivative storage is reported
-  // as one.
-  for (Argument *Arg : ConstantData)
-    Needed.insert(Arg->getParent());
-
-  // A caller of a copied function is copied as well, so that the marks are
-  // only reached from this request.
+  // The copies made so far. Their functions call one another.
+  DenseMap<Function *, Function *> CopyOf;
+  DenseMap<Function *, std::unique_ptr<ValueToValueMapTy>> Maps;
   auto Callee = [](Instruction &I) -> Function * {
     auto *CB = dyn_cast<CallBase>(&I);
     return CB ? dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts())
               : nullptr;
   };
-  DenseMap<Function *, SmallVector<Function *, 2>> CallersOf;
-  for (Function *F : Differentiated)
-    for (Instruction &I : instructions(*F))
-      if (Function *Called = Callee(I))
-        CallersOf[Called].push_back(F);
-  SmallVector<Function *, 8> Todo(Needed.begin(), Needed.end());
-  while (!Todo.empty()) {
-    auto Callers = CallersOf.find(Todo.pop_back_val());
-    if (Callers == CallersOf.end())
-      continue;
-    for (Function *Caller : Callers->second)
-      if (Needed.insert(Caller).second)
-        Todo.push_back(Caller);
-  }
-  if (!Needed.count(&Root))
-    return nullptr;
+  auto CopyAll = [&](ArrayRef<Function *> Originals) {
+    for (Function *F : Originals) {
+      auto Map = std::make_unique<ValueToValueMapTy>();
+      Function *Copied = CloneFunction(F, *Map);
+      Copied->setName(F->getName() + ".constplaces");
+      Copied->setLinkage(GlobalValue::InternalLinkage);
+      Copied->setVisibility(GlobalValue::DefaultVisibility);
+      Copied->setDSOLocal(true);
+      Copied->setComdat(nullptr);
+      CopyOf[F] = Copied;
+      Maps[F] = std::move(Map);
+      Clones.push_back(Copied);
+    }
+    for (auto &Pair : CopyOf)
+      for (Instruction &I : instructions(*Pair.second))
+        if (Function *Called = Callee(I)) {
+          auto Found = CopyOf.find(Called);
+          if (Found != CopyOf.end() &&
+              cast<CallBase>(I).getCalledOperand() == Called)
+            cast<CallBase>(I).setCalledFunction(Found->second);
+        }
+  };
 
-  DenseMap<Function *, Function *> CopyOf;
-  DenseMap<Function *, std::unique_ptr<ValueToValueMapTy>> Maps;
-  for (Function *F : Differentiated) {
-    if (!Needed.count(F))
+  // Split the reads through merged pointers in the copies, and follow what
+  // that leaves, until nothing more is split.
+  Function *Split = nullptr;
+  for (unsigned Round = 0;; ++Round) {
+    Function &Start = Split ? *Split : Root;
+    ConstantPlaceAnalysis Analysis(Start, GetTLI);
+    if (!Analysis.run(ArgActivity, Prove)) {
+      if (!Split)
+        return nullptr;
+      // Splitting made too much to follow. Start over without it.
+      Split = nullptr;
+      CopyOf.clear();
+      Maps.clear();
+      Round = MaxSplits;
       continue;
-    auto Map = std::make_unique<ValueToValueMapTy>();
-    Function *Copied = CloneFunction(F, *Map);
-    Copied->setName(F->getName() + ".constplaces");
-    Copied->setLinkage(GlobalValue::InternalLinkage);
-    Copied->setVisibility(GlobalValue::DefaultVisibility);
-    Copied->setDSOLocal(true);
-    Copied->setComdat(nullptr);
-    CopyOf[F] = Copied;
-    Maps[F] = std::move(Map);
-    Clones.push_back(Copied);
-  }
-  for (auto &Pair : CopyOf)
-    for (Instruction &I : instructions(*Pair.second))
-      if (Function *Called = Callee(I)) {
-        auto Found = CopyOf.find(Called);
-        if (Found != CopyOf.end() &&
-            cast<CallBase>(I).getCalledOperand() == Called)
-          cast<CallBase>(I).setCalledFunction(Found->second);
+    }
+    // Only these are marked and copied (differentiated()).
+    SmallVector<Function *, 16> Differentiated;
+    {
+      auto Set = Analysis.differentiated();
+      for (Function *F : Analysis.functions())
+        if (Set.count(F))
+          Differentiated.push_back(F);
+    }
+
+    SmallVector<Argument *, 8> ConstantArgs;
+    for (Function *F : Differentiated)
+      for (Argument &Arg : F->args())
+        if (Analysis.constantData(Arg))
+          ConstantArgs.push_back(&Arg);
+    if (!Split)
+      ConstantData.insert(ConstantArgs.begin(), ConstantArgs.end());
+
+    // A pointer loaded through merged slots is merged once it is split.
+    std::vector<std::pair<Function *, MergedPointers>> Merges;
+    for (bool Slots : {true, false})
+      if (Round < MaxSplits && Merges.empty())
+        for (Function *F : Differentiated) {
+          MergedPointers M;
+          Analysis.findMerges(*F, Slots, M);
+          if (!M.Reads.empty())
+            Merges.emplace_back(F, std::move(M));
+        }
+    if (!Merges.empty()) {
+      bool First = !Split;
+      if (First) {
+        CopyAll(Differentiated);
+        Split = CopyOf[&Root];
+      }
+      ValueToValueMapTy InPlace;
+      for (auto &Pair : Merges)
+        MergeSplitter(Pair.second, First ? *Maps[Pair.first] : InPlace).run();
+      continue;
+    }
+    if (!ConstantArgument)
+      return Split;
+
+    SmallVector<Instruction *, 16> Loads, Stores, Recovered, Addresses;
+    SmallPtrSet<Function *, 8> Needed;
+    Analysis.findReadBack(Differentiated);
+    for (Function *F : Differentiated)
+      for (Instruction &I : instructions(*F)) {
+        if (Analysis.recoversConstantData(I)) {
+          Recovered.push_back(&I);
+          Needed.insert(F);
+        }
+        if (Analysis.movesReadBack(I)) {
+          Addresses.push_back(&I);
+          Needed.insert(F);
+        }
+        if (auto *LI = dyn_cast<LoadInst>(&I)) {
+          if (LI->getType()->isPointerTy() &&
+              Analysis.provenPlaces(LI->getPointerOperand())) {
+            Loads.push_back(LI);
+            Needed.insert(F);
+          }
+        } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+          if (SI->getValueOperand()->getType()->isPointerTy() &&
+              Analysis.provenPlaces(SI->getPointerOperand())) {
+            Stores.push_back(SI);
+            Needed.insert(F);
+          }
+        } else if (auto *MT = dyn_cast<MemTransferInst>(&I)) {
+          if (Analysis.provenCopy(*MT)) {
+            Stores.push_back(MT);
+            Needed.insert(F);
+          }
+        }
       }
 
-  LLVMContext &Ctx = Root.getContext();
-  for (Argument *Arg : ConstantData)
-    if (Function *Copied = CopyOf.lookup(Arg->getParent()))
-      Copied->getArg(Arg->getArgNo())
-          ->addAttr(Attribute::get(Ctx, ConstantArgumentDataAttr));
-  MDNode *Mark = MDNode::get(Ctx, {});
-  for (Instruction *LI : Loads)
-    if (auto *Copied =
-            dyn_cast_or_null<Instruction>(Maps[LI->getFunction()]->lookup(LI)))
-      Copied->setMetadata("enzyme_inactive", Mark);
-  for (Instruction *SI : Stores)
-    if (auto *Copied =
-            dyn_cast_or_null<Instruction>(Maps[SI->getFunction()]->lookup(SI)))
-      Copied->setMetadata(ConstantPlaceStoreMD, Mark);
-  return CopyOf[&Root];
+    if (!Split) {
+      if (Needed.empty())
+        return nullptr;
+      // A function that receives constant data is copied as well, so that a
+      // pointer to it for which there is still no derivative storage is
+      // reported as one.
+      for (Argument *Arg : ConstantArgs)
+        Needed.insert(Arg->getParent());
+
+      // A caller of a copied function is copied as well, so that the marks are
+      // only reached from this request.
+      DenseMap<Function *, SmallVector<Function *, 2>> CallersOf;
+      for (Function *F : Differentiated)
+        for (Instruction &I : instructions(*F))
+          if (Function *Called = Callee(I))
+            CallersOf[Called].push_back(F);
+      SmallVector<Function *, 8> Todo(Needed.begin(), Needed.end());
+      while (!Todo.empty()) {
+        auto Callers = CallersOf.find(Todo.pop_back_val());
+        if (Callers == CallersOf.end())
+          continue;
+        for (Function *Caller : Callers->second)
+          if (Needed.insert(Caller).second)
+            Todo.push_back(Caller);
+      }
+      if (!Needed.count(&Root))
+        return nullptr;
+      SmallVector<Function *, 16> Originals;
+      for (Function *F : Differentiated)
+        if (Needed.count(F))
+          Originals.push_back(F);
+      CopyAll(Originals);
+    }
+
+    // The marks go on the copies, which a split has already made.
+    LLVMContext &Ctx = Root.getContext();
+    MDNode *Mark = MDNode::get(Ctx, {});
+    auto MarkAll = [&](ArrayRef<Instruction *> Marked, StringRef Kind) {
+      for (Instruction *I : Marked) {
+        if (!Split)
+          I = dyn_cast_or_null<Instruction>(Maps[I->getFunction()]->lookup(I));
+        if (I)
+          I->setMetadata(Kind, Mark);
+      }
+    };
+    MarkAll(Loads, "enzyme_inactive");
+    MarkAll(Stores, ConstantPlaceStoreMD);
+    MarkAll(Recovered, ConstantArgumentDataAttr);
+    MarkAll(Addresses, ConstantArgumentAddressMD);
+    for (Argument *Arg : ConstantArgs) {
+      Function *Copied =
+          Split ? Arg->getParent() : CopyOf.lookup(Arg->getParent());
+      if (Copied)
+        Copied->getArg(Arg->getArgNo())
+            ->addAttr(Attribute::get(Ctx, ConstantArgumentDataAttr));
+    }
+    return CopyOf[&Root];
+  }
 }

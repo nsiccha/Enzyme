@@ -403,9 +403,17 @@ public:
 static constexpr const char *ConstantPlaceStoreMD = "enzyme_constant_place";
 
 /// Attribute on a pointer argument, in the copies ConstantPlaces.h makes, that
-/// may refer to data of an enzyme_const argument of the request.
+/// may refer to data of an enzyme_const argument of the request. Also metadata
+/// there on a load or call that may give back a pointer to such data after it
+/// was kept in memory, where no argument shows what the pointer refers to.
 static constexpr const char *ConstantArgumentDataAttr =
     "enzyme_constant_argument_data";
+
+/// Metadata on an instruction, in the copies ConstantPlaces.h makes, that keeps
+/// or chooses the address of memory a pointer to data of an enzyme_const
+/// argument is later read back from.
+static constexpr const char *ConstantArgumentAddressMD =
+    "enzyme_constant_argument_address";
 
 /// What a mismatched-activity error says beyond naming the value. Without
 /// runtime activity the only derivative storage Enzyme has for a constant

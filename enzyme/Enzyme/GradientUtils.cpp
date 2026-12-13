@@ -709,14 +709,15 @@ static bool pointsToIntegersOnly(const Value *V, const TypeTree &TT,
   return true;
 }
 
-void GradientUtils::constantArgumentsOf(Value *V,
+bool GradientUtils::constantArgumentsOf(Value *V,
                                         SmallVectorImpl<unsigned> &Formals) {
   if (!carriesPointer(V->getType()))
-    return;
+    return false;
   if (V->getType()->isPointerTy() &&
       pointsToIntegersOnly(V, TR.query(V),
                            oldFunc->getParent()->getDataLayout()))
-    return;
+    return false;
+  bool Recovered = false;
   // Follow the value back to where it came from: through address
   // computations and casts, and through the memory it was loaded from, since
   // what a constant argument points to is constant as far as it reaches.
@@ -727,6 +728,8 @@ void GradientUtils::constantArgumentsOf(Value *V,
     Value *Cur = Todo.pop_back_val();
     if (!Seen.insert(Cur).second)
       continue;
+    if (auto Inst = dyn_cast<Instruction>(Cur))
+      Recovered |= Inst->getMetadata(ConstantArgumentDataAttr) != nullptr;
     if (auto Arg = dyn_cast<Argument>(Cur)) {
       if (Arg->getParent() == oldFunc &&
           Arg->getArgNo() < ArgDiffeTypes.size() &&
@@ -747,18 +750,19 @@ void GradientUtils::constantArgumentsOf(Value *V,
       Todo.push_back(cast<Instruction>(Cur)->getOperand(0));
     }
   }
+  return Recovered;
 }
 
 void GradientUtils::mixedActivity(Instruction &I, Value *V,
                                   const std::string &Message) {
   SmallVector<unsigned, 2> Formals;
-  constantArgumentsOf(V, Formals);
+  bool ConstantArgument = constantArgumentsOf(V, Formals);
   if (Logic.MixedActivitySink) {
     Logic.MixedActivitySink->push_back(
         MixedActivityRecord{llvm::WeakVH(&I), oldFunc, Message, Formals});
     return;
   }
-  bool ConstantArgument = false;
+  ConstantArgument |= I.getMetadata(ConstantArgumentAddressMD) != nullptr;
   for (unsigned Formal : Formals)
     ConstantArgument |=
         oldFunc->getAttributes().hasParamAttr(Formal, ConstantArgumentDataAttr);

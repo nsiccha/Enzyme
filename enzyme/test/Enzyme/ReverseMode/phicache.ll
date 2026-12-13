@@ -1,4 +1,4 @@
-; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %OPnewLoadEnzyme -enzyme-mixed-activity-error=0 -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg,adce)" -enzyme-preopt=false -S | FileCheck %s; fi
+; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %OPnewLoadEnzyme -enzyme-constant-places=0 -enzyme-mixed-activity-error=0 -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg,adce)" -enzyme-preopt=false -S | FileCheck %s; fi
 
 ; The pointer of %v is a phi whose incoming values are the alloca %x and a
 ; pointer into the readonly argument %q. After the loop, %x is overwritten by %r, so
@@ -10,6 +10,9 @@
 ; never noticed that %x flows directly into the phi. The load was then
 ; considered reloadable and the reverse pass read the overwritten value.
 ; (Reduced from the ADBench LSTM, EnzymeAD/Enzyme#3713.)
+;
+; -enzyme-constant-places=0 keeps the phi: otherwise the load is split into one
+; of %x and one of the enzyme_const %q (constplace-merged.ll).
 
 define void @f(ptr noalias readonly %w, ptr noalias readonly %q, ptr noalias %s, ptr noalias %out) {
 entry:
