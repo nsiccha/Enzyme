@@ -264,7 +264,7 @@ public:
                            bool &forwardsShadow, bool &backwardsShadow) {
     backwardsShadow = false;
     forwardsShadow = true;
-    for (auto pair : gutils->backwardsOnlyShadows) {
+    for (const auto &pair : gutils->backwardsOnlyShadows) {
       if (pair.second.stores.count(&I)) {
         backwardsShadow = true;
         forwardsShadow = pair.second.primalInitialize;
@@ -567,7 +567,8 @@ public:
       break;
     }
 
-    if (gutils->isConstantInstruction(&inst)) {
+    if (gutils->isConstantInstruction(&inst) &&
+        gutils->isConstantValue(&inst)) {
       if (Mode == DerivativeMode::ReverseModePrimal)
         return;
       eraseIfUnused(inst);
@@ -580,22 +581,20 @@ public:
     ss << "cannot handle unknown instruction\n" << inst;
     IRBuilder<> Builder2(&inst);
     getForwardBuilder(Builder2);
-    EmitNoDerivativeError(ss.str(), inst, gutils, Builder2);
+    Value *rval = EmitNoDerivativeError(ss.str(), inst, gutils, Builder2);
     if (!gutils->isConstantValue(&inst)) {
       if (Mode == DerivativeMode::ForwardMode ||
           Mode == DerivativeMode::ForwardModeError ||
-          Mode == DerivativeMode::ForwardModeSplit)
-        setDiffe(&inst,
-                 Constant::getNullValue(gutils->getShadowType(inst.getType())),
-                 Builder2);
-    }
-    if (!inst.getType()->isVoidTy()) {
-      for (auto &U :
-           make_early_inc_range(gutils->getNewFromOriginal(&inst)->uses())) {
-        U.set(UndefValue::get(inst.getType()));
+          Mode == DerivativeMode::ForwardModeSplit) {
+        if (!rval)
+          rval = Constant::getNullValue(gutils->getShadowType(inst.getType()));
+        setDiffe(&inst, rval, Builder2);
+      } else {
+        resolveShadowPlaceholder(inst, rval);
       }
     }
-    eraseIfUnused(inst, /*erase*/ true, /*check*/ false);
+    if (Mode != DerivativeMode::ReverseModePrimal)
+      eraseIfUnused(inst);
     return;
   }
 
@@ -716,8 +715,7 @@ public:
   // tape, and Julia's GC verifier forbids converting a loaded pointer to an
   // integer or to another address space, but not the reverse.
   llvm::Type *derivedShadowLaneAddressType(llvm::Type *shadowTy) {
-    return llvm::PointerType::get(llvm::Type::getInt8Ty(shadowTy->getContext()),
-                                  0);
+    return getInt8PtrTy(shadowTy->getContext());
   }
 
   llvm::Type *derivedShadowAddressType(llvm::Type *shadowTy) {
@@ -734,7 +732,7 @@ public:
     llvm::Value *src = gutils->invertPointerM(I.getOperand(0), B);
     auto rule = [&](llvm::Value *p) -> llvm::Value * {
       auto AS = llvm::cast<llvm::PointerType>(p->getType())->getAddressSpace();
-      auto ip = B.CreatePointerCast(p, llvm::PointerType::get(laneTy, AS));
+      auto ip = B.CreatePointerCast(p, getPointerType(laneTy, AS));
       return B.CreateLoad(laneTy, ip, I.getName() + "'ipa");
     };
     return applyChainRule(laneTy, B, rule, src);
@@ -751,8 +749,8 @@ public:
     auto ptrTy = gutils->getWidth() > 1
                      ? llvm::cast<llvm::ArrayType>(shadowTy)->getElementType()
                      : shadowTy;
-    auto i8p = llvm::PointerType::get(
-        llvm::Type::getInt8Ty(ptrTy->getContext()),
+    auto i8p = getInt8PtrTy(
+        ptrTy->getContext(),
         llvm::cast<llvm::PointerType>(ptrTy)->getAddressSpace());
     auto rule = [&](llvm::Value *a) -> llvm::Value * {
       return B.CreatePointerCast(B.CreateAddrSpaceCast(a, i8p), ptrTy);
@@ -1498,8 +1496,18 @@ public:
                                 /*errifnotfound*/ nullptr,
                                 /*pointerIntSame*/ true);
       if (!fp.isKnown() && valType->isIntOrIntVectorTy()) {
+        if (!gutils->isConstantValue(&I)) {
+          if (Mode == DerivativeMode::ForwardMode ||
+              Mode == DerivativeMode::ForwardModeError ||
+              Mode == DerivativeMode::ForwardModeSplit)
+            setDiffe(&I,
+                     Constant::getNullValue(gutils->getShadowType(I.getType())),
+                     BuilderZ);
+          else
+            resolveShadowPlaceholder(I);
+        }
         if (Mode == DerivativeMode::ReverseModeGradient ||
-            Mode == DerivativeMode::ReverseModeGradient) {
+            Mode == DerivativeMode::ForwardModeSplit) {
           eraseIfUnused(I, /*erase*/ true, /*check*/ false);
         } else
           eraseIfUnused(I);
@@ -1510,21 +1518,20 @@ public:
     llvm::raw_string_ostream ss(s);
     ss << *I.getParent()->getParent() << "\n" << I << "\n";
     ss << " Active atomic inst not yet handled";
-    EmitNoDerivativeError(ss.str(), I, gutils, BuilderZ);
+    Value *rval = EmitNoDerivativeError(ss.str(), I, gutils, BuilderZ);
     if (!gutils->isConstantValue(&I)) {
       if (Mode == DerivativeMode::ForwardMode ||
           Mode == DerivativeMode::ForwardModeError ||
-          Mode == DerivativeMode::ForwardModeSplit)
-        setDiffe(&I, Constant::getNullValue(gutils->getShadowType(I.getType())),
-                 BuilderZ);
-    }
-    if (!I.getType()->isVoidTy()) {
-      for (auto &U :
-           make_early_inc_range(gutils->getNewFromOriginal(&I)->uses())) {
-        U.set(UndefValue::get(I.getType()));
+          Mode == DerivativeMode::ForwardModeSplit) {
+        if (!rval)
+          rval = Constant::getNullValue(gutils->getShadowType(I.getType()));
+        setDiffe(&I, rval, BuilderZ);
+      } else {
+        resolveShadowPlaceholder(I, rval);
       }
     }
-    eraseIfUnused(I, /*erase*/ true, /*check*/ false);
+    if (Mode != DerivativeMode::ReverseModePrimal)
+      eraseIfUnused(I);
     return;
   }
 
@@ -4528,6 +4535,14 @@ public:
               }
             }
           }
+      }
+
+      if (!vd.isKnownPastPointer()) {
+        // All-ones bytes are a NaN in every floating point type, so a memset
+        // of them does not write floating point data to differentiate.
+        if (auto CI = dyn_cast<ConstantInt>(MS.getOperand(1)))
+          if (CI->isMinusOne())
+            vd = TypeTree(BaseType::Integer).Only(-1, &MS);
       }
 
       if (!vd.isKnownPastPointer()) {

@@ -928,7 +928,11 @@ private:
     bool Sanitized = false;
     for (Function *F : Functions)
       Sanitized |= F->hasFnAttribute(Attribute::SanitizeType);
+#if LLVM_VERSION_MAJOR >= 24
+    TypeBasedAAResult TBAA(Root.getContext(), Sanitized);
+#else
     TypeBasedAAResult TBAA(Sanitized);
+#endif
 #else
     TypeBasedAAResult TBAA;
 #endif
