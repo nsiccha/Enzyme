@@ -4380,6 +4380,22 @@ public:
     return Result;
   }
 
+  /// An sret argument is fresh at function entry, not at the start of
+  /// each block. Check every path to the clear, including loop backedges.
+  /// A store to another field need not initialize the bytes being cleared.
+  struct PriorWrite {
+    llvm::AAResults *AA;
+    llvm::MemoryLocation Loc;
+    bool Found = false;
+
+    bool operator()(llvm::Instruction *I) {
+      if (!I->mayWriteToMemory())
+        return false;
+      Found = !AA || llvm::isModSet(getModRefInfo(*AA, I, Loc));
+      return Found;
+    }
+  };
+
   void visitMemSetCommon(llvm::CallInst &MS) {
     using namespace llvm;
 
@@ -4527,9 +4543,16 @@ public:
             bool writtenTo = false;
             bool undefMemory =
                 isa<AllocaInst>(root) || isAllocationCall(root, gutils->TLI);
-            if (auto arg = dyn_cast<Argument>(root))
-              if (arg->hasStructRetAttr())
-                undefMemory = true;
+            if (auto arg = dyn_cast<Argument>(root);
+                arg && arg->hasStructRetAttr()) {
+              auto Loc = MemoryLocation::getBeforeOrAfter(arg);
+              if (auto Set = dyn_cast<MemSetInst>(&MS))
+                Loc = MemoryLocation::getForDest(Set);
+              PriorWrite Write{gutils->OrigAA, Loc};
+              allPredecessorsOf(&MS, Write);
+              if (!Write.Found)
+                vd = TypeTree(BaseType::Integer).Only(-1, &MS);
+            }
             if (undefMemory) {
               Instruction *cur = MS.getPrevNode();
               while (cur) {
