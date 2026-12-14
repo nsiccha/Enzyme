@@ -119,6 +119,12 @@ Value *extractValue(IRBuilder<> &Builder, Value *StoredVal, Type *LoadType,
       isa<PointerType>(StoreType)) {
     auto FromAS = cast<PointerType>(StoreType)->getAddressSpace();
     auto ToAS = cast<PointerType>(LoadType)->getAddressSpace();
+    // A Julia pointer to an object's data (address space 13) only comes from a
+    // load. Julia's GC verifier rejects a cast of one to another address
+    // space, and its GC lowering roots the object through the load, which a
+    // pointer cast to address space 13 no longer names. Keep the load.
+    if (FromAS != ToAS && (FromAS == 13 || ToAS == 13))
+      return nullptr;
     if (FromAS == 10 && ToAS == 0) {
       Module *mod = Builder.GetInsertBlock()->getModule();
       Function *F = mod->getFunction("julia.pointer_from_objref");
