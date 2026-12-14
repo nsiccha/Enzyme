@@ -963,6 +963,15 @@ EnzymeAugmentedReturnPtr EnzymeCreateAugmentedPrimalForCaller(
       callerProvidesStorage && canUseCallerTapeArena(*F->getParent())));
 }
 
+void EnzymeReverseIgnoresPrimalArguments(LLVMValueRef todiff, uint8_t *ignored,
+                                         size_t size) {
+  auto F = cast<Function>(unwrap(todiff));
+  IgnoredPrimalMap known;
+  for (size_t i = 0; i < size; i++)
+    ignored[i] =
+        DifferentialUseAnalysis::reverseIgnoresPrimalArgument(*F, i, known);
+}
+
 uint8_t EnzymeAugmentationUsesCallerTapeArena(EnzymeAugmentedReturnPtr ret) {
   auto AR = (AugmentedReturn *)ret;
   return AR->usesCallerTapeArena;

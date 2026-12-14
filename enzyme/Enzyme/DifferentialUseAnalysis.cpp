@@ -43,11 +43,17 @@
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/ErrorHandling.h"
 
+#include "CApi.h"
 #include "DiffeGradientUtils.h"
 #include "GradientUtils.h"
 #include "LibraryFuncs.h"
 
 using namespace llvm;
+
+extern "C" {
+extern cl::opt<bool> EnzymeInline;
+extern cl::opt<bool> EnzymeLowerGlobals;
+}
 
 StringMap<std::function<bool(const CallInst *, const GradientUtils *,
                              const Value *, bool, DerivativeMode, bool &)>>
@@ -825,6 +831,27 @@ bool DifferentialUseAnalysis::is_use_directly_needed_in_reverse(
     return false;
   }
 
+  if (auto CI = dyn_cast<CallInst>(user)) {
+    // Every occurrence must be an ignored argument. The called operand and
+    // operand bundles are outside the callee's argument list.
+    bool ignored = false;
+    for (const Use &U : CI->operands()) {
+      if (U.get() != val)
+        continue;
+      ignored =
+          CI->isArgOperand(&U) &&
+          callIgnoresPrimalInReverse(gutils, *CI, CI->getArgOperandNo(&U));
+      if (!ignored)
+        break;
+    }
+    if (ignored) {
+      if (EnzymePrintDiffUse)
+        llvm::errs() << " No Need: primal of " << *val
+                     << " ignored by the reverse pass of " << *CI << "\n";
+      return false;
+    }
+  }
+
   bool neededFB = false;
   if (auto CB = dyn_cast<CallBase>(const_cast<Instruction *>(user))) {
     neededFB = !callShouldNotUseDerivative(gutils, *CB, qtype, val);
@@ -1382,7 +1409,267 @@ bool DifferentialUseAnalysis::callShouldNotUseDerivative(
   return useConstantFallback;
 }
 
+// Whether T holds floating-point values and nothing else.
+static bool isOnlyFloatingPoint(Type *T) {
+  if (T->isFPOrFPVectorTy())
+    return true;
+  if (auto AT = dyn_cast<ArrayType>(T))
+    return AT->getNumElements() != 0 &&
+           isOnlyFloatingPoint(AT->getElementType());
+  if (auto ST = dyn_cast<StructType>(T)) {
+    for (auto E : ST->elements())
+      if (!isOnlyFloatingPoint(E))
+        return false;
+    return ST->getNumElements() != 0;
+  }
+  return false;
+}
+
+static bool holdsFloatingPoint(Type *T) {
+  if (T->isFPOrFPVectorTy())
+    return true;
+  // Only follow fields stored by value. A typed pointer can point back
+  // into its enclosing struct.
+  if (!T->isAggregateType())
+    return false;
+  for (auto E : T->subtypes())
+    if (holdsFloatingPoint(E))
+      return true;
+  return false;
+}
+
+// Whether Enzyme may have a rule for functions of this name, which then takes
+// the place of the derivative of the body, if the module defines one.
+static bool mayHaveRuleByName(StringRef name, const TargetLibraryInfo &TLI) {
+  LibFunc libfunc;
+  if (customCallHandlers.count(name) || customDiffUseHandlers.count(name) ||
+      TLI.getLibFunc(name, libfunc) || isMemFreeLibMFunction(name) ||
+      extractBLAS(name) || !canonicalizeMPIName(name).empty() ||
+      isAllocationFunction(name, TLI) || isDeallocationFunction(name, TLI))
+    return true;
+  for (auto prefix :
+       {"llvm.",    "julia.",         "jl_",      "ijl_",   "enzyme_",
+        "__enzyme", "__kmpc",         "_Fortran", "_ZNSt",  "_ZNKSt",
+        "_ZSt",     "__dynamic_cast", "cuda",     "cuMem",  "cuStream",
+        "gsl_sf_",  "posix_memalign", "cmplx_",   "_hypot", "frexp",
+        "modf",     "scalbn",         "xlogy_jl"})
+    if (startsWith(name, prefix))
+      return true;
+  return false;
+}
+
+// The function a call runs, if the derivative of the call is made from the body
+// that function has in this module; otherwise null.
+static const Function *
+calleeDifferentiatedByBody(const CallInst &call, const TargetLibraryInfo &TLI) {
+  auto F = call.getCalledFunction();
+  if (!F || F->isDeclaration() || F->isVarArg() ||
+      call.arg_size() != F->arg_size() ||
+      call.getFunctionType() != F->getFunctionType())
+    return nullptr;
+  // CallBase::hasFnAttr would also answer for an attribute of F.
+  if (hasCustomRuleMetadata(&call) || hasCustomRuleMetadata(F) ||
+      call.getAttributes()
+          .getAttributes(AttributeList::FunctionIndex)
+          .hasAttribute("enzyme_preserve_primal"))
+    return nullptr;
+  // Enzyme.jl keeps the primals of a callee with this value of the attribute
+  // for calls that move into the reverse pass, which a split derivative has
+  // none of. With any other value, a rule of the function reads them.
+  if (F->hasFnAttribute("enzyme_preserve_primal") &&
+      F->getFnAttribute("enzyme_preserve_primal").getValueAsString() !=
+          "enzymejl_shared_callee")
+    return nullptr;
+  // The reverse pass a provider answers with may be made from other code of the
+  // function (see EnzymeExternalKeysIgnoredPrimals in CApi.h).
+  if (F->hasFnAttribute("enzyme_external_derivative") &&
+      !EnzymeExternalKeysIgnoredPrimals)
+    return nullptr;
+  // Another name than its own is that of a rule ("enzyme_math").
+  auto name = getFuncNameFromCall(&call);
+  if (name != F->getName() || mayHaveRuleByName(name, TLI))
+    return nullptr;
+  return F;
+}
+
+// Whether ptr may point into memory the function it is used in allocates. The
+// reverse pass may build such memory anew, and repeats the stores into it.
+static bool mayPointIntoOwnAllocation(const Value *ptr) {
+  SmallVector<const Value *, 4> todo = {ptr};
+  SmallPtrSet<const Value *, 8> seen;
+  while (!todo.empty()) {
+    auto obj = getBaseObject(todo.pop_back_val());
+    if (!seen.insert(obj).second || isa<Argument>(obj) ||
+        isa<GlobalVariable>(obj))
+      continue;
+    if (auto LI = dyn_cast<LoadInst>(obj)) {
+      // Storage an allocated object refers to, such as the elements of an
+      // array, belongs to the allocation.
+      todo.push_back(LI->getPointerOperand());
+    } else if (auto PN = dyn_cast<PHINode>(obj)) {
+      for (auto &V : PN->incoming_values())
+        todo.push_back(V);
+    } else if (auto SI = dyn_cast<SelectInst>(obj)) {
+      todo.push_back(SI->getTrueValue());
+      todo.push_back(SI->getFalseValue());
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
 namespace DifferentialUseAnalysis {
+
+bool reverseIgnoresPrimalArgument(const Function &F, unsigned argno,
+                                  IgnoredPrimalMap &known) {
+  // With these options Enzyme optimizes a function after it is judged here, and
+  // before it differentiates it. A store of the argument may then be forwarded
+  // to a load, whose uses become uses of the argument.
+  if (EnzymeInline || EnzymeLowerGlobals)
+    return false;
+  if (F.isDeclaration() || argno >= F.arg_size() ||
+      !isOnlyFloatingPoint(F.getArg(argno)->getType()))
+    return false;
+  auto found = known.find({&F, argno});
+  if (found != known.end())
+    return found->second;
+
+  TargetLibraryInfoImpl TLII(Triple(F.getParent()->getTargetTriple()));
+  TargetLibraryInfo TLI(TLII);
+
+  // Every value that may hold the argument, a part of it or a value computed
+  // from it, with the values it was reached from. The primal of one is needed
+  // if the adjoint of a user, or anything else the reverse pass computes again,
+  // reads it, or if that of a value reached from it is. A cycle, through a phi
+  // or through calls, needs no primal unless one of its values does.
+  struct Reached {
+    const Value *V;
+    SmallVector<unsigned, 2> from;
+  };
+  SmallVector<Reached, 16> values;
+  DenseMap<const Value *, unsigned> index;
+  SmallVector<unsigned, 16> needed;
+
+  auto reach = [&](const Value *V, unsigned from) {
+    auto inserted = index.insert({V, (unsigned)values.size()});
+    if (inserted.second)
+      values.push_back({V, {}});
+    values[inserted.first->second].from.push_back(from);
+  };
+
+  // Follows a use, and returns false if it needs the primal.
+  auto follow = [&](const Use &U, unsigned from) {
+    auto I = dyn_cast<Instruction>(U.getUser());
+    if (!I)
+      return false;
+    unsigned op = U.getOperandNo();
+
+    switch (I->getOpcode()) {
+    case Instruction::FNeg:
+    case Instruction::FAdd:
+    case Instruction::FSub:
+    case Instruction::FPExt:
+    case Instruction::FPTrunc:
+    case Instruction::PHI:
+    case Instruction::Freeze:
+    case Instruction::InsertValue:
+    case Instruction::ExtractValue:
+    case Instruction::InsertElement:
+    case Instruction::ExtractElement:
+    case Instruction::ShuffleVector:
+    case Instruction::Select:
+      // The indices and conditions are not of floating-point type.
+      reach(I, from);
+      return true;
+    case Instruction::FMul:
+      if (!isa<Constant>(I->getOperand(1 - op)))
+        return false;
+      reach(I, from);
+      return true;
+    case Instruction::Ret:
+      // What the call returns is followed where the function is called.
+      return true;
+    case Instruction::Store: {
+      auto SI = cast<StoreInst>(I);
+      return SI->isSimple() && op == 0 &&
+             !mayPointIntoOwnAllocation(SI->getPointerOperand());
+    }
+    case Instruction::Call: {
+      auto CI = cast<CallInst>(I);
+      if (!CI->isArgOperand(&U))
+        return false;
+      if (auto II = dyn_cast<IntrinsicInst>(CI)) {
+        auto ID = II->getIntrinsicID();
+        if ((ID != Intrinsic::fma && ID != Intrinsic::fmuladd) || op != 2)
+          return false;
+        reach(CI, from);
+        return true;
+      }
+      auto callee = calleeDifferentiatedByBody(*CI, TLI);
+      // An insertvalue can put the number into a mixed aggregate. Such an
+      // argument is always passed in reverse (callIgnoresPrimalInReverse).
+      if (!callee || !isOnlyFloatingPoint(U.get()->getType()))
+        return false;
+      reach(callee->getArg(CI->getArgOperandNo(&U)), from);
+      // Nothing above turns the argument into a value of another type.
+      if (holdsFloatingPoint(CI->getType()))
+        reach(CI, from);
+      return true;
+    }
+    default:
+      return false;
+    }
+  };
+
+  values.push_back({F.getArg(argno), {}});
+  index[F.getArg(argno)] = 0;
+  for (unsigned i = 0; i < values.size(); ++i) {
+    auto V = values[i].V;
+    if (auto A = dyn_cast<Argument>(V)) {
+      auto judged = known.find({A->getParent(), A->getArgNo()});
+      if (judged != known.end()) {
+        if (!judged->second)
+          needed.push_back(i);
+        continue;
+      }
+    }
+    bool ignored = true;
+    for (auto &U : V->uses())
+      ignored &= follow(U, i);
+    if (!ignored)
+      needed.push_back(i);
+  }
+
+  SmallVector<bool, 16> isNeeded(values.size(), false);
+  while (!needed.empty()) {
+    auto i = needed.pop_back_val();
+    if (isNeeded[i])
+      continue;
+    isNeeded[i] = true;
+    needed.append(values[i].from.begin(), values[i].from.end());
+  }
+
+  // This judged the arguments of all functions it went through, so no function
+  // is gone through again for one of them.
+  for (unsigned i = 0; i < values.size(); ++i)
+    if (auto A = dyn_cast<Argument>(values[i].V))
+      known.insert({{A->getParent(), A->getArgNo()}, !isNeeded[i]});
+  return !isNeeded[0];
+}
+
+bool callIgnoresPrimalInReverse(const GradientUtils *gutils,
+                                const CallInst &call, unsigned argno) {
+  if (gutils->mode != DerivativeMode::ReverseModePrimal &&
+      gutils->mode != DerivativeMode::ReverseModeGradient)
+    return false;
+  if (!isOnlyFloatingPoint(call.getArgOperand(argno)->getType()))
+    return false;
+  auto F = calleeDifferentiatedByBody(call, gutils->TLI);
+  // Both passes have to agree, so the first answer stays.
+  return F && reverseIgnoresPrimalArgument(
+                  *F, argno, gutils->Logic.IgnoredPrimalArguments);
+}
 
 bool checkLoopyReductionPHI(const GradientUtils *gutils,
                             const llvm::PHINode *P0,

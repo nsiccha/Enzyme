@@ -7293,6 +7293,8 @@ public:
         }
 
         if ((primalWriteOnlyNoCapture && !replaceFunction) ||
+            DifferentialUseAnalysis::callIgnoresPrimalInReverse(gutils, call,
+                                                                i) ||
             (readNoneNoCapture ||
              (argTy == DIFFE_TYPE::DUP_NONEED &&
               (primalWriteOnlyNoCapture ||

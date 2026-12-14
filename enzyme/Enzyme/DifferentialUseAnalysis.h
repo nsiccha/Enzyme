@@ -82,6 +82,27 @@ bool is_use_directly_needed_in_reverse(
     const llvm::SmallPtrSetImpl<llvm::BasicBlock *> &oldUnreachable,
     QueryType shadow, bool *recursiveUse = nullptr);
 
+/// Whether the reverse pass of \p F that runs after a separate augmented
+/// forward pass never reads the primal of its argument \p argno, whatever the
+/// activity of the arguments. This holds for an argument of floating-point type
+/// that only reaches operations with an adjoint that needs none of their
+/// operands (a sum, a product with a constant, a merge, a store, a return),
+/// in F and in the functions F passes it to. A cycle of calls adds no use of
+/// its own, so the answer also covers functions that call themselves or each
+/// other. The answer depends on the code of F and of what it calls alone, and
+/// is the same for every call of F in the module. \p known holds the answers
+/// already found, and gets those this call finds.
+bool reverseIgnoresPrimalArgument(const llvm::Function &F, unsigned argno,
+                                  IgnoredPrimalMap &known);
+
+/// Whether \p gutils, which makes one pass of a split derivative, passes no
+/// primal for argument \p argno to the reverse pass of the callee of \p call,
+/// because that reverse pass ignores it (reverseIgnoresPrimalArgument). Never
+/// true for a combined derivative: there the call itself may move into the
+/// reverse pass, with all its arguments.
+bool callIgnoresPrimalInReverse(const GradientUtils *gutils,
+                                const llvm::CallInst &call, unsigned argno);
+
 bool checkLoopyReductionPHI(const GradientUtils *gutils,
                             const llvm::PHINode *P0,
                             const llvm::Value *incomingVal);

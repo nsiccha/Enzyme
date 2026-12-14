@@ -1780,7 +1780,7 @@ declare void @free(i8* %0)
 ; CHECK-NEXT:   %[[REV_INDEX:[_a-zA-Z0-9]+]] = add nuw i64 %[[REV_OFFSET]], %28
 ; CHECK-NEXT:   %[[REV_CELL:[_a-zA-Z0-9]+]] = getelementptr inbounds i1, i1* %[[REV_DATA]], i64 %[[REV_INDEX]]
 ; CHECK-NEXT:   %tapeArg3_unwrap = load i1, i1* %[[REV_CELL]], align 1
-; CHECK-NEXT:   %30 = call fastcc { float } @diffejulia_gelu_1439(float %arrayref, i1 %tapeArg3_unwrap)
+; CHECK-NEXT:   %30 = call fastcc { float } @diffejulia_gelu_1439(float undef, i1 %tapeArg3_unwrap)
 ; CHECK-NEXT:   %31 = extractvalue { float } %30, 0
 ; CHECK-NEXT:   %32 = load float, float* %"arrayref'de", align 4
 ; CHECK-NEXT:   %33 = fadd fast float %32, %31

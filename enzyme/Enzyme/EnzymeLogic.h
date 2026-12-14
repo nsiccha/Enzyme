@@ -31,6 +31,7 @@
 #define ENZYME_LOGIC_H
 
 #include <algorithm>
+#include <map>
 #include <set>
 #include <utility>
 
@@ -554,6 +555,12 @@ struct MixedActivityRecord {
   llvm::SmallVector<unsigned, 2> ConstantFormals;
 };
 
+/// Which floating-point arguments of functions have a primal that no reverse
+/// pass of a split derivative reads, by function and argument number (see
+/// DifferentialUseAnalysis::reverseIgnoresPrimalArgument).
+using IgnoredPrimalMap =
+    std::map<std::pair<const llvm::Function *, unsigned>, bool>;
+
 class EnzymeLogic {
 public:
   PreProcessCache PPC;
@@ -578,6 +585,9 @@ public:
     llvm::WeakVH Shadow;
     llvm::WeakVH Init;
   };
+  /// The answers of DifferentialUseAnalysis::reverseIgnoresPrimalArgument.
+  IgnoredPrimalMap IgnoredPrimalArguments;
+
   /// The local shadows created for each global. Once the global gets a shadow
   /// global, they are replaced by it, so all derivatives of the global agree.
   llvm::DenseMap<llvm::GlobalVariable *,

@@ -345,6 +345,21 @@ typedef LLVMValueRef (*EnzymeExternalGradientFn)(
 extern EnzymeExternalAugmentedFn EnzymeExternalAugmented;
 extern EnzymeExternalGradientFn EnzymeExternalGradient;
 
+/// Set `ignored[i]` to 1 for every argument of `todiff` whose primal the
+/// reverse pass of a split derivative never reads, and to 0 for the others.
+/// The answer follows from the code `todiff` has in its module. `size` is the
+/// number of its arguments.
+void EnzymeReverseIgnoresPrimalArguments(LLVMValueRef todiff, uint8_t *ignored,
+                                         size_t size);
+
+/// Whether the providers only answer a request for a split derivative with one
+/// made from code of the function for which
+/// EnzymeReverseIgnoresPrimalArguments gave the same answers. A caller passes
+/// an undefined value for the primal of an ignored argument. While this is 0,
+/// the default, the primals of all arguments of a function with the attribute
+/// "enzyme_external_derivative" are kept and passed.
+extern uint8_t EnzymeExternalKeysIgnoredPrimals;
+
 LLVMValueRef EnzymeCreateBatch(EnzymeLogicRef Logic, LLVMValueRef request_req,
                                LLVMBuilderRef request_ip, LLVMValueRef tobatch,
                                unsigned width, CBATCH_TYPE *arg_types,

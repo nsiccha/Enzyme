@@ -61,7 +61,7 @@ declare dso_local double @__enzyme_autodiff(i8*, ...)
 ; CHECK-NEXT:   %0 = bitcast double* %"m'ai" to i8*
 ; CHECK-NEXT:   call void @llvm.memset.p0i8.i64(i8* nonnull dereferenceable(8) dereferenceable_or_null(8) %0, i8 0, i64 8, i1 false)
 ; CHECK-NEXT:   store double %differeturn, double* %"m'ai", align 8
-; CHECK-NEXT:   %1 = call { double } @diffeset(double* undef, double* %"m'ai", double %i10)
+; CHECK-NEXT:   %1 = call { double } @diffeset(double* undef, double* %"m'ai", double undef)
 ; CHECK-NEXT:   ret { double } %1
 ; CHECK-NEXT: }
 

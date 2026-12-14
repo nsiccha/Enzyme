@@ -4809,6 +4809,7 @@ void restoreCache(
 extern "C" {
 EnzymeExternalAugmentedFn EnzymeExternalAugmented = nullptr;
 EnzymeExternalGradientFn EnzymeExternalGradient = nullptr;
+uint8_t EnzymeExternalKeysIgnoredPrimals = 0;
 }
 
 /// Whether derivatives of `F` may be asked from the providers of separately
@@ -10306,6 +10307,7 @@ void EnzymeLogic::replaceLocalGlobalShadows(GlobalVariable *Global,
 void EnzymeLogic::clear() {
   PPC.clear();
   LocalGlobalShadows.clear();
+  IgnoredPrimalArguments.clear();
   AugmentedCachedFunctions.clear();
   ReverseCachedFunctions.clear();
   NoFreeCachedFunctions.clear();
