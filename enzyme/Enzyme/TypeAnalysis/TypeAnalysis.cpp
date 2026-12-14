@@ -4566,6 +4566,42 @@ static Type *packedFloatLanes(const DataLayout &dl, Type *T,
   }
 }
 
+/// How many addresses the integer S adds up: 1 for a pointer cast to an
+/// integer, with or without an offset, 0 for an integer or the distance between
+/// two pointers, and -1 for an address with its sign reversed, as in
+/// `offset - src`. A term that is not known to be an address counts 0.
+static int countAddresses(const SCEV *S, TypeAnalyzer &TA) {
+  if (isa<SCEVPtrToIntExpr>(S))
+    return 1;
+  if (auto U = dyn_cast<SCEVUnknown>(S))
+    return isa<PtrToIntOperator>(U->getValue()) ||
+           TA.getAnalysis(U->getValue()).Inner0() == BaseType::Pointer;
+  if (auto Sum = dyn_cast<SCEVAddExpr>(S)) {
+    int count = 0;
+    for (const SCEV *Op : Sum->operands())
+      count += countAddresses(Op, TA);
+    return count;
+  }
+  // A recurrence adds integers to what it starts with.
+  if (auto AR = dyn_cast<SCEVAddRecExpr>(S))
+    return countAddresses(AR->getStart(), TA);
+  if (auto Mul = dyn_cast<SCEVMulExpr>(S))
+    if (Mul->getNumOperands() == 2 && Mul->getOperand(0)->isAllOnesValue())
+      return -countAddresses(Mul->getOperand(1), TA);
+  return 0;
+}
+
+/// Add to Tree what an integer result says of an operand, unless the operand is
+/// known to be something else: a program may use the bits of an address or of a
+/// float as an integer.
+static void orInIfLegal(TypeTree &Tree, const TypeTree &New) {
+  TypeTree Merged = Tree;
+  bool Legal = true;
+  Merged.checkedOrIn(New, /*PointerIntSame*/ false, Legal);
+  if (Legal)
+    Tree = Merged;
+}
+
 void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
                                         llvm::Instruction::BinaryOps Opcode,
                                         Value *Args[2], TypeTree &Ret,
@@ -4617,6 +4653,22 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
     auto AnalysisRHS = RHS.Data0();
     auto AnalysisRet = Ret.Data0();
 
+    // LLVM hoists the part `offset - src` of an overlap check
+    // `dst - src + offset < size` out of a loop. That part holds an address
+    // with its sign reversed, which no type describes: it is not a pointer, and
+    // not an integer either, because adding an address to it gives an integer.
+    bool reversedAddress = false;
+    int addresses = 0;
+    if ((Opcode == BinaryOperator::Add || Opcode == BinaryOperator::Sub ||
+         Opcode == BinaryOperator::Mul) &&
+        isa<BinaryOperator>(origin) && SE.isSCEVable(T) &&
+        !(AnalysisLHS[{}] == BaseType::Integer &&
+          AnalysisRHS[{}] == BaseType::Integer)) {
+      reversedAddress = countAddresses(SE.getSCEV(Args[0]), *this) < 0 ||
+                        countAddresses(SE.getSCEV(Args[1]), *this) < 0;
+      addresses = countAddresses(SE.getSCEV(origin), *this);
+    }
+
     switch (Opcode) {
     case BinaryOperator::Sub:
       // ptr - ptr => int and int - int => int; thus int = a - b says only that
@@ -4624,9 +4676,13 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
       // howerver we do not want to propagate underlying ptr types since it's
       // legal to subtract unrelated pointer
       if (direction & UP) {
-        if (AnalysisRet[{}] == BaseType::Integer) {
-          LHS |= TypeTree(AnalysisRHS[{}]).PurgeAnything().Only(-1, nullptr);
-          RHS |= TypeTree(AnalysisLHS[{}]).PurgeAnything().Only(-1, nullptr);
+        if (AnalysisRet[{}] == BaseType::Integer && !reversedAddress) {
+          orInIfLegal(
+              LHS,
+              TypeTree(AnalysisRHS[{}]).PurgeAnything().Only(-1, nullptr));
+          orInIfLegal(
+              RHS,
+              TypeTree(AnalysisLHS[{}]).PurgeAnything().Only(-1, nullptr));
         }
         if (AnalysisRet[{}] == BaseType::Pointer) {
           if (AnalysisLHS[{}] == BaseType::Pointer) {
@@ -4641,11 +4697,12 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
 
     case BinaryOperator::Add:
     case BinaryOperator::Mul:
-      // if a + b or a * b == int, then a and b must be ints
+      // if a + b or a * b == int, then a and b must be ints, unless one is an
+      // address and the other an address with its sign reversed
       if (direction & UP) {
-        if (AnalysisRet[{}] == BaseType::Integer) {
-          LHS.orIn({-1}, BaseType::Integer);
-          RHS.orIn({-1}, BaseType::Integer);
+        if (AnalysisRet[{}] == BaseType::Integer && !reversedAddress) {
+          orInIfLegal(LHS, TypeTree(BaseType::Integer).Only(-1, nullptr));
+          orInIfLegal(RHS, TypeTree(BaseType::Integer).Only(-1, nullptr));
         }
       }
       break;
@@ -4836,6 +4893,12 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
     }
 
     if (direction & DOWN) {
+      // A value computed from an address that is already typed as an integer
+      // (e.g. by an integer TBAA store) stays one when all its uses do, as the
+      // address itself does in visitPtrToIntInst.
+      if (AnalysisRet[{}] == BaseType::Integer && isa<BinaryOperator>(origin) &&
+          mustRemainInteger(origin))
+        return;
       if (Type *FT = packedFloatLanes(dl, T, Opcode, Args, LHS, RHS)) {
         Ret = TypeTree(ConcreteType(FT)).Only(-1, nullptr);
         return;
@@ -5078,6 +5141,12 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
           }
         }
       }
+
+      // binopIn would take `dst + (offset - src)` for a pointer, as dst is.
+      if (reversedAddress || addresses < 0)
+        Result = addresses == 0 && mustRemainInteger(origin)
+                     ? TypeTree(BaseType::Integer)
+                     : TypeTree();
 
       Ret = Result.Only(-1, nullptr);
     }
