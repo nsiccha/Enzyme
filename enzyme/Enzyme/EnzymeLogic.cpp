@@ -6583,10 +6583,16 @@ void createInvertedTerminator(DiffeGradientUtils *gutils,
 
               auto product = gutils->getOrInsertTotalMultiplicativeProduct(
                   gutils->getNewFromOriginal(BO->getOperand(1)), loopContext);
+              Value *lproduct = gutils->lookupM(product, EB);
 
+              // The product is one scalar for every direction of a batched
+              // derivative, so divide each direction's adjoint by it.
+              auto rule = [&](Value *ddiff) {
+                return Builder.CreateFDiv(ddiff, lproduct);
+              };
               auto dif = selectByWidth(
                   Builder, gutils, replacePHIs[pred],
-                  Builder.CreateFDiv(ddiff, gutils->lookupM(product, EB)),
+                  gutils->applyChainRule(BO->getType(), Builder, rule, ddiff),
                   Constant::getNullValue(prediff->getType()));
               auto addedSelects =
                   gutils->addToDiffe(oval, dif, Builder, PNfloatType);
