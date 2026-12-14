@@ -388,6 +388,21 @@ private:
   llvm::ValueMap<const llvm::Value *, llvm::MDNode *> ValueInvariantGroups;
 
 protected:
+  /// Whether the caches of this function are a tape: written here for another
+  /// function, or read here from one. Alias analysis can tell an allocation
+  /// from the program's memory only while its address does not leave the
+  /// function, so the accesses to a tape say it themselves (markCacheAccess).
+  bool cachesAreTape = false;
+  /// The alias scope of every access to this function's caches, once there is
+  /// one. The program's own accesses, primal and shadow, are declared disjoint
+  /// from it (GradientUtils::separateProgramFromCaches).
+  llvm::MDNode *cacheAliasScope = nullptr;
+  /// Put an access to a cache in cacheAliasScope, and in no other: a scope of
+  /// the program's memory on it would contradict the program's accesses.
+  void markCacheAccess(llvm::Instruction *I);
+  /// Whether an instruction accesses a cache (it is in cacheAliasScope).
+  bool isCacheAccess(const llvm::Instruction *I) const;
+
   /// Caches of which one slot may be stored more than once, with different
   /// values, before it is read. A store into such a cache and a load from it
   /// get no invariant group: the group tells LLVM that every load and store

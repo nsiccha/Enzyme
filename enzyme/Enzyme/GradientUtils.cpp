@@ -227,6 +227,9 @@ GradientUtils::GradientUtils(
       TA(TA_), TR(TR_), omp(omp), runtimeActivity(runtimeActivity),
       strongZero(strongZero), width(width), shadowReturnUsed(shadowReturnUsed_),
       ArgDiffeTypes(ArgDiffeTypes_) {
+  cachesAreTape = mode == DerivativeMode::ReverseModePrimal ||
+                  mode == DerivativeMode::ReverseModeGradient ||
+                  mode == DerivativeMode::ForwardModeSplit;
   if (oldFunc_->empty())
     return;
   if (oldFunc_->getSubprogram()) {
@@ -1846,7 +1849,9 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
     ToCopy2.push_back(LLVMContext::MD_alias_scope);
     toreturn->copyMetadata(*load, ToCopy2);
     toreturn->copyIRFlags(load);
-    if (load->getParent()->getParent() == newFunc)
+    // A load from the tape that took the place of a load of the program still
+    // reads the tape.
+    if (load->getParent()->getParent() == newFunc && !isCacheAccess(load))
       if (auto orig = isOriginal(load)) {
         SmallVector<Metadata *, 1> scopeMD = {
             getDerivativeAliasScope(orig->getOperand(0), -1)};
@@ -5567,6 +5572,38 @@ MDNode *GradientUtils::getDerivativeAliasScope(const Value *origptr,
                  .first;
   }
   return found2->second;
+}
+
+void GradientUtils::separateProgramFromCaches() {
+  if (!cacheAliasScope)
+    return;
+  SmallPtrSet<const MDNode *, 8> domains;
+  for (auto &&pair : differentialAliasScopeDomains)
+    domains.insert(pair.second);
+  auto &C = newFunc->getContext();
+  auto tape = MDNode::get(C, {cacheAliasScope});
+  for (auto &BB : *newFunc)
+    for (auto &I : BB) {
+      if (!isa<LoadInst>(&I) && !isa<StoreInst>(&I))
+        continue;
+      auto scopes = I.getMetadata(LLVMContext::MD_alias_scope);
+      if (!scopes || isCacheAccess(&I))
+        continue;
+      // A load from the tape in place of a load of the program, which may since
+      // have been given the scopes of that load.
+      if (auto LI = dyn_cast<LoadInst>(&I))
+        if (CacheLookups.count(LI))
+          continue;
+      // The accesses to primal and shadow memory are those in a scope that
+      // getDerivativeAliasScope made.
+      if (llvm::any_of(scopes->operands(), [&](const MDOperand &op) {
+            auto scope = dyn_cast<MDNode>(op);
+            return scope && domains.count(AliasScopeNode(scope).getDomain());
+          }))
+        I.setMetadata(
+            LLVMContext::MD_noalias,
+            MDNode::concatenate(I.getMetadata(LLVMContext::MD_noalias), tape));
+    }
 }
 
 GradientUtils *GradientUtils::CreateFromClone(
@@ -9837,6 +9874,7 @@ Value *GradientUtils::lookupM(Value *val, IRBuilder<> &BuilderM,
       ToCopy2.push_back(LLVMContext::MD_noalias);
       ToCopy2.push_back(LLVMContext::MD_alias_scope);
       LI2->copyMetadata(*LI1, ToCopy2);
+      markCacheAccess(LI2);
     }
   if (result->getType() != inst->getType()) {
     llvm::errs() << "newFunc: " << *newFunc << "\n";

@@ -5665,6 +5665,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
   }
 
   gutils->eraseFictiousPHIs();
+  gutils->separateProgramFromCaches();
 
   if (llvm::verifyFunction(*gutils->newFunc, &llvm::errs())) {
     llvm::errs() << *gutils->oldFunc << "\n";
@@ -7902,6 +7903,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
   }
 
   gutils->eraseFictiousPHIs();
+  gutils->separateProgramFromCaches();
 
   BasicBlock *entry = &gutils->newFunc->getEntryBlock();
 
@@ -8525,6 +8527,7 @@ Function *EnzymeLogic::CreateForwardDiff(
     restoreCache(gutils, augmenteddata->tapeIndices, guaranteedUnreachable);
 
   gutils->eraseFictiousPHIs();
+  gutils->separateProgramFromCaches();
 
   BasicBlock *entry = &gutils->newFunc->getEntryBlock();
 

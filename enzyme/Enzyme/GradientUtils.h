@@ -687,6 +687,9 @@ public:
       differentialAliasScope;
   llvm::MDNode *getDerivativeAliasScope(const llvm::Value *origptr,
                                         ssize_t newptr);
+  /// Declare the accesses of this function to primal and shadow memory disjoint
+  /// from its accesses to the tape (see CacheUtility::cacheAliasScope).
+  void separateProgramFromCaches();
 
   void setPtrDiffe(llvm::Instruction *orig, llvm::Value *ptr,
                    llvm::Value *newval, llvm::IRBuilder<> &BuilderM,

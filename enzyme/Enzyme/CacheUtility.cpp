@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <limits>
 
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/PatternMatch.h"
 
 #include "FunctionUtils.h"
@@ -44,6 +45,11 @@ extern "C" {
 llvm::cl::opt<bool>
     EfficientBoolCache("enzyme-smallbool", cl::init(false), cl::Hidden,
                        cl::desc("Place 8 bools together in a single byte"));
+
+static llvm::cl::opt<bool> EnzymeTapeAliasScope(
+    "enzyme-tape-alias-scope", cl::init(true), cl::Hidden,
+    cl::desc("Give the accesses to a split derivative's tape an alias scope "
+             "that the program's accesses are declared disjoint from"));
 
 llvm::cl::opt<bool> EnzymeZeroCache("enzyme-zero-cache", cl::init(false),
                                     cl::Hidden,
@@ -2922,6 +2928,25 @@ CacheUtility::getSubLimits(bool inForwardPass, IRBuilder<> *RB,
   return sublimits;
 }
 
+void CacheUtility::markCacheAccess(Instruction *I) {
+  if (!cachesAreTape || !EnzymeTapeAliasScope)
+    return;
+  if (!cacheAliasScope) {
+    MDBuilder MDB(I->getContext());
+    cacheAliasScope = MDB.createAnonymousAliasScope(
+        MDB.createAnonymousAliasScopeDomain("enzyme tape"), "tape");
+  }
+  I->setMetadata(LLVMContext::MD_alias_scope,
+                 MDNode::get(I->getContext(), {cacheAliasScope}));
+}
+
+bool CacheUtility::isCacheAccess(const Instruction *I) const {
+  if (!cacheAliasScope)
+    return false;
+  auto scopes = I->getMetadata(LLVMContext::MD_alias_scope);
+  return scopes && llvm::is_contained(scopes->operands(), cacheAliasScope);
+}
+
 /// Given an allocation defined at a particular ctx, store the value val
 /// in the cache at the location defined in the given builder
 void CacheUtility::storeInstructionInCache(LimitContext ctx,
@@ -2992,6 +3017,7 @@ void CacheUtility::storeInstructionInCache(LimitContext ctx,
         v.CreateTrunc(v.CreateAnd(bitIndex, v.getInt64(7)), storageType);
     auto mask = v.CreateNot(v.CreateShl(v.getInt8(1), shift));
     auto previous = v.CreateLoad(storageType, loc);
+    markCacheAccess(previous);
     tostore =
         v.CreateOr(v.CreateAnd(previous, mask), v.CreateShl(tostore, shift));
   }
@@ -3029,6 +3055,7 @@ void CacheUtility::storeInstructionInCache(LimitContext ctx,
                            8);
   unsigned align = getCacheAlignment((unsigned)byteSizeOfType->getZExtValue());
   storeinst->setMetadata(LLVMContext::MD_tbaa, TBAA);
+  markCacheAccess(storeinst);
   storeinst->setAlignment(Align(align));
   scopeInstructions[cache].push_back(storeinst);
   for (auto post : PostCacheStore(storeinst, v)) {
@@ -3178,6 +3205,7 @@ Value *CacheUtility::getCachePointer(llvm::Type *T, bool inForwardPass,
       invgroup = MDNode::getDistinct(cache->getContext(), {});
     cast<LoadInst>(next)->setMetadata(LLVMContext::MD_invariant_group,
                                       invgroup);
+    markCacheAccess(cast<LoadInst>(next));
 
     // Set dereferenceable and alignment flags
     ConstantInt *byteSizeOfType = ConstantInt::get(
@@ -3259,6 +3287,7 @@ llvm::Value *CacheUtility::loadFromCachePointer(Type *T,
 
   // Apply requisite invariant, alignment, etc
   CacheLookups.insert(result);
+  markCacheAccess(result);
   if (!OverwrittenCaches.count(cache)) {
     MDNode *&invgroup = ValueInvariantGroups[cache];
     if (!invgroup)

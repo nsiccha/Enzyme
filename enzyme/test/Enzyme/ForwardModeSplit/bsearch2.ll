@@ -95,7 +95,7 @@ attributes #1 = { noinline nounwind uwtable }
 ; PACKED-NEXT:   %[[buffer:.+]] = load i64*, i64** %[[idxs]], align 8
 ; PACKED-NEXT:   %[[index:.+]] = add nuw i64 %[[start]], %iv1
 ; PACKED-NEXT:   %[[value:.+]] = getelementptr inbounds i64, i64* %[[buffer]], i64 %[[index]]
-; PACKED-NEXT:   %idx = load i64, i64* %[[value]], align 8, !invariant.group !
+; PACKED-NEXT:   %idx = load i64, i64* %[[value]], align 8, !alias.scope !{{[0-9]+}}, !invariant.group !
 ; PACKED-NEXT:   %iv.next2 = add nuw nsw i64 %iv1, 1
 ; PACKED-NEXT:   %[[row2:.+]] = add i64 %iv, 1
 ; PACKED-NEXT:   %[[slot2:.+]] = getelementptr inbounds double*, double** %[[lds]], i64 %[[row2]]
@@ -104,7 +104,7 @@ attributes #1 = { noinline nounwind uwtable }
 ; PACKED-NEXT:   %[[buffer2:.+]] = load double*, double** %[[lds]], align 8
 ; PACKED-NEXT:   %[[index2:.+]] = add nuw i64 %[[start2]], %iv1
 ; PACKED-NEXT:   %[[value2:.+]] = getelementptr inbounds double, double* %[[buffer2]], i64 %[[index2]]
-; PACKED-NEXT:   %ld = load double, double* %[[value2]], align 8, !invariant.group !
+; PACKED-NEXT:   %ld = load double, double* %[[value2]], align 8, !alias.scope !{{[0-9]+}}, !invariant.group !
 ; PACKED-NEXT:   %cmp = fcmp oeq double %ld, 0x400921FAFC8B007A
 ; PACKED-NEXT:   br i1 %cmp, label %body, label %end
 
@@ -127,12 +127,12 @@ attributes #1 = { noinline nounwind uwtable }
 ; CHECK-NEXT:    %[[i3:.+]] = getelementptr inbounds i64*, i64** %[[i1]], i64 %iv
 ; CHECK-NEXT:   %[[pre:.+]] = load i64*, i64** %[[i3]], align 8
 ; CHECK-NEXT:   %[[i5:.+]] = getelementptr inbounds i64, i64* %[[pre]], i64 %iv1
-; CHECK-NEXT:   %idx = load i64, i64* %[[i5]], align 8, !invariant.group !
+; CHECK-NEXT:   %idx = load i64, i64* %[[i5]], align 8, !alias.scope !{{[0-9]+}}, !invariant.group !
 ; CHECK-NEXT:   %iv.next2 = add nuw nsw i64 %iv1, 1
 ; CHECK-DAG:    %[[i4:.+]] = getelementptr inbounds double*, double** %[[i2]], i64 %iv
 ; CHECK-NEXT:   %[[pre2:.+]] = load double*, double** %[[i4]], align 8
 ; CHECK-NEXT:   %[[i6:.+]] = getelementptr inbounds double, double* %[[pre2]], i64 %iv1
-; CHECK-NEXT:   %ld = load double, double* %[[i6]], align 8, !invariant.group !
+; CHECK-NEXT:   %ld = load double, double* %[[i6]], align 8, !alias.scope !{{[0-9]+}}, !invariant.group !
 ; CHECK-NEXT:   %cmp = fcmp oeq double %ld, 0x400921FAFC8B007A
 ; CHECK-NEXT:   br i1 %cmp, label %body, label %end
 

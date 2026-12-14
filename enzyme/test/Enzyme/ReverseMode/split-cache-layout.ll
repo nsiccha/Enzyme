@@ -112,14 +112,16 @@ exit:
 ; CHUNKS: [[ELEMENT:%.+]] = getelementptr inbounds double, ptr [[CHUNK]], i64 [[INNER]]{{$}}
 ; CHUNKS-NEXT: store double %v, ptr [[ELEMENT]],
 
+; The program's stores cannot write to the tape, so the chunk is loaded once
+; per outer iteration.
 ; CHUNKS-LABEL: define internal void @fwddiffef(
 ; CHUNKS: outer:
 ; CHUNKS-NEXT: [[OUTER:%.+]] = phi i64
 ; CHUNKS: [[SLOT:%.+]] = getelementptr inbounds ptr, ptr %{{.+}}, i64 [[OUTER]]{{$}}
+; CHUNKS-NEXT: [[CHUNK:%.+]] = load ptr, ptr [[SLOT]],
 ; CHUNKS: inner:
 ; CHUNKS-NEXT: [[INNER:%.+]] = phi i64
-; CHUNKS: [[CHUNK:%.+]] = load ptr, ptr [[SLOT]],
-; CHUNKS-NEXT: [[ELEMENT:%.+]] = getelementptr inbounds double, ptr [[CHUNK]], i64 [[INNER]]{{$}}
+; CHUNKS: [[ELEMENT:%.+]] = getelementptr inbounds double, ptr [[CHUNK]], i64 [[INNER]]{{$}}
 ; CHUNKS-NEXT: %{{.+}} = load double, ptr [[ELEMENT]],
 
 ; CHUNKS-LABEL: define internal void @diffef(
