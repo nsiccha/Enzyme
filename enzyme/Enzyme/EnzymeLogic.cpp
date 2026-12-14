@@ -6339,6 +6339,11 @@ void createInvertedTerminator(DiffeGradientUtils *gutils,
   for (auto pred : predecessors(BB)) {
     targetToPreds[gutils->getReverseOrLatchMerge(pred, BB)].push_back(pred);
   }
+  // Finding the last iteration of a loop that exits to this block can branch,
+  // to read the incoming value of a phi. What follows goes where those branches
+  // join.
+  BB2 = gutils->reverseBlocks[BB].back();
+  Builder.SetInsertPoint(BB2);
 
   if (targetToPreds.size() == 0) {
     SmallVector<Value *, 4> retargs;

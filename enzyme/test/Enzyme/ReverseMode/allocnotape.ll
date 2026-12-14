@@ -104,7 +104,7 @@ attributes #4 = { nounwind }
 ; CHECK-NEXT:   %iv1 = phi i64 [ %iv.next2, %for.body5 ], [ 0, %for.body ]
 ; CHECK-NEXT:   %iv.next2 = add nuw nsw i64 %iv1, 1
 ; CHECK-NEXT:   %exitcond = icmp eq i64 %iv.next2, 20
-; CHECK-NEXT:   br i1 %exitcond, label %invertfor.body5, label %for.body5
+; CHECK-NEXT:   br i1 %exitcond, label %invertfor.cond.cleanup4, label %for.body5
 
 ; CHECK: invertentry:                                      ; preds = %invertfor.body
 ; CHECK-NEXT:   ret void
@@ -118,8 +118,11 @@ attributes #4 = { nounwind }
 ; CHECK-NEXT:   %[[a3]] = add nsw i64 %"iv'ac.0", -1
 ; CHECK-NEXT:   br label %invertfor.body
 
-; CHECK: invertfor.body5:                                  ; preds = %for.body5, %incinvertfor.body5
-; CHECK-NEXT:   %"iv1'ac.0" = phi i64 [ %[[a7:.+]], %incinvertfor.body5 ], [ 19, %for.body5 ]
+; CHECK: invertfor.cond.cleanup4:                          ; preds = %for.body5
+; CHECK-NEXT:   br label %invertfor.body5
+
+; CHECK: invertfor.body5:                                  ; preds = %incinvertfor.body5, %invertfor.cond.cleanup4
+; CHECK-NEXT:   %"iv1'ac.0" = phi i64 [ 19, %invertfor.cond.cleanup4 ], [ %[[a7:.+]], %incinvertfor.body5 ]
 ; CHECK-NEXT:   %arrayidx9_unwrap = getelementptr inbounds [20 x i32], [20 x i32]* %tmp, i64 0, i64 %"iv1'ac.0"
 ; CHECK-NEXT:   %_unwrap = load i32, i32* %arrayidx9_unwrap, align 4, !tbaa ![[itbaa]]
 ; CHECK-NEXT:   %conv_unwrap = sitofp i32 %_unwrap to double

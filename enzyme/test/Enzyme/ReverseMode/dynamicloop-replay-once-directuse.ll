@@ -1,10 +1,15 @@
-; RUN: if [ %llvmver -ge 15 ]; then %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefixes=CHECK,PACKED; fi
-; RUN: if [ %llvmver -ge 15 ]; then %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-pack-dynamic-caches=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefixes=CHECK,UNPACKED; fi
+; RUN: if [ %llvmver -ge 15 ]; then %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefix=EXITPHI; fi
+; RUN: if [ %llvmver -ge 15 ]; then %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-loop-exit-phis=0 -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefixes=CHECK,PACKED; fi
+; RUN: if [ %llvmver -ge 15 ]; then %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-loop-exit-phis=0 -enzyme-pack-dynamic-caches=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefixes=CHECK,UNPACKED; fi
 
 ; The same search, but its result is used after the loop without passing
-; through a phi. A single replayed iteration would give that use the wrong
-; value, so the reverse still replays the search in full, and the forward pass
-; caches what the replay needs at every step.
+; through a phi. The uses after the loop are given one (EXITPHI), so the
+; forward pass caches the slot and the loaded value once per gather iteration,
+; and the reverse replays the search once.
+;
+; Without that phi (-enzyme-loop-exit-phis=0) a single replayed iteration would
+; give those uses the wrong value, so the reverse replays the search in full,
+; and the forward pass caches what the replay needs at every step.
 
 define void @gather(ptr noalias %x, ptr noalias %keys, i64 %len, ptr noalias %rows, i64 %n, ptr noalias %out) {
 entry:
@@ -83,3 +88,20 @@ declare void @__enzyme_reverse(...)
 ; CHECK:        %cnt.next = load i64
 ; CHECK-NEXT:   %done = icmp eq i64 %cnt.next, 0
 ; CHECK-NEXT:   br i1 %done, label %found, label %search
+
+; EXITPHI: define internal ptr @augmented_gather(
+; EXITPHI:      search:
+; EXITPHI-NOT:    store
+; EXITPHI-NOT:    @realloc
+; EXITPHI:        br i1 %done, label %found, label %search
+
+; EXITPHI:      found:
+; EXITPHI-NEXT:   %[[sptr:.+]] = getelementptr inbounds {{(nuw )?}}i64, ptr %{{.+}}, i64 %iv
+; EXITPHI-NEXT:   store i64 %lo.next, ptr %[[sptr]], align 8
+; EXITPHI-NOT:    @realloc
+; EXITPHI:        ret ptr
+
+; EXITPHI: define internal void @diffegather(
+; EXITPHI:      outer:
+; EXITPHI-NOT:    load
+; EXITPHI:        br i1 %odone, label %invertexit, label %outer

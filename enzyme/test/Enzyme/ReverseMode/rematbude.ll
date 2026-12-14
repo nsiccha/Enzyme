@@ -68,8 +68,8 @@ declare void @__enzyme_reverse(...)
 ; CHECK-NEXT:   br label %remat_enter
 
 ; CHECK: remat_enter:                                      ; preds = %bb9, %incinvertbb9
-; CHECK-NEXT:   %"i6'de.0" = phi float [ %11, %incinvertbb9 ], [ 0.000000e+00, %bb9 ]
 ; CHECK-NEXT:   %"i26'de.0" = phi float [ %13, %incinvertbb9 ], [ %differeturn, %bb9 ]
+; CHECK-NEXT:   %"i6'de.0" = phi float [ %11, %incinvertbb9 ], [ 0.000000e+00, %bb9 ]
 ; CHECK-NEXT:   %"iv'ac.0" = phi i64 [ %2, %incinvertbb9 ], [ 9, %bb9 ]
 ; CHECK-NEXT:   %i19_unwrap = getelementptr inbounds [256 x float], [256 x float]* %i, i64 0, i64 0
 ; CHECK-NEXT:   store float %i6, float* %i19_unwrap, align 4

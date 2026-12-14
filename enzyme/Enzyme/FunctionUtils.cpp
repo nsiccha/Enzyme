@@ -95,6 +95,7 @@
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/LCSSA.h"
+#include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/LowerInvoke.h"
 
 #include "llvm/Transforms/IPO/FunctionAttrs.h"
@@ -161,6 +162,12 @@ cl::opt<int>
 
 cl::opt<bool> EnzymeCoalese("enzyme-coalese", cl::init(false), cl::Hidden,
                             cl::desc("Whether to coalese memory allocations"));
+
+static cl::opt<bool> EnzymeLoopExitPHIs(
+    "enzyme-loop-exit-phis", cl::init(true), cl::Hidden,
+    cl::desc("In a split derivative, read a loop's recurrences after the loop "
+             "through a phi at its exit, so a cache of one holds one value per "
+             "entry of the loop rather than one per iteration"));
 
 static cl::opt<bool> EnzymePHIRestructure(
     "enzyme-phi-restructure", cl::init(false), cl::Hidden,
@@ -1765,6 +1772,140 @@ void RemoveRedundantPHI(Function *F, FunctionAnalysisManager &FAM) {
       }
     }
   }
+}
+
+/// Whether `PN`, a phi of the header of `L`, depends on its own value in the
+/// previous iteration without being an induction variable. The reverse pass
+/// cannot recompute such a value, nor any value computed from it in the loop
+/// (see GradientUtils::legalRecompute).
+static bool isNonInductionRecurrence(PHINode *PN, const Loop *L,
+                                     ScalarEvolution &SE) {
+  if (SE.isSCEVable(PN->getType()))
+    if (auto AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(PN)))
+      if (AR->getLoop() == L)
+        return false;
+  SmallVector<Instruction *, 4> todo;
+  SmallPtrSet<Instruction *, 8> seen;
+  auto visit = [&](Value *V) {
+    if (auto I = dyn_cast<Instruction>(V))
+      if (L->contains(I->getParent()) && seen.insert(I).second)
+        todo.push_back(I);
+  };
+  for (unsigned i = 0, e = PN->getNumIncomingValues(); i < e; ++i)
+    if (L->contains(PN->getIncomingBlock(i)))
+      visit(PN->getIncomingValue(i));
+  while (todo.size()) {
+    auto I = todo.pop_back_val();
+    if (I == PN)
+      return true;
+    for (auto &op : I->operands())
+      visit(op);
+  }
+  return false;
+}
+
+static bool containsPointer(Type *T) {
+  if (T->isPtrOrPtrVectorTy())
+    return true;
+  if (auto ST = dyn_cast<StructType>(T)) {
+    for (auto E : ST->elements())
+      if (containsPointer(E))
+        return true;
+    return false;
+  }
+  if (auto AT = dyn_cast<ArrayType>(T))
+    return containsPointer(AT->getElementType());
+  return false;
+}
+
+/// Whether a value used after its loop may be read through a phi at the exit
+/// instead, which the reverse pass then caches.
+static bool canReadThroughExitPHI(Instruction *I) {
+  Type *T = I->getType();
+  if (T->isVoidTy() || T->isTokenTy() || T->isX86_AMXTy() || T->isMetadataTy())
+    return false;
+  if (!containsPointer(T))
+    return true;
+  // A pointer derived from a Julia object cannot be cached, and a pointer into
+  // an allocation of this function is recreated with the allocation.
+  if (!T->isPointerTy() || CountTrackedPointers(T).derived)
+    return false;
+  auto base = getBaseObject(I);
+  return isa<PHINode>(base) || isa<LoadInst>(base) || isa<Argument>(base) ||
+         isa<GlobalVariable>(base);
+}
+
+/// Route every use after a loop of a value that the loop computes from one of
+/// its recurrences through a phi at the loop's exit.
+///
+/// The passes of a split derivative cannot recompute such a value, so if the
+/// reverse needs it, the augmented pass caches it. A cache holds one value per
+/// iteration of every loop around the instruction it is for: without the phi,
+/// a flag or running minimum that is only read once the loop has ended would
+/// be stored, and its last value loaded, in a buffer with an element for every
+/// iteration, and the store would keep the loop from being vectorized. The phi
+/// is executed once per entry of the loop, and so is its cache. A derivative
+/// in combined mode needs no such phi: lookups in its reverse pass create one
+/// for the forward pass on demand (GradientUtils::fixLCSSA).
+static void PlaceRecurrenceExitPHIs(Function &F, FunctionAnalysisManager &FAM) {
+  auto &LI = FAM.getResult<LoopAnalysis>(F);
+  if (LI.empty())
+    return;
+  auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
+  auto &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
+
+  SmallSetVector<Instruction *, 8> leaving;
+  for (Loop *L : LI.getLoopsInPreorder()) {
+    // The values of the loop computed from its recurrences.
+    SmallVector<Instruction *, 8> todo;
+    SmallPtrSet<Instruction *, 16> recurrent;
+    for (PHINode &PN : L->getHeader()->phis())
+      if (isNonInductionRecurrence(&PN, L, SE))
+        if (recurrent.insert(&PN).second)
+          todo.push_back(&PN);
+    while (todo.size()) {
+      auto I = todo.pop_back_val();
+      for (auto U : I->users()) {
+        auto UI = cast<Instruction>(U);
+        if (L->contains(UI->getParent()) && recurrent.insert(UI).second)
+          todo.push_back(UI);
+      }
+    }
+    if (recurrent.empty())
+      continue;
+
+    for (auto BB : L->blocks())
+      for (auto &I : *BB) {
+        if (!recurrent.count(&I) || !canReadThroughExitPHI(&I))
+          continue;
+        for (auto &U : I.uses()) {
+          auto user = cast<Instruction>(U.getUser());
+          auto UB = user->getParent();
+          if (auto PN = dyn_cast<PHINode>(user))
+            UB = PN->getIncomingBlock(U);
+          if (!L->contains(UB)) {
+            leaving.insert(&I);
+            break;
+          }
+        }
+      }
+  }
+  if (leaving.empty())
+    return;
+
+  SmallVector<Instruction *, 8> worklist(leaving.begin(), leaving.end());
+#if LLVM_VERSION_MAJOR < 17
+  IRBuilder<> Builder(F.getContext());
+  formLCSSAForInstructions(worklist, DT, LI, &SE, Builder);
+#else
+  formLCSSAForInstructions(worklist, DT, LI, &SE);
+#endif
+
+  PreservedAnalyses PA;
+  PA.preserveSet<CFGAnalyses>();
+  PA.preserve<AssumptionAnalysis>();
+  PA.preserve<TargetLibraryAnalysis>();
+  FAM.invalidate(F, PA);
 }
 
 PreProcessCache::PreProcessCache() {
@@ -5808,6 +5949,10 @@ Function *PreProcessCache::preprocessForClone(Function *F,
   // their preprocessing with it, so everything but plain forward mode runs it.
   if (mode != DerivativeMode::ForwardMode)
     CanonicalizeGCPreserveEnds(*NewF, FAM);
+
+  // The passes of every split mode share this function (see above).
+  if (mode == DerivativeMode::ReverseModePrimal && EnzymeLoopExitPHIs)
+    PlaceRecurrenceExitPHIs(*NewF, FAM);
 
   {
     SmallPtrSet<Function *, 1> calls_todo;

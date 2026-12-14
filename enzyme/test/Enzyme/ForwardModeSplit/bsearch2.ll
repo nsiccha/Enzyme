@@ -1,6 +1,7 @@
-; RUN: if [ %llvmver -lt 16 ]; then %opt < %s %loadEnzyme -enzyme -enzyme-pack-dynamic-caches=false -enzyme-preopt=false -enzyme-detect-readthrow=0 -mem2reg -instsimplify -adce -correlated-propagation -simplifycfg -S | FileCheck %s; fi
-; RUN: %opt < %s %newLoadEnzyme -passes="enzyme,function(mem2reg,instsimplify,adce,correlated-propagation,%simplifycfg)" -enzyme-pack-dynamic-caches=false -enzyme-preopt=false -enzyme-detect-readthrow=0 -S | FileCheck %s
-; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %newLoadEnzyme -passes="enzyme,function(mem2reg,instsimplify,adce,correlated-propagation,%simplifycfg)" -enzyme-preopt=false -enzyme-detect-readthrow=0 -S | FileCheck %s --check-prefix=PACKED; fi
+; RUN: %opt < %s %newLoadEnzyme -passes="enzyme,function(mem2reg,instsimplify,adce,correlated-propagation,%simplifycfg)" -enzyme-preopt=false -enzyme-detect-readthrow=0 -S | FileCheck %s --check-prefix=EXITPHI
+; RUN: if [ %llvmver -lt 16 ]; then %opt < %s %loadEnzyme -enzyme -enzyme-pack-dynamic-caches=false -enzyme-preopt=false -enzyme-loop-exit-phis=0 -enzyme-detect-readthrow=0 -mem2reg -instsimplify -adce -correlated-propagation -simplifycfg -S | FileCheck %s; fi
+; RUN: %opt < %s %newLoadEnzyme -passes="enzyme,function(mem2reg,instsimplify,adce,correlated-propagation,%simplifycfg)" -enzyme-pack-dynamic-caches=false -enzyme-preopt=false -enzyme-loop-exit-phis=0 -enzyme-detect-readthrow=0 -S | FileCheck %s
+; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %newLoadEnzyme -passes="enzyme,function(mem2reg,instsimplify,adce,correlated-propagation,%simplifycfg)" -enzyme-preopt=false -enzyme-loop-exit-phis=0 -enzyme-detect-readthrow=0 -S | FileCheck %s --check-prefix=PACKED; fi
 
 ; Function Attrs: noinline norecurse nounwind uwtable
 define  double @f(double* nocapture %x, i64 %n) #0 {
@@ -49,6 +50,28 @@ attributes #0 = { noinline norecurse nounwind uwtable }
 attributes #1 = { noinline nounwind uwtable }
 
 
+; %idx is only used after the inner loop, so the tape holds one per outer
+; iteration, read through a phi at that loop's exit (EXITPHI).
+
+; EXITPHI: define internal double @fwddiffef(double* nocapture %x, double* nocapture %"x'", i64 %n, i8* %tapeArg)
+; EXITPHI-NEXT: entry:
+; EXITPHI-NEXT:   %0 = bitcast i8* %tapeArg to i64**
+; EXITPHI-NEXT:   %[[tape:.+]] = load i64*, i64** %0
+
+; EXITPHI: body:                                             ; preds = %body, %loop
+; EXITPHI-NEXT:   %iv1 = phi i64 [ %iv.next2, %body ], [ 0, %loop ]
+; EXITPHI-NEXT:   %iv.next2 = add nuw nsw i64 %iv1, 1
+; EXITPHI-NEXT:   %gep = getelementptr inbounds double, double* %g0, i64 %iv1
+; EXITPHI-NEXT:   %ld = load double, double* %gep, align 8
+; EXITPHI-NEXT:   %cmp = fcmp oeq double %ld, 0x400921FAFC8B007A
+; EXITPHI-NEXT:   br i1 %cmp, label %body, label %end
+
+; EXITPHI: end:                                              ; preds = %body
+; EXITPHI-NEXT:   %[[slot:.+]] = getelementptr inbounds i64, i64* %[[tape]], i64 %iv
+; EXITPHI-NEXT:   %[[idx:.+]] = load i64, i64* %[[slot]], align 8
+; EXITPHI-NEXT:   %"gep2'ipg" = getelementptr inbounds double, double* %"x'", i64 %[[idx]]
+
+; Without that phi (-enzyme-loop-exit-phis=0) it holds one per inner iteration.
 ; The inner loop has no trip count at its entry, so by default each cached
 ; value of all its entries has one buffer (PACKED): a table holds the buffer
 ; in entry 0 and, behind it, where each of the ten outer iterations starts.

@@ -43,5 +43,5 @@ declare i8* @__enzyme_virtualreverse(...)
 
 ; CHECK: invertloop2:
 ; CHECK:   %[[divadj:.+]] = fdiv fast double %"z.div'de.0", %{{.+}}
-; CHECK-NEXT:   %[[muladj:.+]] = fmul fast double %z.mul, %[[divadj]]
+; CHECK-NEXT:   %[[muladj:.+]] = fmul fast double %z.mul.lcssa, %[[divadj]]
 

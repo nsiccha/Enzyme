@@ -153,15 +153,11 @@ declare dso_local double @__enzyme_autodiff(i8*, double*, double*, i64*)
 
 ; SHARED: invertloop1:                                      ; preds = %invertloop2
 ; SHARED-NEXT:   %[[l1eq:.+]] = icmp eq i64 %"iv'ac.0", 0
-; SHARED-NEXT:   br i1 %[[l1eq]], label %invertentry, label %incinvertloop1
-
-; SHARED: incinvertloop1:                                   ; preds = %invertloop1
-; SHARED-NEXT:   %[[p6:.+]] = fadd fast double %[[dadd:.+]], %[[dres:.+]]
-; SHARED-NEXT:   br label %invertexit
+; SHARED-NEXT:   br i1 %[[l1eq]], label %invertentry, label %invertexit
 
 ; SHARED: invertloop2:
-; SHARED-NEXT:   %"res1'de.0" = phi double [ 0.000000e+00, %invertexit ], [ %[[dres]], %invertloop2 ]
-; SHARED-NEXT:   %"add'de.0" = phi double [ %[[add1p:.+]], %invertexit ], [ %[[dadd]], %invertloop2 ]
+; SHARED-NEXT:   %"add'de.0" = phi double [ %[[add1p:.+]], %invertexit ], [ %[[dadd:.+]], %invertloop2 ]
+; SHARED-NEXT:   %"res1'de.0" = phi double [ 0.000000e+00, %invertexit ], [ %[[dres:.+]], %invertloop2 ]
 ; SHARED-NEXT:   %"iv1'ac.0.in" = phi i64 [ %[[iv1p:.+]], %invertexit ], [ %"iv1'ac.0", %invertloop2 ]
 ; SHARED-NEXT:   %"iv1'ac.0" = add i64 %"iv1'ac.0.in", -1
 ; SHARED-NEXT:   %[[gepk3ipg:.+]] = getelementptr double, double* %"data'", i64 %"iv1'ac.0"
@@ -176,14 +172,16 @@ declare dso_local double @__enzyme_autodiff(i8*, double*, double*, i64*)
 ; LLVM14-NEXT:   %[[dres]] = fadd fast double %"res1'de.0", %[[fdadd]]
 ; SHARED-NEXT:   br i1 %[[eq]], label %invertloop1, label %invertloop2
 
-; SHARED: invertexit:                                       ; preds = %exit, %incinvertloop1
-; SHARED-NEXT:   %"add'de.1" = phi double [ %[[p6]], %incinvertloop1 ], [ %differeturn, %exit ]
-; SHARED-NEXT:   %"iv'ac.0.in" = phi i64 [ %"iv'ac.0", %incinvertloop1 ], [ %a5, %exit ]
+; SHARED: invertexit:                                       ; preds = %exit, %invertloop1
+; SHARED-NEXT:   %"add'de.1" = phi double [ %[[dadd]], %invertloop1 ], [ 0.000000e+00, %exit ]
+; SHARED-NEXT:   %"add.lcssa'de.0" = phi double [ %[[dres]], %invertloop1 ], [ %differeturn, %exit ]
+; SHARED-NEXT:   %"iv'ac.0.in" = phi i64 [ %"iv'ac.0", %invertloop1 ], [ %a5, %exit ]
 ; SHARED-NEXT:   %"iv'ac.0" = add i64 %"iv'ac.0.in", -1
 ; SHARED-NEXT:   %[[datap:.+]] = load double, double* %"data'", align 8
 ; SHARED-NEXT:   store double 0.000000e+00, double* %"data'", align 8
+; SHARED-NEXT:   %[[p6:.+]] = fadd fast double %"add.lcssa'de.0", %[[datap]]
+; SHARED-NEXT:   %[[add1p]] = fadd fast double %"add'de.1", %[[p6]]
 ; SHARED-NEXT:   %[[mci:.+]] = getelementptr inbounds i64, i64* %[[a19cache]], i64 %"iv'ac.0"
 ; SHARED-NEXT:   %[[iv1p]] = load i64, i64* %[[mci]], align 8
-; SHARED-NEXT:   %[[add1p]] = fadd fast double %"add'de.1", %[[datap]]
 ; SHARED-NEXT:   br label %invertloop2
 ; SHARED-NEXT: }

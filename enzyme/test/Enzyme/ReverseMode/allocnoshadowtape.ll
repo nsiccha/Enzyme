@@ -99,7 +99,7 @@ attributes #4 = { nounwind }
 ; CHECK-NEXT:   %iv1 = phi i64 [ %iv.next2, %for.body8 ], [ 0, %for.body ]
 ; CHECK-NEXT:   %iv.next2 = add nuw nsw i64 %iv1, 1
 ; CHECK-NEXT:   %exitcond = icmp eq i64 %iv.next2, 20
-; CHECK-NEXT:   br i1 %exitcond, label %invertfor.body8, label %for.body8
+; CHECK-NEXT:   br i1 %exitcond, label %invertfor.cond.cleanup7, label %for.body8
 
 ; CHECK: invertentry:                                      ; preds = %invertfor.body
 ; CHECK-NEXT:   ret void
@@ -123,8 +123,11 @@ attributes #4 = { nounwind }
 ; CHECK-NEXT:   %[[i4]] = add nsw i64 %"iv'ac.0", -1
 ; CHECK-NEXT:   br label %invertfor.body
 
-; CHECK: invertfor.body8:                                  ; preds = %for.body8, %incinvertfor.body8
-; CHECK-NEXT:   %"iv1'ac.0" = phi i64 [ %[[i8:.+]], %incinvertfor.body8 ], [ 19, %for.body8 ]
+; CHECK: invertfor.cond.cleanup7:                          ; preds = %for.body8
+; CHECK-NEXT:   br label %invertfor.body8
+
+; CHECK: invertfor.body8:                                  ; preds = %incinvertfor.body8, %invertfor.cond.cleanup7
+; CHECK-NEXT:   %"iv1'ac.0" = phi i64 [ 19, %invertfor.cond.cleanup7 ], [ %[[i8:.+]], %incinvertfor.body8 ]
 ; CHECK-NEXT:   %"arrayidx10'ipg_unwrap" = getelementptr inbounds [20 x double], [20 x double]* %"tmp'ai", i64 0, i64 %"iv1'ac.0"
 ; CHECK-NEXT:   %[[i5:.+]] = load double, double* %"arrayidx10'ipg_unwrap", align 8
 ; CHECK-NEXT:   %[[i6:.+]] = fadd fast double %[[i5]], %differeturn
