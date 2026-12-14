@@ -705,13 +705,17 @@ public:
   // The reverse function of split mode runs that function's reverse, which
   // puts the shadow back on the storage li read and frees the storage the
   // shadow was moved to, before the reverse of what came before the call.
+  //
+  // A call on a path that cannot return, such as the one that builds the
+  // message of a bounds or dimension error, does not count: no reverse pass
+  // runs after it.
   bool isJuliaArrayResizedAfter(llvm::Instruction &li) {
     auto obj = getBaseObject(li.getOperand(0));
     auto header = llvm::MemoryLocation::getBeforeOrAfter(li.getOperand(0));
     bool resized = false;
     allFollowersOf(&li, [&](llvm::Instruction *inst2) {
       auto CB = llvm::dyn_cast<llvm::CallBase>(inst2);
-      if (!CB)
+      if (!CB || gutils->notForAnalysis.count(CB->getParent()))
         return false;
       if (CB->arg_size() > 0 && isJuliaArrayResize(getFuncNameFromCall(CB))) {
         auto array = getBaseObject(CB->getArgOperand(0));
@@ -742,7 +746,8 @@ public:
   // code no body shows. That is an indirect call, or a call of an external
   // function that may write memory and is none of the allocators, write
   // barriers and other runtime helpers below. Julia's dynamic dispatch
-  // (ijl_apply_generic, ijl_invoke) is such a call and may run a push!.
+  // (ijl_apply_generic, ijl_invoke) is such a call and may run a push!. Calls
+  // in blocks of those bodies that cannot reach a return do not count.
   bool mayReachJuliaArrayResize(llvm::CallBase *CB) {
     using namespace llvm;
     SmallVector<Function *, 4> todo;
@@ -775,7 +780,10 @@ public:
     bool result = resizes(CB);
     while (!result && !todo.empty()) {
       auto F = todo.pop_back_val();
+      auto unreachable = getGuaranteedUnreachable(F);
       for (auto &BB : *F) {
+        if (unreachable.count(&BB))
+          continue;
         for (auto &I : BB)
           if (auto call = dyn_cast<CallBase>(&I))
             if (resizes(call)) {
