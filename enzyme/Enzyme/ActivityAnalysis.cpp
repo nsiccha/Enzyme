@@ -2112,7 +2112,17 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
           insertConstantsFrom(TR, *UpHypothesis);
           return true;
         }
-        if (isAllocationFunction(funcName, TLI)) {
+        // The searches below decide from the users of the whole allocation,
+        // so for a pointer derived from it they answer for the allocation
+        // itself. Once the allocation is known to be active, they must not
+        // make a pointer derived from it inactive: a store through that
+        // pointer has to reach the allocation's shadow. A search sees only
+        // the constants known when it runs, so an allocation found active
+        // could otherwise meet one of its own pointers found inactive later,
+        // for instance once an ordered store into it (which alias analysis
+        // also counts as a read) has had its stored value found constant.
+        if (isAllocationFunction(funcName, TLI) &&
+            !(TmpOrig != Val && ActiveValues.count(TmpOrig))) {
           // This pointer is inactive if it is either not actively stored to
           // and not actively loaded from.
           if (directions == DOWN) {
