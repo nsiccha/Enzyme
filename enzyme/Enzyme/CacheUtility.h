@@ -74,6 +74,13 @@ extern llvm::cl::opt<bool> EnzymePackedReverseEntry;
 extern llvm::cl::opt<bool> EnzymeArenaCombinedCaches;
 }
 
+/// A ValueMap configuration whose entries stay with their key when the key is
+/// replaced, and go when it is deleted: a set of values that never holds the
+/// address of a deleted one.
+struct ForgetDeletedValuesConfig : llvm::ValueMapConfig<const llvm::Value *> {
+  enum { FollowRAUW = false };
+};
+
 bool isCallerOwnedCacheElement(llvm::Type *T);
 bool canUseCallerTapeArena(const llvm::Module &M);
 llvm::StructType *getCallerTapeArenaType(llvm::LLVMContext &C);
@@ -658,8 +665,12 @@ public:
                                     llvm::Value *extraOffset = nullptr);
 
 protected:
-  // List of values loaded from the cache
-  llvm::SmallPtrSet<llvm::LoadInst *, 10> CacheLookups;
+  /// The loads from a cache, each mapped to true. An entry goes when its load
+  /// is deleted, so a load created later at the same address is not taken for
+  /// one (with a set of plain pointers that depended on the heap layout), and
+  /// it stays with its load when the load is replaced, as a pointer would.
+  llvm::ValueMap<const llvm::Value *, bool, ForgetDeletedValuesConfig>
+      CacheLookups;
 };
 
 // Create a new canonical induction variable of Type Ty for Loop L

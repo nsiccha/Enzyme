@@ -3286,7 +3286,7 @@ llvm::Value *CacheUtility::loadFromCachePointer(Type *T,
   auto result = BuilderM.CreateLoad(T, cptr);
 
   // Apply requisite invariant, alignment, etc
-  CacheLookups.insert(result);
+  CacheLookups[result] = true;
   markCacheAccess(result);
   if (!OverwrittenCaches.count(cache)) {
     MDNode *&invgroup = ValueInvariantGroups[cache];
