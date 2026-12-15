@@ -817,6 +817,23 @@ static SmallVector<Instruction *, 4> additiveReductionChain(PHINode *Phi,
   return {};
 }
 
+/// Whether `I` calls a math function that libEnzyme differentiates with its
+/// own rule (`exp`, `log1p`, ...; a front end names one with "enzyme_math"),
+/// reading and writing no memory and taking and returning only floating-point
+/// values. Its derivative then depends only on its own arguments, as an
+/// arithmetic instruction's does.
+static bool isKnownMathCall(const Instruction *I) {
+  auto CI = dyn_cast<CallInst>(I);
+  if (!CI || isa<IntrinsicInst>(CI) || !CI->doesNotAccessMemory() ||
+      !CI->getType()->isFPOrFPVectorTy())
+    return false;
+  for (auto &A : CI->args())
+    if (!A->getType()->isFPOrFPVectorTy())
+      return false;
+  auto name = getFuncNameFromCall(CI);
+  return !customCallHandlers.count(name) && isMemFreeLibMFunction(name);
+}
+
 void GradientUtils::findReassociableAdjoints(Loop *L,
                                              SmallPtrSetImpl<Value *> &result) {
   // Memory recurrences, nested loops and atomic accumulation need a separate
@@ -826,7 +843,10 @@ void GradientUtils::findReassociableAdjoints(Loop *L,
     return;
   for (auto BB : L->blocks())
     for (auto &I : *BB) {
-      if (I.mayWriteToMemory() || I.mayThrow())
+      // A known math call may throw a domain error in Julia (the log of a
+      // negative number). That ends the primal before any reverse pass, so it
+      // cannot observe the order of the adjoint sums.
+      if (I.mayWriteToMemory() || (I.mayThrow() && !isKnownMathCall(&I)))
         return;
       if (auto LI = dyn_cast<LoadInst>(&I))
         if (!LI->isSimple())
@@ -896,9 +916,11 @@ void GradientUtils::findReassociableAdjoints(Loop *L,
     if (isa<LoadInst>(I))
       continue;
     // An opaque/custom call can couple its adjoints in ways this SSA proof
-    // does not establish. Inlined arithmetic and pure LLVM intrinsics suffice.
+    // does not establish. Inlined arithmetic, pure LLVM intrinsics and known
+    // math calls suffice.
     if (auto CI = dyn_cast<CallInst>(I)) {
-      if (!isa<IntrinsicInst>(CI) || !CI->doesNotAccessMemory())
+      if ((!isa<IntrinsicInst>(CI) || !CI->doesNotAccessMemory()) &&
+          !isKnownMathCall(CI))
         return;
       for (auto &A : CI->args())
         work.push_back(A);

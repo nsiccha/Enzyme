@@ -576,6 +576,12 @@ DiffeGradientUtils::addToDiffe(Value *val, Value *dif, IRBuilder<> &BuilderM,
   };
 
   auto faddForSelect = [&](Value *old, Value *dif) -> Value * {
+    // A reassociable sum stays a chain of fadds, the form LLVM vectorizes as a
+    // reduction. A select of the sum (as for a strong zero) would need every
+    // fast-math flag and the sum in its false arm (isConditionalRdxPattern).
+    if (reassociate)
+      return faddForNeg(old, dif, true);
+
     //! optimize fadd of select to select of fadd
     if (SelectInst *select = dyn_cast<SelectInst>(dif)) {
       if (Constant *ci = dyn_cast<Constant>(select->getTrueValue())) {

@@ -4,8 +4,8 @@
 ; RUN: %opt -passes="default<O2>" -S %t -o %t.opt
 ; RUN: %lli %t.opt
 ;
-; Unlike an opaque log/exp call, LLVM intrinsics participate in the independence
-; proof. The adjoint sum is reassociable, but its tiny per-iteration contribution
+; LLVM intrinsics participate in the independence proof, as known math calls
+; do (adjoint-reduction-math-call.ll). The adjoint sum is reassociable, but its tiny per-iteration contribution
 ; must survive optimization. Globally reassociating its divide and multiply
 ; would underflow an otherwise representable gradient.
 
