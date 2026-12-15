@@ -3696,47 +3696,140 @@ static bool juliaTypeTestOf(const Value *test, const Value *object) {
          call->getArgOperand(0) == object;
 }
 
-static bool juliaTypeDispatchCast(Instruction &I, const DominatorTree &DT) {
+// The edge out of a type test on \p object into the arm that contains \p BB:
+// the innermost such edge that dominates it. The typeof value can be reused by
+// a later dispatch after the original arms have rejoined, so this inspects the
+// branches dominating the block, not only the block that computed typeof.
+static std::optional<std::pair<const Instruction *, unsigned>>
+juliaTypeTestEdge(const BasicBlock *BB, const Value *object,
+                  const DominatorTree &DT) {
+  for (auto *node = DT.getNode(BB); node; node = node->getIDom()) {
+    auto *br = node->getBlock()->getTerminator();
+    auto *cmp = br && isConditionalBranch(br)
+                    ? dyn_cast<ICmpInst>(getBranchCondition(br))
+                    : nullptr;
+    bool typeTest = cmp && cmp->isEquality() &&
+                    (juliaTypeTestOf(cmp->getOperand(0), object) ||
+                     juliaTypeTestOf(cmp->getOperand(1), object));
+    if (auto *sw = dyn_cast_or_null<SwitchInst>(br))
+      typeTest = juliaTypeTestOf(sw->getCondition(), object);
+    if (typeTest)
+      for (unsigned i = 0; i < br->getNumSuccessors(); ++i)
+        if (DT.dominates(BasicBlockEdge(br->getParent(), br->getSuccessor(i)),
+                         BB))
+          return std::make_pair(static_cast<const Instruction *>(br), i);
+  }
+  return {};
+}
+
+// Whether a use of a Julia object says nothing about the layout of its memory:
+// a comparison of its address or the typeof that dispatches on it. Any other
+// use in an arm, including a PHI or a store that passes the object on, can
+// bring that arm's layout to the object.
+static bool juliaUseLeavesLayout(const User *user, const Value *object) {
+  if (isa<ICmpInst>(user))
+    return true;
+  auto *call = dyn_cast<CallInst>(user);
+  return call && juliaTypeTestOf(call, object);
+}
+
+enum class JuliaTypeArm {
+  // Not a cast in an arm of a type test on the object.
+  None,
+  // No other arm of a type test on the object uses its memory.
+  Only,
+  // Another arm does, and can find another layout there.
+  Shared
+};
+
+// Layout reached in a type-dispatch arm describes that arm's concrete box.
+// Julia uses an address-space cast for field accesses and, with typed pointers,
+// a bitcast in the tracked address space for a memcpy source.
+static JuliaTypeArm juliaTypeDispatchCast(Instruction &I,
+                                          const DominatorTree &DT) {
   auto *srcTy = dyn_cast<PointerType>(I.getOperand(0)->getType());
   auto *dstTy = dyn_cast<PointerType>(I.getType());
-  if (srcTy && dstTy && srcTy->getAddressSpace() == 10 &&
-      (dstTy->getAddressSpace() == 10 || dstTy->getAddressSpace() == 11)) {
-    auto *src = I.getOperand(0);
-    bool hasTypeTest = false;
-    for (const User *user : src->users())
-      if (auto *call = dyn_cast<CallInst>(user))
-        if (juliaTypeTestOf(call, src)) {
-          hasTypeTest = true;
-          break;
-        }
-    if (!hasTypeTest)
-      return false;
-    // The typeof value can be reused by a later dispatch after the original
-    // arms have rejoined. Inspect the branches dominating this use, not only
-    // the block that computed typeof.
-    for (auto *node = DT.getNode(I.getParent()); node; node = node->getIDom()) {
-      auto *br = node->getBlock()->getTerminator();
-      auto *cmp = br && isConditionalBranch(br)
-                      ? dyn_cast<ICmpInst>(getBranchCondition(br))
-                      : nullptr;
-      bool typeTest = cmp && cmp->isEquality() &&
-                      (juliaTypeTestOf(cmp->getOperand(0), src) ||
-                       juliaTypeTestOf(cmp->getOperand(1), src));
-      if (auto *sw = dyn_cast_or_null<SwitchInst>(br))
-        typeTest = juliaTypeTestOf(sw->getCondition(), src);
-      if (typeTest)
-        for (unsigned i = 0; i < br->getNumSuccessors(); ++i)
-          if (DT.dominates(BasicBlockEdge(br->getParent(), br->getSuccessor(i)),
-                           I.getParent()))
-            return true;
-    }
+  if (!srcTy || !dstTy || srcTy->getAddressSpace() != 10 ||
+      (dstTy->getAddressSpace() != 10 && dstTy->getAddressSpace() != 11))
+    return JuliaTypeArm::None;
+  auto *src = I.getOperand(0);
+  bool hasTypeTest = false;
+  for (const User *user : src->users())
+    if (auto *call = dyn_cast<CallInst>(user))
+      if (juliaTypeTestOf(call, src)) {
+        hasTypeTest = true;
+        break;
+      }
+  if (!hasTypeTest)
+    return JuliaTypeArm::None;
+  auto arm = juliaTypeTestEdge(I.getParent(), src, DT);
+  if (!arm)
+    return JuliaTypeArm::None;
+  // A use outside every arm, such as a PHI where the arms join, holds for all
+  // of them.
+  for (const User *U : src->users()) {
+    auto *user = dyn_cast<Instruction>(U);
+    if (!user || user == &I || juliaUseLeavesLayout(user, src))
+      continue;
+    auto other = juliaTypeTestEdge(user->getParent(), src, DT);
+    if (other && *other != *arm)
+      return JuliaTypeArm::Shared;
   }
-  return false;
+  return JuliaTypeArm::Only;
+}
+
+// What the frontend declared for a value where the value is defined: the
+// enzyme_type of the instruction, call or parameter that produces it. Unlike
+// facts reached through the value's uses, or an argument's type taken from its
+// callers, it holds on every arm of a dispatch on the value's type, for example
+// the array layout that Julia 1.10 shares between Vector and Matrix.
+static TypeTree juliaDeclaredType(Value *V) {
+  TypeTree TT;
+  bool Legal = true;
+  if (auto *arg = dyn_cast<Argument>(V)) {
+    auto list = arg->getParent()->getAttributes();
+    if (list.hasParamAttr(arg->getArgNo(), "enzyme_type"))
+      TT.checkedOrIn(
+          TypeTree::parse(list.getParamAttr(arg->getArgNo(), "enzyme_type")
+                              .getValueAsString(),
+                          arg->getContext()),
+          /*PointerIntSame*/ false, Legal);
+  }
+  if (auto *I = dyn_cast<Instruction>(V))
+    if (auto *MD = I->getMetadata("enzyme_type"))
+      TT.checkedOrIn(TypeTree::fromMD(MD), /*PointerIntSame*/ false, Legal);
+  if (auto *call = dyn_cast<CallBase>(V)) {
+    AttributeList attributes[] = {
+        call->getAttributes(), call->getCalledFunction()
+                                   ? call->getCalledFunction()->getAttributes()
+                                   : AttributeList()};
+    for (auto &list : attributes)
+      if (list.hasAttribute(AttributeList::ReturnIndex, "enzyme_type"))
+        TT.checkedOrIn(
+            TypeTree::parse(
+                list.getAttribute(AttributeList::ReturnIndex, "enzyme_type")
+                    .getValueAsString(),
+                call->getContext()),
+            /*PointerIntSame*/ false, Legal);
+  }
+  return Legal ? TT : TypeTree();
 }
 
 void TypeAnalyzer::visitAddrSpaceCastInst(AddrSpaceCastInst &I) {
-  if (juliaTypeDispatchCast(I, DT)) {
+  auto arm = juliaTypeDispatchCast(I, DT);
+  if (arm != JuliaTypeArm::None) {
     updateAnalysis(&I, TypeTree(BaseType::Pointer).Only(-1, &I), &I);
+    // The arm's layout must not reach the object, whose other arms can have
+    // another one. What was declared for the object holds on every arm. When
+    // no other arm uses the object's memory, so does all that is known of the
+    // object: a Union{Nothing, Matrix{Float64}} has one layout to find.
+    if (direction & DOWN) {
+      auto declared = juliaDeclaredType(I.getOperand(0));
+      if (declared.isKnown())
+        updateAnalysis(&I, declared, &I);
+      if (arm == JuliaTypeArm::Only)
+        updateAnalysis(&I, getAnalysis(I.getOperand(0)), &I);
+    }
     return;
   }
   if (direction & DOWN)
@@ -3841,8 +3934,17 @@ void TypeAnalyzer::visitFreezeInst(FreezeInst &I) {
 }
 
 void TypeAnalyzer::visitBitCastInst(BitCastInst &I) {
-  if (juliaTypeDispatchCast(I, DT)) {
+  auto arm = juliaTypeDispatchCast(I, DT);
+  if (arm != JuliaTypeArm::None) {
+    // As for an address-space cast in a type-dispatch arm.
     updateAnalysis(&I, TypeTree(BaseType::Pointer).Only(-1, &I), &I);
+    if (direction & DOWN) {
+      auto declared = juliaDeclaredType(I.getOperand(0));
+      if (declared.isKnown())
+        updateAnalysis(&I, declared, &I);
+      if (arm == JuliaTypeArm::Only)
+        updateAnalysis(&I, getAnalysis(I.getOperand(0)), &I);
+    }
     return;
   }
   if (direction & DOWN)
