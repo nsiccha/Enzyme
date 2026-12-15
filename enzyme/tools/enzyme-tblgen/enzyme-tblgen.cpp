@@ -1195,7 +1195,9 @@ bool handle(const Twine &curIndent, const Twine &argPattern, raw_ostream &os,
              << builder << ", ";
       } else if (!implicitChecked.empty()) {
         if (origName == "<ILLEGAL>")
-          os << implicitChecked << "(gutils->strongZero, " << builder << ", ";
+          os << implicitChecked
+             << "(gutils->strongZero ? ZeroMode::Strong : ZeroMode::Off, "
+             << builder << ", ";
         else
           os << implicitChecked << "(gutils->strongZeroFor(&" << origName
              << "), " << builder << ", ";

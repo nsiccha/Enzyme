@@ -2586,49 +2586,73 @@ static inline llvm::Value *CreateSelect(llvm::IRBuilder<> &Builder2,
   return Builder2.CreateSelect(cmp, tval, fval, Name);
 }
 
-static inline llvm::Value *checkedMul(bool strongZero,
-                                      llvm::IRBuilder<> &Builder2,
+enum class ZeroMode { Off, Strong, Masked };
+
+// A masked instruction can have a zero adjoint even on the taken path,
+// e.g. because two contributions cancel. Selecting a literal zero there
+// loses the tangent of that adjoint. Only suppress singular arithmetic
+// automatically. Explicit strong zero retains its unconditional zero rule.
+static inline llvm::Value *
+protectZero(ZeroMode mode, llvm::IRBuilder<> &B, llvm::Value *idiff,
+            llvm::Value *res, llvm::ArrayRef<llvm::Value *> factors,
+            llvm::ArrayRef<llvm::Value *> divisors, llvm::Value *fallback) {
+  using namespace llvm;
+  if (mode == ZeroMode::Off)
+    return res;
+  Value *zero = Constant::getNullValue(idiff->getType());
+  if (mode == ZeroMode::Strong)
+    return B.CreateSelect(B.CreateFCmpOEQ(idiff, zero), fallback, res);
+
+  // The tests themselves must admit NaNs and infinities, even when the
+  // builder emits fast arithmetic. All comparisons are lane-wise.
+  IRBuilder<>::FastMathFlagGuard guard(B);
+  B.clearFastMathFlags();
+  Value *unsafe = nullptr;
+  for (auto operands : {factors, divisors}) {
+    for (auto *v : operands) {
+      auto *abs = B.CreateUnaryIntrinsic(Intrinsic::fabs, v);
+      auto *bad = B.CreateFCmpUGE(abs, ConstantFP::getInfinity(v->getType()));
+      unsafe = unsafe ? B.CreateOr(unsafe, bad) : bad;
+    }
+  }
+  for (auto *v : divisors)
+    unsafe = B.CreateOr(unsafe, B.CreateFCmpOEQ(v, zero));
+  auto *masked = B.CreateAnd(B.CreateFCmpOEQ(idiff, zero), unsafe);
+  return B.CreateSelect(masked, fallback, res);
+}
+
+static inline llvm::Value *
+checkedProduct(ZeroMode mode, llvm::IRBuilder<> &B, llvm::Value *idiff,
+               llvm::Value *pres, llvm::Value *res) {
+  if (auto *C = llvm::dyn_cast<llvm::ConstantFP>(pres))
+    if (!C->isInfinity() && !C->isNaN())
+      return res;
+  return protectZero(mode, B, idiff, res, {pres}, {},
+                     llvm::Constant::getNullValue(idiff->getType()));
+}
+
+static inline llvm::Value *checkedMul(ZeroMode mode, llvm::IRBuilder<> &B,
                                       llvm::Value *idiff, llvm::Value *pres,
                                       const llvm::Twine &Name = "") {
-  llvm::Value *res = Builder2.CreateFMul(idiff, pres, Name);
-  if (strongZero) {
-    llvm::Value *zero = llvm::Constant::getNullValue(idiff->getType());
-    if (auto C = llvm::dyn_cast<llvm::ConstantFP>(pres))
-      if (!C->isInfinity() && !C->isNaN())
-        return res;
-    res = Builder2.CreateSelect(Builder2.CreateFCmpOEQ(idiff, zero), zero, res);
-  }
-  return res;
+  return checkedProduct(mode, B, idiff, pres, B.CreateFMul(idiff, pres, Name));
 }
-// checkedMul for a product written with the derivative as its second operand,
-// keeping that operand order in the emitted instruction.
-static inline llvm::Value *checkedMulRHS(bool strongZero,
-                                         llvm::IRBuilder<> &Builder2,
+
+// Keep the operand order of a product with the derivative on the right.
+static inline llvm::Value *checkedMulRHS(ZeroMode mode, llvm::IRBuilder<> &B,
                                          llvm::Value *pres, llvm::Value *idiff,
                                          const llvm::Twine &Name = "") {
-  llvm::Value *res = Builder2.CreateFMul(pres, idiff, Name);
-  if (strongZero) {
-    llvm::Value *zero = llvm::Constant::getNullValue(idiff->getType());
-    if (auto C = llvm::dyn_cast<llvm::ConstantFP>(pres))
-      if (!C->isInfinity() && !C->isNaN())
-        return res;
-    res = Builder2.CreateSelect(Builder2.CreateFCmpOEQ(idiff, zero), zero, res);
-  }
-  return res;
+  return checkedProduct(mode, B, idiff, pres, B.CreateFMul(pres, idiff, Name));
 }
-static inline llvm::Value *checkedDiv(bool strongZero,
-                                      llvm::IRBuilder<> &Builder2,
+
+static inline llvm::Value *checkedDiv(ZeroMode mode, llvm::IRBuilder<> &B,
                                       llvm::Value *idiff, llvm::Value *pres,
                                       const llvm::Twine &Name = "") {
-  llvm::Value *res = Builder2.CreateFDiv(idiff, pres, Name);
-  if (strongZero) {
-    llvm::Value *zero = llvm::Constant::getNullValue(idiff->getType());
-    if (auto C = llvm::dyn_cast<llvm::ConstantFP>(pres))
-      if (!C->isZero() && !C->isNaN())
-        return res;
-    res = Builder2.CreateSelect(Builder2.CreateFCmpOEQ(idiff, zero), zero, res);
-  }
-  return res;
+  auto *res = B.CreateFDiv(idiff, pres, Name);
+  if (auto *C = llvm::dyn_cast<llvm::ConstantFP>(pres))
+    if (!C->isZero() && !C->isNaN())
+      return res;
+  return protectZero(mode, B, idiff, res, {}, {pres},
+                     llvm::Constant::getNullValue(idiff->getType()));
 }
 
 /// Bits of the integer value V that are zero by construction, whatever the

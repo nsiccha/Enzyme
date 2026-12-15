@@ -3102,14 +3102,8 @@ public:
                   auto res = Builder2.CreateFDiv(
                       Builder2.CreateFNeg(Builder2.CreateFMul(idiff, lop0)),
                       lop1);
-                  if (gutils->strongZeroFor(&BO)) {
-                    res = CreateSelect(
-                        Builder2,
-                        Builder2.CreateFCmpOEQ(
-                            idiff, Constant::getNullValue(idiff->getType())),
-                        idiff, res);
-                  }
-                  return res;
+                  return protectZero(gutils->strongZeroFor(&BO), Builder2,
+                                     idiff, res, {lop0}, {lop1}, idiff);
                 };
                 dif1 =
                     applyChainRule(orig_op1->getType(), Builder2, rule, idiff);
@@ -3127,14 +3121,8 @@ public:
                       Builder2.CreateFNeg(Builder2.CreateFMul(
                           s, Builder2.CreateFDiv(idiff, lop0))),
                       lop1);
-                  if (gutils->strongZeroFor(&BO)) {
-                    res = CreateSelect(
-                        Builder2,
-                        Builder2.CreateFCmpOEQ(
-                            idiff, Constant::getNullValue(idiff->getType())),
-                        idiff, res);
-                  }
-                  return res;
+                  return protectZero(gutils->strongZeroFor(&BO), Builder2,
+                                     idiff, res, {s}, {lop0, lop1}, idiff);
                 };
                 dif1 =
                     applyChainRule(orig_op1->getType(), Builder2, rule, idiff);

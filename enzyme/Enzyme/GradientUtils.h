@@ -604,11 +604,10 @@ public:
   // functions with inf
   bool strongZero;
 
-  // Whether the reverse rules of `orig`, an instruction of oldFunc, treat a
-  // zero adjoint as a strong zero. A speculated operand may be nonfinite
-  // where a select discards it or control flow skips all its consumers, and a
-  // value that only comparisons read has a zero adjoint on every execution.
-  bool strongZeroFor(const llvm::Value *orig);
+  // How the reverse rules of `orig` handle a zero adjoint. A speculated
+  // operand may be nonfinite where a select discards it or control flow
+  // skips all its consumers. A comparison alone carries no adjoint.
+  ZeroMode strongZeroFor(const llvm::Value *orig);
 
 private:
   bool selectMaskedComputed = false;

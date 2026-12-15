@@ -118,7 +118,7 @@ llvm::cl::opt<bool> EnzymeReverseLoopEntryMerges(
 
 llvm::cl::opt<bool> EnzymeSelectStrongZero(
     "enzyme-select-strong-zero", cl::init(true), cl::Hidden,
-    cl::desc("Treat a zero adjoint as a strong zero in the reverse rules of "
+    cl::desc("Protect zero adjoints from singular arithmetic in reverse for "
              "values used only conditionally or through select arms"));
 
 llvm::cl::opt<bool> EnzymeInactiveDynamic(
@@ -13106,19 +13106,19 @@ void GradientUtils::replaceAndRemoveUnwrapCacheFor(llvm::Value *A,
   }
 }
 
-bool GradientUtils::strongZeroFor(const llvm::Value *orig) {
+ZeroMode GradientUtils::strongZeroFor(const llvm::Value *orig) {
   if (strongZero)
-    return true;
+    return ZeroMode::Strong;
   if (!EnzymeSelectStrongZero)
-    return false;
+    return ZeroMode::Off;
   if (mode != DerivativeMode::ReverseModeGradient &&
       mode != DerivativeMode::ReverseModeCombined)
-    return false;
+    return ZeroMode::Off;
   if (!selectMaskedComputed) {
     computeSelectMasked();
     selectMaskedComputed = true;
   }
-  return selectMasked.count(orig);
+  return selectMasked.count(orig) ? ZeroMode::Masked : ZeroMode::Off;
 }
 
 namespace {
@@ -13209,8 +13209,8 @@ hasConditionalUses(const Instruction &I, DominatorTree &DT,
 // comparison (which carries no derivative), or another masked value, and which
 // reaches at least one select that way. A select passes no adjoint to the
 // operand it did not pick, so in the reverse pass a masked value has a zero
-// adjoint on exactly the executions where the primal discarded it. That is
-// where LLVM's speculation of a guarded branch into a select (SimplifyCFG's
+// adjoint wherever the primal discarded it. The converse need not hold.
+// LLVM's speculation of a guarded branch into a select (SimplifyCFG's
 // two-entry phi folding, InstCombine folding an operation into a select with a
 // constant arm, GVN folding a repeated guard) evaluates operands the source
 // never computed, such as 1 / 0 or x * x for a rejected nonfinite x.
