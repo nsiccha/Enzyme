@@ -128,6 +128,12 @@ llvm::cl::opt<bool> EnzymePackedReverseEntry(
     cl::desc("In the reverse pass, read where a packed cache's entry starts, "
              "and its buffer, once per entry of the reverse of the cache's "
              "innermost chunk instead of from its table at every use"));
+
+llvm::cl::opt<bool> EnzymePackedCacheSizeHints(
+    "enzyme-packed-cache-size-hints", cl::init(true), cl::Hidden,
+    cl::desc("Start each buffer of a packed ragged cache with as many "
+             "elements as earlier calls of the derivative stored in it, "
+             "instead of growing it from empty on every call"));
 }
 
 CacheUtility::~CacheUtility() {}
@@ -599,6 +605,83 @@ static Function *getRaggedCacheReserver(Module &M, Type *PtrTy, Type *T,
   result->addIncoming(buffer, entry);
   result->addIncoming(grown, grow);
   B.CreateRet(result);
+  return F;
+}
+
+// A packed buffer starts every call empty and doubles as it fills, copying
+// what it holds each time. A derivative that is called again and again (a
+// sampler's gradient) then repeats the same growth and copies on every call.
+// Each buffer therefore remembers, in a module global of its own, the most
+// elements any earlier call stored in it, and the next call allocates that
+// many where the nest is entered. Only the allocation's size depends on
+// earlier calls, never what the buffer holds. A host target keeps the global
+// in ordinary memory; a GPU kernel would share one global among all its
+// threads and keeps the old growth.
+static bool canUsePackedSizeHints(const Module &M) {
+  if (!EnzymePackedCacheSizeHints)
+    return false;
+  llvm::Triple T(M.getTargetTriple());
+  if (T.isNVPTX() || T.isAMDGPU() || T.isSPIRV())
+    return false;
+  return M.getDataLayout().getDefaultGlobalsAddressSpace() == 0;
+}
+
+// The element count of one buffer. Internal, zero at load, and marked
+// inactive: it holds a size, which differentiating the derivative again must
+// leave alone.
+static GlobalVariable *createPackedSizeHint(Module &M, const Twine &name) {
+  auto i64 = Type::getInt64Ty(M.getContext());
+  auto GV = new GlobalVariable(M, i64, /*isConstant=*/false,
+                               GlobalValue::InternalLinkage,
+                               ConstantInt::get(i64, 0), name);
+  GV->setAlignment(Align(8));
+  GV->setMetadata("enzyme_inactive", MDNode::get(M.getContext(), {}));
+  return GV;
+}
+
+static LoadInst *loadPackedSizeHint(IRBuilder<> &B, GlobalVariable *hint) {
+  auto load = B.CreateAlignedLoad(B.getInt64Ty(), hint, Align(8));
+  // Threads calling the derivative at once may each read and record a size.
+  // A size another thread is recording changes how often a buffer grows,
+  // never what it holds, so relaxed accesses suffice.
+  load->setAtomic(AtomicOrdering::Monotonic);
+  load->setMetadata("enzyme_inactive", MDNode::get(B.getContext(), {}));
+  return load;
+}
+
+// Raise a buffer's remembered element count to the count of this call. It
+// writes only when the count grew, so calls that need no more than earlier
+// ones, the common case, leave the global's cache line alone for other
+// threads.
+static Function *getPackedSizeHintRecorder(Module &M) {
+  auto &C = M.getContext();
+  auto i64 = Type::getInt64Ty(C);
+  auto FT = FunctionType::get(Type::getVoidTy(C), {getPointerType(i64), i64},
+                              false);
+  auto F = cast<Function>(
+      M.getOrInsertFunction("__enzyme_record_ragged_cache_size", FT)
+          .getCallee());
+  if (!F->empty())
+    return F;
+  F->setLinkage(Function::InternalLinkage);
+  F->addFnAttr(Attribute::AlwaysInline);
+  F->addFnAttr(Attribute::NoUnwind);
+  F->addFnAttr("enzyme_inactive");
+  auto entry = BasicBlock::Create(C, "entry", F);
+  auto record = BasicBlock::Create(C, "record", F);
+  auto done = BasicBlock::Create(C, "done", F);
+  IRBuilder<> B(entry);
+  auto hint = F->getArg(0);
+  auto count = F->getArg(1);
+  auto old = B.CreateAlignedLoad(i64, hint, Align(8));
+  old->setAtomic(AtomicOrdering::Monotonic);
+  B.CreateCondBr(B.CreateICmpUGT(count, old), record, done);
+  B.SetInsertPoint(record);
+  B.CreateAlignedStore(count, hint, Align(8))
+      ->setAtomic(AtomicOrdering::Monotonic);
+  B.CreateBr(done);
+  B.SetInsertPoint(done);
+  B.CreateRetVoid();
   return F;
 }
 
@@ -1913,6 +1996,17 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
       }
       recordCacheInstructions(owner, init, before);
 
+      // The buffers this call fills, each with its remembered element count
+      // (canUsePackedSizeHints): what the call used, and the most that an
+      // entry reservation of a dynamic chunk asked for, which can exceed it.
+      struct SizeHint {
+        GlobalVariable *hint;
+        AllocaInst *used;
+        AllocaInst *peak;
+      };
+      SmallVector<SizeHint, 3> sizeHints;
+      bool hints = canUsePackedSizeHints(*newFunc->getParent());
+
       // Each level appends to one contiguous buffer, recording the start in
       // its parent's offset table. Intermediate buffers hold offsets only.
       for (unsigned level = buffers; level-- > 0;) {
@@ -1930,6 +2024,59 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
         recordCacheInstructions(owner, init, before);
         const LoopContext &chunkLoop = sublimits[level].second.back().first;
         bool dynamic = isDynamicChunk(sublimits[level]);
+        Type *element = level == 0 ? types.front() : i64;
+        auto elementBytes = [&](IRBuilder<> &B) -> Value * {
+          if (level != 0)
+            return slotBytes;
+          Value *bytes = B.getInt64(DL.getTypeAllocSize(element));
+          if (shared)
+            bytes = B.CreateNUWMul(bytes, B.CreateLoad(i64, group->width));
+          return bytes;
+        };
+        // With a remembered count, allocate the buffer where the nest is
+        // entered, before any of its chunks reserves room, so that a call that
+        // needs no more than earlier ones never grows it. The grower allocates
+        // nothing for a count of zero, as on the first call. This allocation
+        // is not zeroed, even with EnzymeZeroCache: the buffer holds numbers
+        // (isPackedElement), and no pass reads past the elements its call
+        // stored. Zeroing it would also turn the allocation into a calloc
+        // once the grower is inlined with an empty old buffer, and a
+        // frontend's reuse of large caches between calls, such as Enzyme.jl's
+        // tape pool, takes malloc calls only.
+        SizeHint *sizeHint = nullptr;
+        if (hints) {
+          auto hint = createPackedSizeHint(
+              *newFunc->getParent(),
+              name + (shared ? "_groupsizehint" : "_sizehint") + Twine(level));
+          sizeHints.push_back(SizeHint{hint, used, nullptr});
+          sizeHint = &sizeHints.back();
+          // A path that leaves the nest without entering it records zero.
+          auto start = entry.CreateStore(entry.getInt64(0), used);
+          if (owner)
+            scopeInstructions[owner].push_back(start);
+        }
+        auto startFromHint = [&](AllocaInst *current) {
+          if (!sizeHint)
+            return;
+          auto before = previousInstruction(init);
+          auto count = loadPackedSizeHint(init, sizeHint->hint);
+          auto grown = init.CreateCall(
+              getRaggedCacheGrower(*newFunc->getParent(), rawPtr, element,
+                                   /*zero=*/false),
+              {Constant::getNullValue(rawPtr), init.getInt64(0), count,
+               elementBytes(init)},
+              name + (shared ? "_grouphintcache" : "_hintcache"));
+          group->allocations.push_back(grown);
+          init.CreateStore(
+              init.CreatePointerCast(grown, slotType),
+              init.CreateInBoundsGEP(slotType, table, init.getInt64(level)));
+          init.CreateStore(count, capacity);
+          if (current)
+            init.CreateStore(grown, current);
+          recordCacheInstructions(owner, init, before);
+        };
+        if (!dynamic)
+          startFromHint(nullptr);
         IRBuilder<> B(chunkLoop.preheader->getTerminator());
         SmallVector<Value *, 4> indices;
         ValueToValueMapTy available;
@@ -1952,15 +2099,6 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
         before = previousInstruction(B);
         auto base = B.CreateLoad(rootType, root);
         auto slot = packedSlot(B, base, slotType, buffers, indices);
-        Type *element = level == 0 ? types.front() : i64;
-        auto elementBytes = [&](IRBuilder<> &B) -> Value * {
-          if (level != 0)
-            return slotBytes;
-          Value *bytes = B.getInt64(DL.getTypeAllocSize(element));
-          if (shared)
-            bytes = B.CreateNUWMul(bytes, B.CreateLoad(i64, group->width));
-          return bytes;
-        };
         auto header = B.CreateInBoundsGEP(slotType, base, B.getInt64(level));
         Value *offset = nullptr;
         Instruction *values = nullptr;
@@ -1985,6 +2123,7 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
           before = previousInstruction(init);
           init.CreateStore(Constant::getNullValue(rawPtr), current);
           recordCacheInstructions(owner, init, before);
+          startFromHint(current);
           // Where the loop's exits with a computable bound limit its
           // iterations, reserve room for them where it is entered, so that it
           // does not grow the buffer while it runs. At most
@@ -2013,6 +2152,25 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
                 {headerSlot, current, capacity, required, stride},
                 name + (shared ? "_groupentrycache" : "_entrycache"));
             group->allocations.push_back(reserved);
+            // The reservation can ask for more than the loop then uses, when
+            // it leaves before its bound. A next call that starts with less
+            // than this would grow at the same entry, so remember the most.
+            // The outermost loop is in no other loop, so the nest runs at most
+            // once per call and the function's entry starts the count.
+            if (sizeHint) {
+              auto peak = entry.CreateAlloca(
+                  i64, nullptr, name + (shared ? "_grouppeak" : "_peak"));
+              auto start = entry.CreateStore(entry.getInt64(0), peak);
+              if (owner) {
+                scopeInstructions[owner].push_back(peak);
+                scopeInstructions[owner].push_back(start);
+              }
+              B.CreateStore(B.CreateBinaryIntrinsic(Intrinsic::umax,
+                                                    B.CreateLoad(i64, peak),
+                                                    required),
+                            peak);
+              sizeHint->peak = peak;
+            }
             recordCacheInstructions(owner, B, before);
           }
           B.SetInsertPoint(chunkLoop.incvar->getNextNode());
@@ -2061,6 +2219,33 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
           group->start = offset;
           group->values = values;
           group->reserved = previousInstruction(B);
+        }
+      }
+
+      // Where the forward pass leaves the nest, remember what each buffer
+      // held, so that the next call starts with it. The outermost loop is in
+      // no other loop, so each of its exits runs at most once per call. Visit
+      // them in block order, which keeps the derivative's IR independent of
+      // where its blocks are in memory.
+      if (!sizeHints.empty()) {
+        const auto &exits = sublimits.back().second.back().first.exitBlocks;
+        for (auto &BB : *newFunc) {
+          if (!exits.count(&BB))
+            continue;
+          auto at = BB.getFirstInsertionPt();
+          if (at == BB.end())
+            continue;
+          IRBuilder<> X(&BB, at);
+          auto before = previousInstruction(X);
+          for (const auto &sizeHint : sizeHints) {
+            Value *count = X.CreateLoad(i64, sizeHint.used);
+            if (sizeHint.peak)
+              count = X.CreateBinaryIntrinsic(
+                  Intrinsic::umax, count, X.CreateLoad(i64, sizeHint.peak));
+            X.CreateCall(getPackedSizeHintRecorder(*newFunc->getParent()),
+                         {sizeHint.hint, count});
+          }
+          recordCacheInstructions(owner, X, before);
         }
       }
     }

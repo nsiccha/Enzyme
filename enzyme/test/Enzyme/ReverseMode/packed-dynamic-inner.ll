@@ -1,8 +1,8 @@
-; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-print-perf -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S 2>&1 | FileCheck %s
+; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-packed-cache-size-hints=false -enzyme-print-perf -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S 2>&1 | FileCheck %s
 ; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme,verify" -S | %lli -
 ; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-group-packed-caches=false -passes="enzyme,verify" -S | %lli -
 ; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-pack-dynamic-caches=false -passes="enzyme,verify" -S | %lli -
-; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-pack-dynamic-caches=false -enzyme-print-perf -passes="enzyme" -S 2>&1 | FileCheck %s --check-prefix=UNPACKED
+; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-packed-cache-size-hints=false -enzyme-pack-dynamic-caches=false -enzyme-print-perf -passes="enzyme" -S 2>&1 | FileCheck %s --check-prefix=UNPACKED
 ;
 ; A counted loop over rows around a loop that also leaves when a value it
 ; computes is large, so its trip count is only known when it exits. The

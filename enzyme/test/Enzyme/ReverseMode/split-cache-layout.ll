@@ -1,4 +1,4 @@
-; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefixes=PACKED,CHECK
+; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-packed-cache-size-hints=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefixes=PACKED,CHECK
 ; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -mtriple=nvptx64-nvidia-cuda -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefixes=CHUNKS,CHECK
 
 ; In split mode the augmented pass allocates the cache of %v and the reverse or

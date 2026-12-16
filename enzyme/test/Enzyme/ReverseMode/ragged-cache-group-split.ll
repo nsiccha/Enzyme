@@ -1,7 +1,7 @@
 ; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme,verify" -S | %lli -
 ; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-group-split-caches=false -passes="enzyme,verify" -S | %lli -
-; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s
-; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-group-split-caches=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefix=APART
+; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-packed-cache-size-hints=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s
+; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-packed-cache-size-hints=false -enzyme-group-split-caches=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefix=APART
 
 ; The nests of ragged-cache-group.ll through split derivatives. The augmented
 ; pass groups the packed caches of one element type and loop nest as a
