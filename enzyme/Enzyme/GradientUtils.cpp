@@ -974,6 +974,14 @@ bool GradientUtils::canReassociateAdjoint(Value *V, BasicBlock *reverseBlock) {
   auto L = OrigLI->getLoopFor(isOriginal(F->second));
   if (!L || !L->isLoopInvariant(V))
     return false;
+  // A front end marks with "enzyme.simd" a loop whose source lets floating-point
+  // reductions be reordered (Julia's @simd), since LLVM records that permission
+  // only on a sum the loop itself computes. The reverse of the loop only adds to
+  // the adjoint of a value defined before it, and reads it once the whole reverse
+  // loop has run, so those additions are such a reduction whatever memory the
+  // loop accesses.
+  if (!AtomicAdd && findOptionMDForLoop(L, "enzyme.simd"))
+    return true;
   auto found = reassociableAdjoints.find(L);
   if (found == reassociableAdjoints.end()) {
     auto &values = reassociableAdjoints[L];
