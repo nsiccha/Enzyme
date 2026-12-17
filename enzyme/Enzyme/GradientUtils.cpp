@@ -12532,6 +12532,65 @@ void GradientUtils::computeGuaranteedFrees() {
     // store operands in this case, etc
     computeForwardingProperties(V, ownedWrites);
   }
+  keepShadowsOfMergedDerivedLoads();
+}
+
+// The objects ptr may point into, past any merge and without a depth limit.
+// Null and undefined pointers name no object.
+static SmallVector<const Value *, 2> getMergedObjects(const Value *ptr) {
+  SmallVector<const Value *, 2> objects;
+  getUnderlyingObjects(ptr, objects, /*LI*/ nullptr, /*MaxLookup*/ 0);
+  llvm::erase_if(objects, [](const Value *obj) {
+    return isa<ConstantPointerNull>(obj) || isa<UndefValue>(obj);
+  });
+  return objects;
+}
+
+bool GradientUtils::isShadowRecreatedInReverse(const Value *ptr) const {
+  auto objects = getMergedObjects(ptr);
+  return !objects.empty() && llvm::all_of(objects, [&](const Value *obj) {
+    return backwardsOnlyShadows.count(const_cast<Value *>(obj)) != 0;
+  });
+}
+
+// The reverse function reloads the data pointer of a Julia array whose shadow
+// it allocates itself, but may need the address the tape kept for an array
+// whose shadow the tape holds (AdjointGenerator's visitLoadLike). One load
+// that may read either array can do only one of the two, so the tape then
+// holds the shadows of both.
+void GradientUtils::keepShadowsOfMergedDerivedLoads() {
+  if (!EnzymeJuliaAddrLoad || backwardsOnlyShadows.empty() ||
+      (mode != DerivativeMode::ReverseModePrimal &&
+       mode != DerivativeMode::ReverseModeGradient))
+    return;
+
+  SmallVector<SmallVector<const Value *, 2>, 1> merges;
+  for (auto &BB : *oldFunc) {
+    if (notForAnalysis.count(&BB))
+      continue;
+    for (auto &I : BB) {
+      auto load = dyn_cast<LoadInst>(&I);
+      if (!load || !CountTrackedPointers(load->getType()).derived)
+        continue;
+      auto objects = getMergedObjects(load->getPointerOperand());
+      if (objects.size() > 1)
+        merges.push_back(std::move(objects));
+    }
+  }
+
+  // An allocation taken out here may share another load with one left in.
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (auto &objects : merges) {
+      if (llvm::all_of(objects, [&](const Value *obj) {
+            return backwardsOnlyShadows.count(const_cast<Value *>(obj)) != 0;
+          }))
+        continue;
+      for (auto obj : objects)
+        changed |= backwardsOnlyShadows.erase(const_cast<Value *>(obj));
+    }
+  }
 }
 
 /// Perform the corresponding deallocation of tofree, given it was allocated by

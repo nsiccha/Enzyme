@@ -413,6 +413,17 @@ public:
   /// memset). Boolean denotes whether the primal initializes the shadow as well
   /// (for use) as a structure which carries data.
   llvm::ValueMap<llvm::Value *, ShadowRematerializer> backwardsOnlyShadows;
+
+  /// Whether the reverse function of split mode allocates the shadow of every
+  /// object that ptr, a pointer of the original function, may point into
+  /// (backwardsOnlyShadows), rather than taking it from the tape.
+  bool isShadowRecreatedInReverse(const llvm::Value *ptr) const;
+
+  /// Take the shadow from the tape, not a new one, for each allocation that
+  /// shares a load of a derived Julia pointer with an object whose shadow the
+  /// reverse function does not allocate.
+  void keepShadowsOfMergedDerivedLoads();
+
   std::vector<bool> nowrite_shadows;
 
   void computeForwardingProperties(llvm::Instruction *V,

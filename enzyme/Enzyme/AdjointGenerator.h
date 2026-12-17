@@ -878,14 +878,26 @@ public:
     Type *type = gutils->getShadowType(I.getType());
     (void)type;
 
-    // A derived shadow pointer that a later resize of its array can move is
-    // kept for the reverse pass as the address it had (see
-    // isJuliaArrayResizedAfter), not reloaded there.
-    bool shadowResized = EnzymeJuliaAddrLoad &&
-                         (Mode == DerivativeMode::ReverseModePrimal ||
-                          Mode == DerivativeMode::ReverseModeGradient) &&
-                         CountTrackedPointers(type).derived &&
-                         isJuliaArrayResizedAfter(I);
+    // Whether the tape keeps the shadow of a loaded pointer for the reverse
+    // pass. A derived shadow pointer that a later resize of its array can move
+    // is kept too, as the address it had (see isJuliaArrayResizedAfter).
+    //
+    // It is not kept if the reverse function allocates the shadow it is read
+    // from itself (isShadowRecreatedInReverse). The address would name the
+    // storage of the augmented primal's shadow, which the tape does not keep
+    // alive, while the reverse of other loads adds into the new shadow. The
+    // reverse function reloads the pointer instead. No later call resizes such
+    // an array: Enzyme only recreates the shadow of an allocation that does not
+    // escape and whose header no later use overwrites. Alias analysis may still
+    // claim that a call can, since it counts the array as captured if only a
+    // path that ends in an error passes it on, as a bounds check does.
+    bool keepShadow = can_modref;
+    if (EnzymeJuliaAddrLoad &&
+        (Mode == DerivativeMode::ReverseModePrimal ||
+         Mode == DerivativeMode::ReverseModeGradient) &&
+        CountTrackedPointers(type).derived)
+      keepShadow = !gutils->isShadowRecreatedInReverse(I.getOperand(0)) &&
+                   (can_modref || isJuliaArrayResizedAfter(I));
 
     auto *newi = dyn_cast<Instruction>(gutils->getNewFromOriginal(&I));
 
@@ -1023,8 +1035,7 @@ public:
             } else {
               newip = gutils->invertPointerM(&I, BuilderZ);
               assert(newip->getType() == type);
-              if (Mode == DerivativeMode::ReverseModePrimal &&
-                  (can_modref || shadowResized) &&
+              if (Mode == DerivativeMode::ReverseModePrimal && keepShadow &&
                   DifferentialUseAnalysis::is_value_needed_in_reverse<
                       QueryType::Shadow>(gutils, &I,
                                          DerivativeMode::ReverseModeGradient,
@@ -1064,8 +1075,7 @@ public:
               gutils->erase(placeholder);
             } else {
               // only make shadow where caching needed
-              if ((can_modref || shadowResized) &&
-                  CountTrackedPointers(type).derived) {
+              if (keepShadow && CountTrackedPointers(type).derived) {
                 // The augmented primal stored the derived pointer's address
                 // (see ReverseModePrimal above). Rebuild the pointer from it.
                 auto addrTy = derivedShadowAddressType(type);
@@ -1081,7 +1091,7 @@ public:
                 gutils->invertedPointers.erase(&I);
                 gutils->invertedPointers.insert(std::make_pair(
                     (const Value *)&I, InvertedPointerVH(gutils, newip)));
-              } else if (can_modref) {
+              } else if (keepShadow) {
                 newip = gutils->cacheForReverse(
                     BuilderZ, placeholder,
                     getIndex(&I, CacheType::Shadow, BuilderZ),
