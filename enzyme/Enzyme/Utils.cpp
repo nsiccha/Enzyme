@@ -6526,6 +6526,9 @@ struct FreshFieldQuery {
   LoopInfo &LI;
   AAResults &AA;
   llvm::function_ref<bool(llvm::CallBase *)> writesOnlyNewMemory;
+  llvm::function_ref<bool(llvm::CallBase *,
+                          SmallVectorImpl<ArgumentOwnedWrite> &)>
+      ownedStorageWrites;
   // Allocations whose field is being proven unchanged; meeting one again
   // answers conservatively.
   SmallPtrSet<CallInst *, 4> active{};
@@ -6563,6 +6566,34 @@ static bool loadsOtherFreshStorage(FreshFieldQuery &Q, LoadInst *ld,
   return Q.freshLoads[ld] = fresh;
 }
 
+// Whether call CB writes, of memory that existed before it, only storage its
+// arguments own (Q.ownedStorageWrites), each naming the fresh storage of alloc
+// or of another allocation whose field is unchanged up to CB. Like a write
+// through a pointer loaded from a fresh field, such a write leaves alloc's
+// header, and so its field, as it was.
+static bool callWritesOnlyFreshStorage(FreshFieldQuery &Q, CallBase *CB,
+                                       CallInst *alloc) {
+  if (!Q.ownedStorageWrites)
+    return false;
+  SmallVector<ArgumentOwnedWrite, 2> writes;
+  if (!Q.ownedStorageWrites(CB, writes))
+    return false;
+  for (auto &write : writes) {
+    if (write.offsets.size() != 1 || write.arg >= CB->arg_size())
+      return false;
+    SmallVector<CallInst *, 2> owners;
+    if (!getFreshPointerHeaderAllocations(CB->getArgOperand(write.arg),
+                                          write.offsets[0], owners))
+      return false;
+    for (auto owner : owners)
+      if (owner != alloc &&
+          (Q.active.count(owner) ||
+           isFreshPointerFieldWrittenBefore(Q, owner, write.offsets[0], CB)))
+        return false;
+  }
+  return true;
+}
+
 static bool isFreshPointerFieldWrittenBefore(FreshFieldQuery &Q,
                                              CallInst *alloc, int64_t offset,
                                              Instruction *before) {
@@ -6585,6 +6616,11 @@ static bool isFreshPointerFieldWrittenBefore(FreshFieldQuery &Q,
       // old or storage the resize allocates.
       if (isJuliaArrayResize(getFuncNameFromCall(CB)) && CB->arg_size() > 0 &&
           getBaseObject(CB->getArgOperand(0)) == alloc)
+        return /*earlyBreak*/ false;
+      // A call that writes only storage its arguments own, each the fresh
+      // storage of this or another allocation (see below), such as a callee
+      // filling this array.
+      if (callWritesOnlyFreshStorage(Q, CB, alloc))
         return /*earlyBreak*/ false;
     }
     // A write through a pointer loaded from this allocation's fresh field
@@ -6626,8 +6662,11 @@ static bool isFreshPointerFieldWrittenBefore(FreshFieldQuery &Q,
 bool isFreshPointerFieldWrittenBefore(
     LoopInfo &LI, AAResults &AA, CallInst *alloc, int64_t offset,
     Instruction *before,
-    llvm::function_ref<bool(llvm::CallBase *)> writesOnlyNewMemory) {
-  FreshFieldQuery Q{LI, AA, writesOnlyNewMemory};
+    llvm::function_ref<bool(llvm::CallBase *)> writesOnlyNewMemory,
+    llvm::function_ref<bool(llvm::CallBase *,
+                            SmallVectorImpl<ArgumentOwnedWrite> &)>
+        ownedStorageWrites) {
+  FreshFieldQuery Q{LI, AA, writesOnlyNewMemory, ownedStorageWrites};
   return isFreshPointerFieldWrittenBefore(Q, alloc, offset, before);
 }
 

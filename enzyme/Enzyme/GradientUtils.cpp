@@ -11789,7 +11789,7 @@ static bool mayWriteOwnedStorageOfReadOnlyOperand(
   if (!getArgumentOwnedStorageWrites(*Callee, TLI, writes, ownedWrites))
     return true;
   for (auto &write : writes)
-    if (write.first == idx)
+    if (write.arg == idx)
       return true;
   return false;
 }

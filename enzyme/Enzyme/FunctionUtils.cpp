@@ -2341,7 +2341,7 @@ public:
   // the memory of F's own pointer arguments are allowed and recorded there,
   // as are frees, and calls to functions that query accepts (memoryCache).
   bool run(FunctionAnalysisManager *FAM = nullptr,
-           SmallVectorImpl<std::pair<unsigned, int64_t>> *argOwnedWrites = nullptr,
+           SmallVectorImpl<ArgumentOwnedWrite> *argOwnedWrites = nullptr,
            ArgumentOwnedWritesCache *ownedCache = nullptr,
            const SmallPtrSetImpl<Function *> *localCandidates = nullptr,
            SmallVectorImpl<unsigned> *argMemoryWrites = nullptr,
@@ -3102,7 +3102,10 @@ bool ReadOnlyOrThrowDetector::freshFieldMayReachReturn(Value *Base,
 static bool
 isFreshOwnedStorage(Value *Obj, Function &F, FunctionAnalysisManager *FAM,
                     TargetLibraryInfo &TLI, DenseMap<LoadInst *, bool> &cache,
-                    llvm::function_ref<bool(CallBase *)> writesOnlyNewMemory) {
+                    llvm::function_ref<bool(CallBase *)> writesOnlyNewMemory,
+                    llvm::function_ref<bool(CallBase *,
+                                            SmallVectorImpl<ArgumentOwnedWrite> &)>
+                        ownedStorageWrites) {
   if (!FAM)
     return false;
   auto ld = dyn_cast<LoadInst>(Obj);
@@ -3122,7 +3125,8 @@ isFreshOwnedStorage(Value *Obj, Function &F, FunctionAnalysisManager *FAM,
     for (auto alloc : allocs)
       if (isAllocWrittenBeforeLoad(LI, AA, TLI, alloc, ld, nullptr) &&
           isFreshPointerFieldWrittenBefore(LI, AA, alloc, offset, ld,
-                                           writesOnlyNewMemory)) {
+                                           writesOnlyNewMemory,
+                                           ownedStorageWrites)) {
         fresh = false;
         break;
       }
@@ -3131,35 +3135,210 @@ isFreshOwnedStorage(Value *Obj, Function &F, FunctionAnalysisManager *FAM,
   return fresh;
 }
 
-// Records that storage owned by argument argno, through the pointer field at
-// offset, may be written.
-static void
-recordArgumentOwnedWrite(SmallVectorImpl<std::pair<unsigned, int64_t>> &writes,
-                         unsigned argno, int64_t offset) {
-  auto write = std::make_pair(argno, offset);
+// Records that storage owned by argument argno, through the pointer fields at
+// offsets (see ArgumentOwnedWrite), may be written.
+static void recordArgumentOwnedWrite(SmallVectorImpl<ArgumentOwnedWrite> &writes,
+                                     unsigned argno, ArrayRef<int64_t> offsets) {
+  ArgumentOwnedWrite write{argno, SmallVector<int64_t, 2>(offsets.begin(),
+                                                          offsets.end())};
   if (!llvm::is_contained(writes, write))
-    writes.push_back(write);
+    writes.push_back(std::move(write));
+}
+
+// Whether V, plus offset bytes, is a pointer F receives through its argument
+// arg: the argument itself (path empty), or a pointer F loads at a constant
+// offset from it, or loads in turn from an object such a pointer names. path
+// receives the offset of each pointer field loaded, outermost first (see
+// ArgumentOwnedWrite). Julia loads the reference fields of an immutable struct
+// it passes by reference as unordered atomics.
+static bool getArgumentPath(Value *V, unsigned &arg,
+                            SmallVectorImpl<int64_t> &path, int64_t &offset,
+                            const DataLayout &DL) {
+  // Deeper chains are left unresolved.
+  const size_t maxDepth = 4;
+  SmallVector<int64_t, 4> fields;
+  offset = 0;
+  Value *base = getPointerFieldOwner(V, offset, DL);
+  while (true) {
+    if (auto A = dyn_cast<Argument>(base)) {
+      arg = A->getArgNo();
+      path.assign(fields.rbegin(), fields.rend());
+      return true;
+    }
+    auto ld = dyn_cast<LoadInst>(base);
+    if (!ld || !ld->isUnordered() || !ld->getType()->isPointerTy() ||
+        fields.size() == maxDepth)
+      return false;
+    int64_t field = 0;
+    base = getPointerFieldOwner(ld->getPointerOperand(), field, DL);
+    fields.push_back(field);
+  }
 }
 
 // Whether Obj, the base object a write in F goes through, is storage owned by
 // one of F's pointer arguments: a pointer loaded at a constant offset from the
 // argument, as Julia loads an array argument's data pointer to write its
-// elements. The (argument, offset) pair is recorded in writes. Whether that
-// storage existed before the call is for the caller to show (see
+// elements, or loaded in turn from an object such a pointer names, as Julia
+// loads the parent array of a view it receives by reference and then the
+// parent's data pointer. The write is recorded in writes. Whether that storage
+// existed before the call is for the caller to show (see
 // getArgumentOwnedStorageWrites).
-static bool recordArgumentOwnedStorage(
-    Value *Obj, SmallVectorImpl<std::pair<unsigned, int64_t>> &writes) {
-  auto ld = dyn_cast<LoadInst>(Obj);
-  if (!ld || !ld->isSimple() || !ld->getType()->isPointerTy())
+static bool recordArgumentOwnedStorage(Value *Obj,
+                                       SmallVectorImpl<ArgumentOwnedWrite> &writes) {
+  if (!isa<LoadInst>(Obj))
     return false;
-  const auto &DL = ld->getModule()->getDataLayout();
-  int64_t offset = 0;
-  auto arg = dyn_cast<Argument>(
-      getPointerFieldOwner(ld->getPointerOperand(), offset, DL));
-  if (!arg)
+  unsigned arg;
+  SmallVector<int64_t, 2> path;
+  int64_t offset;
+  if (!getArgumentPath(Obj, arg, path, offset,
+                       cast<Instruction>(Obj)->getModule()->getDataLayout()) ||
+      path.empty() || offset != 0)
     return false;
-  recordArgumentOwnedWrite(writes, arg->getArgNo(), offset);
+  recordArgumentOwnedWrite(writes, arg, path);
   return true;
+}
+
+// Whether some write in writes names storage that F loads another's pointer
+// from: its offsets begin, but do not end, another's of the same argument.
+// That object may then hold, when F loads from it, a pointer F stored there
+// itself, and not the one its caller passed.
+static bool writesAlongOwnedPath(ArrayRef<ArgumentOwnedWrite> writes) {
+  for (auto &outer : writes)
+    for (auto &inner : writes)
+      if (outer.arg == inner.arg &&
+          outer.offsets.size() < inner.offsets.size() &&
+          std::equal(outer.offsets.begin(), outer.offsets.end(),
+                     inner.offsets.begin()))
+        return true;
+  return false;
+}
+
+// Whether I can run before J in one call of their function: I comes before J
+// in their block, I is J, or a path of one or more edges leads from I's block
+// to J's.
+static bool mayRunBeforeInFunction(Instruction *I, Instruction *J) {
+  auto IB = I->getParent(), JB = J->getParent();
+  if (IB == JB && (I == J || I->comesBefore(J)))
+    return true;
+  SmallPtrSet<BasicBlock *, 32> seen;
+  SmallVector<BasicBlock *, 16> todo(pred_begin(JB), pred_end(JB));
+  while (!todo.empty()) {
+    auto B = todo.pop_back_val();
+    if (B == IB)
+      return true;
+    if (seen.insert(B).second)
+      todo.append(pred_begin(B), pred_end(B));
+  }
+  return false;
+}
+
+static bool isSretLikeOperand(const CallBase *call, unsigned i);
+
+// The value the field of size bytes at offset in slot, a stack slot of its
+// function (isStackSlot), holds when call runs, or null if that cannot be
+// shown. Julia passes an immutable struct that holds references by reference,
+// through a slot it stores the struct into before the call, such as a view
+// of an array that LAPACK.potrf! receives. The value is shown when
+//  * the slot's address never escapes: pointers derived from it are only
+//    loaded from, compared, stored into, passed to lifetime markers, to
+//    julia.write_barrier as the object stored into, to a call that zeroes the
+//    slot (enzyme_zerostack), or to calls that neither capture nor write
+//    through them, call among them (and not as its sret);
+//  * every store into the field's bytes stores the same value into exactly the
+//    field, and one of them dominates call. Each store runs after that value
+//    is computed, so the last before call stores the value call sees;
+//  * every other write into the slot that may write the field's bytes (an
+//    initialization) cannot run after that dominating store.
+static Value *slotFieldValueAtCall(Instruction *slot, int64_t offset,
+                                   int64_t size, CallBase *call,
+                                   DominatorTree &DT) {
+  const auto &DL = slot->getModule()->getDataLayout();
+  Value *val = nullptr;
+  SmallVector<StoreInst *, 4> same;
+  SmallVector<Instruction *, 4> others;
+  SmallVector<Value *, 8> todo{slot};
+  SmallPtrSet<Value *, 16> seen;
+  while (!todo.empty()) {
+    auto V = todo.pop_back_val();
+    if (!seen.insert(V).second)
+      continue;
+    for (auto &U : V->uses()) {
+      auto J = dyn_cast<Instruction>(U.getUser());
+      if (!J)
+        return nullptr;
+      if (isa<LoadInst>(J) || isa<CmpInst>(J))
+        continue;
+      if (isa<BitCastInst>(J) || isa<AddrSpaceCastInst>(J) ||
+          isa<GetElementPtrInst>(J)) {
+        todo.push_back(J);
+        continue;
+      }
+      if (auto SI = dyn_cast<StoreInst>(J)) {
+        if (SI->getValueOperand() == V)
+          return nullptr;
+      } else if (auto MI = dyn_cast<MemIntrinsic>(J)) {
+        if (MI->getRawDest() != V)
+          continue;
+      } else if (auto CB = dyn_cast<CallBase>(J)) {
+        if (CB->isLifetimeStartOrEnd() ||
+            isDebugFunction(CB->getCalledFunction()))
+          continue;
+        if (CB->isBundleOperand(&U) &&
+            CB->getOperandBundleForOperand(U.getOperandNo()).getTagName() ==
+                "jl_roots")
+          continue;
+        if (!CB->isArgOperand(&U))
+          return nullptr;
+        unsigned i = CB->getArgOperandNo(&U);
+        const StringRef name = getFuncNameFromCall(CB);
+        if (i == 0 && name == "julia.write_barrier")
+          continue;
+        if (i == 0 && hasMetadata(CB, "enzyme_zerostack")) {
+          others.push_back(CB);
+          continue;
+        }
+        if (CB->doesNotCapture(i) && CB->onlyReadsMemory(i) &&
+            !isSretLikeOperand(CB, i))
+          continue;
+        return nullptr;
+      } else {
+        return nullptr;
+      }
+      // J writes into the slot through V.
+      int64_t off = 0, sz = -1;
+      Value *dst = nullptr;
+      if (auto SI = dyn_cast<StoreInst>(J)) {
+        dst = SI->getPointerOperand();
+        sz = DL.getTypeStoreSize(SI->getValueOperand()->getType());
+      } else {
+        auto MI = cast<MemIntrinsic>(J);
+        dst = MI->getRawDest();
+        if (auto len = dyn_cast<ConstantInt>(MI->getLength()))
+          sz = len->getSExtValue();
+      }
+      const bool known = sz >= 0 && getPointerFieldOwner(dst, off, DL) == slot;
+      if (known && (off + sz <= offset || off >= offset + size))
+        continue;
+      auto SI = dyn_cast<StoreInst>(J);
+      if (SI && known && off == offset && sz == size && SI->isUnordered() &&
+          (!val || SI->getValueOperand() == val)) {
+        val = SI->getValueOperand();
+        same.push_back(SI);
+        continue;
+      }
+      others.push_back(J);
+    }
+  }
+  StoreInst *first = nullptr;
+  for (auto SI : same)
+    if (DT.dominates(SI, call))
+      first = SI;
+  if (!first)
+    return nullptr;
+  for (auto J : others)
+    if (mayRunBeforeInFunction(first, J))
+      return nullptr;
+  return val;
 }
 
 // Whether arg is sret-like: memory the caller provides for the result, such as
@@ -3312,7 +3491,7 @@ static bool edgeExcludes(BasicBlock *Pred, BasicBlock *BB, Instruction *I,
 
 bool ReadOnlyOrThrowDetector::run(
     FunctionAnalysisManager *FAM,
-    SmallVectorImpl<std::pair<unsigned, int64_t>> *argOwnedWrites,
+    SmallVectorImpl<ArgumentOwnedWrite> *argOwnedWrites,
     ArgumentOwnedWritesCache *ownedCache,
     const SmallPtrSetImpl<Function *> *localCandidates,
     SmallVectorImpl<unsigned> *argMemoryWrites,
@@ -3333,7 +3512,13 @@ bool ReadOnlyOrThrowDetector::run(
   // getArgumentOwnedStorageWrites shows writes no storage owned by its
   // arguments either, in both cases writing through sret-like arguments only
   // into stack slots (such as the box Julia passes for a union result).
-  auto writesOnlyItsOwnMemory = [&](CallBase *CB) -> bool {
+  //
+  // ownedStorageWritesOf answers the same question, except that the callee may
+  // also write storage owned by its arguments, which it appends to writes.
+  // That storage is not the memory of an allocation: what it is at the call is
+  // for isFreshPointerFieldWrittenBefore to show.
+  auto ownedStorageWritesOf =
+      [&](CallBase *CB, SmallVectorImpl<ArgumentOwnedWrite> &writes) -> bool {
     for (unsigned i = 0; i < CB->arg_size(); i++)
       if (CB->getArgOperand(i)->getType()->isPointerTy() &&
           isSretLikeOperand(CB, i) &&
@@ -3345,12 +3530,13 @@ bool ReadOnlyOrThrowDetector::run(
     if (!ownedCache || !Callee || Callee->empty() ||
         Callee->getCallingConv() != CB->getCallingConv())
       return false;
-    ArgumentOwnedWrites writes;
     return getArgumentOwnedStorageWrites(
-               *Callee,
-               FAM ? FAM->getResult<TargetLibraryAnalysis>(*Callee) : TLI,
-               writes, *ownedCache, FAM) &&
-           writes.empty();
+        *Callee, FAM ? FAM->getResult<TargetLibraryAnalysis>(*Callee) : TLI,
+        writes, *ownedCache, FAM);
+  };
+  auto writesOnlyItsOwnMemory = [&](CallBase *CB) -> bool {
+    ArgumentOwnedWrites writes;
+    return ownedStorageWritesOf(CB, writes) && writes.empty();
   };
 
   // Whether a write whose base object is Obj leaves memory that existed
@@ -3390,7 +3576,7 @@ bool ReadOnlyOrThrowDetector::run(
       return true;
     }
     if (isFreshOwnedStorage(Obj, F, FAM, TLI, freshStorage,
-                            writesOnlyItsOwnMemory)) {
+                            writesOnlyItsOwnMemory, ownedStorageWritesOf)) {
       local = true;
       return true;
     }
@@ -3491,32 +3677,89 @@ bool ReadOnlyOrThrowDetector::run(
     return true;
   };
 
-  // Whether storage owned by the actual argument write.first of call CI, at
-  // offset write.second, is storage F may write: a fresh allocation made in F
-  // whose fresh field is unchanged up to the call, or, in a query, storage
-  // owned by an argument of F, which is recorded.
+  // Whether storage owned by the actual argument write.arg of call CI, named
+  // through the pointer fields at write.offsets, is storage F may write. A
+  // field of one of F's stack slots that CI reads names what the slot holds at
+  // the call (slotFieldValueAtCall), as when F passes a view it builds there.
+  // The storage must then be
+  //  * the fresh storage of an allocation made in F, named by its fresh field,
+  //    which is unchanged up to the call;
+  //  * or, in a query, storage F's own argument owns, which is recorded.
+  // Storage named by what a slot holds, with no field left to follow, must be
+  // named by a loaded pointer: F writing the object a slot holds itself, which
+  // may hold the pointer another write is named by, is not shown here.
   auto ownedWriteIsNew = [&](CallBase *CI,
-                             std::pair<unsigned, int64_t> write) -> bool {
-    if (write.first >= CI->arg_size())
+                             const ArgumentOwnedWrite &write) -> bool {
+    if (write.arg >= CI->arg_size() || write.offsets.empty())
       return false;
-    Value *actual = CI->getArgOperand(write.first);
+    const auto &DL = F.getParent()->getDataLayout();
+    Value *actual = CI->getArgOperand(write.arg);
+    ArrayRef<int64_t> rest = write.offsets;
+    while (!rest.empty()) {
+      int64_t offset = 0;
+      auto slot = dyn_cast<Instruction>(getPointerFieldOwner(actual, offset, DL));
+      if (!slot || !isStackSlot(slot) || slot->getFunction() != &F)
+        break;
+      if (!FAM)
+        return false;
+      actual = slotFieldValueAtCall(
+          slot, offset + rest.front(),
+          DL.getPointerSize(
+              cast<PointerType>(actual->getType())->getAddressSpace()),
+          CI, FAM->getResult<DominatorTreeAnalysis>(F));
+      if (!actual || !actual->getType()->isPointerTy())
+        return false;
+      rest = rest.drop_front();
+    }
+    // The storage actual names: the fresh storage of allocations made in F,
+    // through a load of their fresh field, or storage owned by an argument.
+    if (rest.empty()) {
+      int64_t offset = 0;
+      auto ld = dyn_cast<LoadInst>(getPointerFieldOwner(actual, offset, DL));
+      if (!ld)
+        return false;
+      SmallVector<CallInst *, 2> allocs;
+      if (FAM && getFreshPointerAllocations(ld, allocs)) {
+        int64_t field = 0;
+        getPointerFieldOwner(ld->getPointerOperand(), field, DL);
+        auto &AA = FAM->getResult<AAManager>(F);
+        auto &LI = FAM->getResult<LoopAnalysis>(F);
+        for (auto alloc : allocs)
+          if (isFreshPointerFieldWrittenBefore(LI, AA, alloc, field, CI,
+                                               writesOnlyItsOwnMemory,
+                                               ownedStorageWritesOf))
+            return false;
+        local = true;
+        return true;
+      }
+      unsigned arg;
+      SmallVector<int64_t, 2> path;
+      if (argOwnedWrites && getArgumentPath(ld, arg, path, offset, DL)) {
+        recordArgumentOwnedWrite(*argOwnedWrites, arg, path);
+        return true;
+      }
+      return false;
+    }
     SmallVector<CallInst *, 2> allocs;
-    if (FAM && getFreshPointerHeaderAllocations(actual, write.second, allocs)) {
+    if (FAM && rest.size() == 1 &&
+        getFreshPointerHeaderAllocations(actual, rest.front(), allocs)) {
       auto &AA = FAM->getResult<AAManager>(F);
       auto &LI = FAM->getResult<LoopAnalysis>(F);
       for (auto alloc : allocs)
-        if (isFreshPointerFieldWrittenBefore(LI, AA, alloc, write.second, CI,
-                                             writesOnlyItsOwnMemory))
+        if (isFreshPointerFieldWrittenBefore(LI, AA, alloc, rest.front(), CI,
+                                             writesOnlyItsOwnMemory,
+                                             ownedStorageWritesOf))
           return false;
       local = true;
       return true;
     }
+    unsigned arg;
+    SmallVector<int64_t, 2> path;
     int64_t offset = 0;
-    auto arg = dyn_cast<Argument>(
-        getPointerFieldOwner(actual, offset, F.getParent()->getDataLayout()));
-    if (argOwnedWrites && arg) {
-      recordArgumentOwnedWrite(*argOwnedWrites, arg->getArgNo(),
-                               offset + write.second);
+    if (argOwnedWrites && getArgumentPath(actual, arg, path, offset, DL)) {
+      path.push_back(offset + rest.front());
+      path.append(rest.begin() + 1, rest.end());
+      recordArgumentOwnedWrite(*argOwnedWrites, arg, path);
       return true;
     }
     return false;
@@ -3724,7 +3967,7 @@ bool ReadOnlyOrThrowDetector::run(
                 !isFreshPointerFieldWrittenBefore(
                     FAM->getResult<LoopAnalysis>(F),
                     FAM->getResult<AAManager>(F), alloc, offset, CI,
-                    writesOnlyItsOwnMemory)) {
+                    writesOnlyItsOwnMemory, ownedStorageWritesOf)) {
               local = true;
               continue;
             }
@@ -3824,6 +4067,9 @@ bool ReadOnlyOrThrowDetector::run(
     }
   }
 
+  if (argOwnedWrites && writesAlongOwnedPath(*argOwnedWrites))
+    return false;
+
   if (calls_todo.empty() && !argOwnedWrites && !localCandidates &&
       !argMemoryWrites)
     mark();
@@ -3832,7 +4078,7 @@ bool ReadOnlyOrThrowDetector::run(
 
 bool getArgumentOwnedStorageWrites(
     Function &F, TargetLibraryInfo &TLI,
-    SmallVectorImpl<std::pair<unsigned, int64_t>> &writes,
+    SmallVectorImpl<ArgumentOwnedWrite> &writes,
     ArgumentOwnedWritesCache &cache, FunctionAnalysisManager *FAM) {
   writes.clear();
   auto found = cache.results.find(&F);

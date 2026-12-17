@@ -1466,15 +1466,37 @@ bool getFreshPointerHeaderAllocations(
     llvm::Value *header, int64_t offset,
     llvm::SmallVectorImpl<llvm::CallInst *> &allocs);
 
+/// Storage that a function may write and one of its pointer arguments owns.
+/// The argument points to memory whose pointer field at byte offset
+/// offsets[0] names the storage. With more offsets, each later offset is that
+/// of the pointer field in the object the previous field names. Julia, for
+/// one, loads an array argument's data pointer at offsets {0}. It reaches the
+/// elements of a view's parent at offsets {0, 0}: the view struct it passes by
+/// reference holds the parent array, which holds the data pointer.
+struct ArgumentOwnedWrite {
+  unsigned arg;
+  llvm::SmallVector<int64_t, 2> offsets;
+  bool operator==(const ArgumentOwnedWrite &other) const {
+    return arg == other.arg && offsets == other.offsets;
+  }
+};
+
 /// Whether an instruction between alloc, a call getFreshPointerField accepts,
 /// and before (exclusive) may change the pointer in alloc's fresh field. A
 /// write through that pointer does not: it writes the storage the field names,
 /// not the field. Neither does a call that writes only memory created during
-/// it, as writesOnlyNewMemory may show (alloc existed before the call).
+/// it, as writesOnlyNewMemory may show (alloc existed before the call). Nor
+/// does a call that ownedStorageWrites shows writes, of what existed before
+/// it, only storage owned by its arguments (the writes it appends), each of
+/// which names the fresh storage of alloc or of another such allocation whose
+/// field is unchanged up to the call: a callee filling the array, say.
 bool isFreshPointerFieldWrittenBefore(
     llvm::LoopInfo &LI, llvm::AAResults &AA, llvm::CallInst *alloc,
     int64_t offset, llvm::Instruction *before,
-    llvm::function_ref<bool(llvm::CallBase *)> writesOnlyNewMemory = nullptr);
+    llvm::function_ref<bool(llvm::CallBase *)> writesOnlyNewMemory = nullptr,
+    llvm::function_ref<bool(llvm::CallBase *,
+                            llvm::SmallVectorImpl<ArgumentOwnedWrite> &)>
+        ownedStorageWrites = nullptr);
 
 // A more advanced version of writesToMemoryReadBy, where the writing
 // instruction comes after the reading function. Specifically, even if the two

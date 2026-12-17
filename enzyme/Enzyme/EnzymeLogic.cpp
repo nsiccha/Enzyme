@@ -1915,16 +1915,19 @@ struct CacheAnalysis {
             gutils ? &gutils->Logic.PPC.FAM : nullptr))
       return false;
     for (auto &write : writes) {
-      if (write.first >= call->arg_size())
+      // Storage named through more than one pointer field, such as the parent
+      // array of a view passed by reference, is not resolved here.
+      if (write.arg >= call->arg_size() || write.offsets.size() != 1)
         return false;
       SmallVector<CallInst *, 2> allocs;
-      if (!getFreshPointerHeaderAllocations(call->getArgOperand(write.first),
-                                            write.second, allocs))
+      if (!getFreshPointerHeaderAllocations(call->getArgOperand(write.arg),
+                                            write.offsets[0], allocs))
         return false;
       for (auto alloc : allocs)
         if (!ownedStorageNewToCall(alloc, callsite) ||
-            isFreshPointerFieldWrittenBefore(OrigLI, AA, alloc, write.second,
-                                             call, writesOnlyItsOwnMemory))
+            isFreshPointerFieldWrittenBefore(OrigLI, AA, alloc,
+                                             write.offsets[0], call,
+                                             writesOnlyItsOwnMemory))
           return false;
     }
     return true;

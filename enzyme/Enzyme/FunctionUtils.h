@@ -81,9 +81,9 @@ class PassBuilder;
 
 llvm::PassBuilder makePassBuilder(llvm::LLVMContext &Ctx);
 
-/// Storage owned by a function's pointer arguments that it may write, as
-/// (argument number, byte offset of the owning pointer field) pairs.
-using ArgumentOwnedWrites = llvm::SmallVector<std::pair<unsigned, int64_t>, 2>;
+/// Storage owned by a function's pointer arguments that it may write (see
+/// ArgumentOwnedWrite).
+using ArgumentOwnedWrites = llvm::SmallVector<ArgumentOwnedWrite, 2>;
 
 // Whether V is a stack slot of its function: an alloca, or the allocation that
 // replaces one in a function Enzyme differentiates as a callee, marked
@@ -104,10 +104,13 @@ struct ArgumentOwnedWritesCache {
 /// before the call (as an enzyme_LocalReadOnlyOrThrow function may) and
 /// storage owned by its pointer arguments: through a pointer loaded at a
 /// constant offset from an argument, as Julia writes an array argument's
-/// elements. Those (argument number, offset) pairs are returned in writes. F
-/// itself never writes its arguments' own memory, so the pointers it loads
-/// from them are the ones its caller passed; whether the storage they name
-/// existed before the call is for that caller to show.
+/// elements, or loaded in turn from an object such a pointer names, as Julia
+/// writes the parent of a view it passes by reference. Those writes are
+/// returned in writes. F itself never writes its arguments' own memory, nor
+/// an object it loads a further pointer from (no write's offsets extend
+/// another's), so the pointers it loads from them are the ones its caller
+/// passed; whether the storage they name existed before the call is for that
+/// caller to show.
 ///
 /// Calls F makes count too: a call that may write only through pointer
 /// arguments (argmemonly, such as a BLAS routine filling its output matrix)
@@ -117,7 +120,7 @@ struct ArgumentOwnedWritesCache {
 /// gemm_wrapper!). Answers are kept in cache.
 bool getArgumentOwnedStorageWrites(
     llvm::Function &F, llvm::TargetLibraryInfo &TLI,
-    llvm::SmallVectorImpl<std::pair<unsigned, int64_t>> &writes,
+    llvm::SmallVectorImpl<ArgumentOwnedWrite> &writes,
     ArgumentOwnedWritesCache &cache,
     llvm::FunctionAnalysisManager *FAM = nullptr);
 
