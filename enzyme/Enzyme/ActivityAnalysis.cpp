@@ -1398,7 +1398,28 @@ struct ConstantReturnedField {
   }
 };
 
+static bool typeHoldsPointer(Type *T) {
+  if (T->isPtrOrPtrVectorTy())
+    return true;
+  if (auto ST = dyn_cast<StructType>(T)) {
+    for (auto E : ST->elements())
+      if (typeHoldsPointer(E))
+        return true;
+    return false;
+  }
+  if (auto AT = dyn_cast<ArrayType>(T))
+    return typeHoldsPointer(AT->getElementType());
+  return false;
+}
+
 static Constant *constantReturnedField(ExtractValueInst &EV) {
+  // Only a field that holds no pointer. A constant pointer has no shadow, and
+  // where it meets active pointers (a select, phi, store or return) the
+  // derivative needs one: only a literal null is exempt there, not a value
+  // proven null. A Julia union return carries a null box pointer whenever its
+  // value is unboxed, beside the caller's buffer holding active data.
+  if (typeHoldsPointer(EV.getType()))
+    return nullptr;
   auto Call = dyn_cast<CallBase>(EV.getAggregateOperand());
   if (!Call)
     return nullptr;
