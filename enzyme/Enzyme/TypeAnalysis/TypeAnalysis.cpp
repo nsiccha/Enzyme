@@ -40,6 +40,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/ModuleSlotTracker.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Value.h"
 
@@ -2793,6 +2794,117 @@ std::set<SmallVector<T, 4>> getSet(ArrayRef<std::set<T>> todo, size_t idx) {
   return out;
 }
 
+// What `V` is in an iteration of AR's loop in which the induction `AR` equals
+// `C`: the loop's other inductions with the same step are a fixed distance from
+// AR, so they are known then too. Other values are returned as they are.
+static const SCEV *valueWhere(Value *V, const SCEVAddRecExpr *AR, const SCEV *C,
+                              ScalarEvolution &SE) {
+  auto *S = SE.getSCEV(V);
+  auto *L = AR->getLoop();
+  if (S->getType() != AR->getType() || SE.isLoopInvariant(S, L))
+    return S;
+  auto *Distance = SE.getMinusSCEV(S, AR);
+  return SE.isLoopInvariant(Distance, L) ? SE.getAddExpr(C, Distance) : S;
+}
+
+// Whether the condition `Cond` cannot be `Taken` in an iteration in which the
+// induction `AR` equals `C`.
+static bool conditionExcludes(Value *Cond, bool Taken, const SCEVAddRecExpr *AR,
+                              const SCEV *C, ScalarEvolution &SE,
+                              unsigned Depth = 0) {
+  using namespace PatternMatch;
+  if (Depth > 6)
+    return false;
+  Value *A, *B;
+  if (match(Cond, m_Not(m_Value(A))))
+    return conditionExcludes(A, !Taken, AR, C, SE, Depth + 1);
+  bool IsAnd = match(Cond, m_LogicalAnd(m_Value(A), m_Value(B)));
+  if (IsAnd || match(Cond, m_LogicalOr(m_Value(A), m_Value(B)))) {
+    // A true `and` needs both operands true, a false `or` both false, so one
+    // operand that cannot be so is enough. Otherwise either operand will do.
+    bool First = conditionExcludes(A, Taken, AR, C, SE, Depth + 1);
+    if (First == (IsAnd == Taken))
+      return First;
+    return conditionExcludes(B, Taken, AR, C, SE, Depth + 1);
+  }
+  if (auto *CI = dyn_cast<ConstantInt>(Cond))
+    return CI->isOne() != Taken;
+  if (auto *PN = dyn_cast<PHINode>(Cond)) {
+    // The conditions merged inside the iteration. The loop's header would merge
+    // those of the iteration before. A phi can have many inputs, so use up most
+    // of the depth: a phi of phis is not followed.
+    auto *L = AR->getLoop();
+    if (!L->contains(PN) || PN->getParent() == L->getHeader())
+      return false;
+    for (Value *In : PN->incoming_values())
+      if (!conditionExcludes(In, Taken, AR, C, SE, Depth + 4))
+        return false;
+    return true;
+  }
+  auto *Cmp = dyn_cast<ICmpInst>(Cond);
+  if (!Cmp || !Cmp->getOperand(0)->getType()->isIntegerTy())
+    return false;
+  auto *LHS = valueWhere(Cmp->getOperand(0), AR, C, SE);
+  auto *RHS = valueWhere(Cmp->getOperand(1), AR, C, SE);
+  // A comparison of values that do not follow AR says nothing about C.
+  if (LHS == SE.getSCEV(Cmp->getOperand(0)) &&
+      RHS == SE.getSCEV(Cmp->getOperand(1)))
+    return false;
+  return SE.isKnownPredicate(
+      Taken ? Cmp->getInversePredicate() : Cmp->getPredicate(), LHS, RHS);
+}
+
+// Whether the end of `From` cannot lead to `To` in an iteration in which the
+// induction `AR` equals `C`.
+static bool edgeExcludes(BasicBlock *From, BasicBlock *To,
+                         const SCEVAddRecExpr *AR, const SCEV *C,
+                         ScalarEvolution &SE) {
+  auto *T = From->getTerminator();
+  if (isConditionalBranch(T))
+    return T->getSuccessor(0) != T->getSuccessor(1) &&
+           conditionExcludes(getBranchCondition(T), T->getSuccessor(0) == To,
+                             AR, C, SE);
+  if (auto *SI = dyn_cast<SwitchInst>(T))
+    if (auto *V =
+            dyn_cast<SCEVConstant>(valueWhere(SI->getCondition(), AR, C, SE)))
+      return SI->findCaseValue(V->getValue())->getCaseSuccessor() != To;
+  return false;
+}
+
+// Whether `BB`, a block of AR's loop other than its header, is never entered in
+// an iteration in which the induction `AR` equals `C`.
+//
+// ScalarEvolution answers that from the conditions on the one path into BB, up
+// to the nearest block with several predecessors, and reads no switch. A
+// compiler repeats a condition on every path into such a block when it threads
+// the paths around one another, so also follow each path back through the
+// iteration: BB is entered with C only if some path reaches the loop's header
+// without passing a branch or switch that rules C out.
+static bool excludedByGuards(BasicBlock *BB, const SCEVAddRecExpr *AR,
+                             const SCEV *C, ScalarEvolution &SE) {
+  if (SE.isBasicBlockEntryGuardedByCond(BB, ICmpInst::ICMP_NE, AR, C))
+    return true;
+  auto *L = AR->getLoop();
+  SmallPtrSet<BasicBlock *, 8> Seen;
+  SmallVector<BasicBlock *, 8> Todo;
+  Seen.insert(BB);
+  Todo.push_back(BB);
+  while (!Todo.empty()) {
+    auto *To = Todo.pop_back_val();
+    if (To == L->getHeader())
+      return false;
+    for (auto *From : predecessors(To)) {
+      // Only an unreachable block can enter the loop past its header.
+      if (!L->contains(From) || Seen.count(From) ||
+          edgeExcludes(From, To, AR, C, SE))
+        continue;
+      Seen.insert(From);
+      Todo.push_back(From);
+    }
+  }
+  return true;
+}
+
 // For a loop index whose trip count is not a constant, knownIntegralValues
 // gives only the start value: a representative of the values the index takes,
 // not all of them. A branch that guards a getelementptr inside the loop can
@@ -2806,8 +2918,7 @@ std::set<SmallVector<T, 4>> getSet(ArrayRef<std::set<T>> todo, size_t idx) {
 // value of the induction (within MaxIntOffset) that they allow instead. If
 // there is none, return no value, which leaves the offset unknown.
 static std::set<int> guardAllowedIndices(Value *idx, const std::set<int> &vals,
-                                         const Instruction *at,
-                                         ScalarEvolution &SE) {
+                                         Instruction *at, ScalarEvolution &SE) {
   if (!at || vals.empty() || !SE.isSCEVable(idx->getType()))
     return vals;
   auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(idx));
@@ -2818,7 +2929,7 @@ static std::set<int> guardAllowedIndices(Value *idx, const std::set<int> &vals,
     return vals;
   auto excluded = [&](int64_t v) {
     auto *C = SE.getConstant(idx->getType(), (uint64_t)v, /*isSigned*/ true);
-    return SE.isBasicBlockEntryGuardedByCond(BB, ICmpInst::ICMP_NE, AR, C);
+    return excludedByGuards(BB, AR, C, SE);
   };
   std::set<int> allowed;
   for (auto v : vals)
