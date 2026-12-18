@@ -118,6 +118,6 @@ define i32 @main() {
 ; INPLACE: ![[LOOP]] = distinct !{![[LOOP]], ![[PARALLEL:[0-9]+]]}
 ; INPLACE: ![[PARALLEL]] = !{!"llvm.loop.parallel_accesses", ![[GROUP]]}
 
-; STENCIL-LABEL: define internal {{.*}} @diffestencil(
+; STENCIL-LABEL: define internal {{.*}} @diffestencil{{(\.stackargs)?}}(
 ; STENCIL-NOT: llvm.access.group
 ; STENCIL: {{^}}}
