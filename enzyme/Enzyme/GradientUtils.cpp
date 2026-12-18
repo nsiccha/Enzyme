@@ -43,6 +43,7 @@
 #include "TypeAnalysis/TBAA.h"
 
 #include "llvm/Analysis/IVDescriptors.h"
+#include "llvm/Analysis/VectorUtils.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Dominators.h"
@@ -989,6 +990,129 @@ bool GradientUtils::canReassociateAdjoint(Value *V, BasicBlock *reverseBlock) {
     return values.count(V);
   }
   return found->second.count(V);
+}
+
+bool GradientUtils::reverseOfLoopIsParallel(Loop *L) {
+  // The source of a loop annotated parallel declares that two of its
+  // iterations never access the same memory unless both only read it. The
+  // reverse of an iteration reads and zeroes the shadows of the locations it
+  // stored to, and adds into the shadows of the locations it loaded from.
+  // Shadows mirror their primals, so only those additions can meet: two
+  // iterations that loaded the same location both add into its shadow. The
+  // reverse is parallel too when every active load reads one location per
+  // iteration, and a different one in each iteration.
+  if (!OrigSE || !L->getSubLoops().empty() || !L->isAnnotatedParallel())
+    return false;
+  auto &DL = oldFunc->getParent()->getDataLayout();
+  const SCEV *address = nullptr;
+  for (auto BB : L->blocks())
+    for (auto &I : *BB) {
+      if (!I.mayReadOrWriteMemory())
+        continue;
+      if (auto SI = dyn_cast<StoreInst>(&I)) {
+        if (!SI->isSimple())
+          return false;
+        continue;
+      }
+      auto LI = dyn_cast<LoadInst>(&I);
+      if (!LI || !LI->isSimple())
+        return false;
+      if (isConstantValue(LI))
+        continue;
+      auto AR =
+          dyn_cast<SCEVAddRecExpr>(OrigSE->getSCEV(LI->getPointerOperand()));
+      if (!AR || AR->getLoop() != L || !AR->isAffine())
+        return false;
+      auto step = dyn_cast<SCEVConstant>(AR->getStepRecurrence(*OrigSE));
+      auto TS = DL.getTypeStoreSize(LI->getType());
+      if (!step || TS.isScalable())
+        return false;
+#if LLVM_VERSION_MAJOR >= 16
+      uint64_t size = TS.getFixedValue();
+#else
+      uint64_t size = TS.getFixedSize();
+#endif
+      if (step->getAPInt().abs().ult(size))
+        return false;
+      if (address && address != AR)
+        return false;
+      address = AR;
+    }
+  return true;
+}
+
+void GradientUtils::markParallelReverseLoops() {
+  if (!OrigLI)
+    return;
+  SmallVector<Loop *, 4> parallel;
+  for (auto L : OrigLI->getLoopsInPreorder())
+    if (reverseOfLoopIsParallel(L))
+      parallel.push_back(L);
+  if (parallel.empty())
+    return;
+  DominatorTree DT(*newFunc);
+  LoopInfo NewLI(DT);
+  auto &Ctx = newFunc->getContext();
+  for (auto OL : parallel) {
+    auto found = reverseBlocks.find(getNewFromOriginal(OL->getHeader()));
+    if (found == reverseBlocks.end() || found->second.empty())
+      continue;
+    auto RL = NewLI.getLoopFor(found->second.front());
+    if (!RL || !RL->getSubLoops().empty() || !RL->getLoopLatch())
+      continue;
+    // Tag the accesses of the reverse of OL's blocks. Those of Enzyme's own
+    // stack slots, such as an adjoint summed over the iterations, are left
+    // out: promotion to registers removes them, and a slot that stays in
+    // memory leaves the loop sequential. Anything else keeps it sequential.
+    SmallVector<Instruction *, 16> accesses;
+    bool other = false;
+    for (auto BB : RL->blocks()) {
+      auto primal = reverseBlockToPrimal.find(BB);
+      BasicBlock *orig = primal == reverseBlockToPrimal.end()
+                             ? nullptr
+                             : isOriginal(primal->second);
+      bool own = orig && OL->contains(orig);
+      for (auto &I : *BB) {
+        if (!I.mayReadOrWriteMemory())
+          continue;
+        Value *ptr = nullptr;
+        if (auto LI = dyn_cast<LoadInst>(&I)) {
+          if (LI->isSimple())
+            ptr = LI->getPointerOperand();
+        } else if (auto SI = dyn_cast<StoreInst>(&I)) {
+          if (SI->isSimple())
+            ptr = SI->getPointerOperand();
+        }
+        if (ptr && isa<AllocaInst>(getUnderlyingObject(ptr)))
+          continue;
+        if (!ptr || !own) {
+          other = true;
+          break;
+        }
+        accesses.push_back(&I);
+      }
+      if (other)
+        break;
+    }
+    if (other || accesses.empty())
+      continue;
+    MDNode *group = MDNode::getDistinct(Ctx, {});
+    for (auto I : accesses)
+      I->setMetadata(
+          LLVMContext::MD_access_group,
+          uniteAccessGroups(I->getMetadata(LLVMContext::MD_access_group),
+                            group));
+    auto latch = RL->getLoopLatch()->getTerminator();
+    SmallVector<Metadata *, 4> ops = {nullptr};
+    if (auto old = latch->getMetadata(LLVMContext::MD_loop))
+      for (unsigned i = 1; i < old->getNumOperands(); i++)
+        ops.push_back(old->getOperand(i));
+    ops.push_back(MDNode::get(
+        Ctx, {MDString::get(Ctx, "llvm.loop.parallel_accesses"), group}));
+    auto id = MDNode::getDistinct(Ctx, ops);
+    id->replaceOperandWith(0, id);
+    latch->setMetadata(LLVMContext::MD_loop, id);
+  }
 }
 
 bool GradientUtils::assumeDynamicLoopOfSizeOne(Loop *L) const {

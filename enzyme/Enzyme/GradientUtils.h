@@ -190,6 +190,14 @@ public:
                                 llvm::SmallPtrSetImpl<llvm::Value *> &result);
   bool canReassociateAdjoint(llvm::Value *V, llvm::BasicBlock *reverseBlock);
 
+  /// Whether no two iterations of the reverse of original loop L touch the
+  /// same memory, given that its source declares the same of L.
+  bool reverseOfLoopIsParallel(llvm::Loop *L);
+  /// Declare the reverse of each such loop parallel, so that LLVM vectorizes
+  /// it without checking at run time whether its arrays overlap, which fails
+  /// when the loop writes the array it reads.
+  void markParallelReverseLoops();
+
   /// (Original) Blocks which dominate all returns
   llvm::SmallPtrSet<llvm::BasicBlock *, 4> BlocksDominatingAllReturns;
 

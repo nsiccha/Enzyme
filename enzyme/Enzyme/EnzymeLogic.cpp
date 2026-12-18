@@ -7914,6 +7914,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
 
   gutils->eraseFictiousPHIs();
   gutils->separateProgramFromCaches();
+  gutils->markParallelReverseLoops();
 
   BasicBlock *entry = &gutils->newFunc->getEntryBlock();
 
