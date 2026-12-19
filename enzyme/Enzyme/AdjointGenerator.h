@@ -8712,6 +8712,11 @@ public:
       bool noFree = Mode == DerivativeMode::ForwardMode ||
                     Mode == DerivativeMode::ForwardModeError;
       noFree |= call.hasFnAttr(Attribute::NoFree);
+      // The reverse pass of a split derivative erases the copy of a call that
+      // may write to memory (below), and with it any free.
+      noFree |= (Mode == DerivativeMode::ReverseModeGradient ||
+                 Mode == DerivativeMode::ForwardModeSplit) &&
+                call.mayWriteToMemory();
       if (!noFree && called) {
         noFree |= called->hasFnAttribute(Attribute::NoFree);
       }

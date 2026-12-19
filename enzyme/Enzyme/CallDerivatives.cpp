@@ -49,6 +49,37 @@ static bool hasSingleGCPreserveEnd(CallInst *Begin, GradientUtils *gutils) {
   return Ends == 1;
 }
 
+/// Whether the program may free the inactive allocation \p V in a call through a
+/// pointer, such as a virtual deleting destructor, and frees it in no other way.
+/// Such a call is kept as it is, with its free: there is no function to rewrite.
+/// Calls in the abort-only blocks the reverse pass drops do not count.
+static bool isOnlyFreedThroughPointer(CallInst *V, GradientUtils *gutils) {
+  bool MayFree = false;
+  SmallVector<Value *, 4> Todo = {V};
+  SmallPtrSet<Value *, 4> Seen = {V};
+  while (!Todo.empty()) {
+    for (Use &U : Todo.pop_back_val()->uses()) {
+      User *Usr = U.getUser();
+      if (isa<GetElementPtrInst, CastInst, PHINode, SelectInst>(Usr)) {
+        if (Seen.insert(Usr).second)
+          Todo.push_back(Usr);
+        continue;
+      }
+      auto CB = dyn_cast<CallBase>(Usr);
+      if (!CB || !CB->isArgOperand(&U) ||
+          gutils->notForAnalysis.count(CB->getParent()))
+        continue;
+      if (isDeallocationFunction(getFuncNameFromCall(CB), gutils->TLI))
+        return false;
+      if (!getFunctionFromCall(CB) && !CB->isInlineAsm() &&
+          !CB->hasFnAttr(Attribute::NoFree) &&
+          gutils->isConstantInstruction(CB))
+        MayFree = true;
+    }
+  }
+  return MayFree;
+}
+
 /// Forward mode of an MPI call whose derivative is the same call with the
 /// buffers \p ShadowArgs replaced by their shadows (for the reductions, of a
 /// sum). At vector width > 1 the call is replayed once per lane. All other
@@ -4315,7 +4346,21 @@ bool AdjointGenerator::handleKnownCallDerivatives(
       return true;
     }
 
-    if (EnzymeFreeInternalAllocations)
+    // The program's own free, in a call through a pointer, stays in the primal:
+    // another one after the reverse pass would free the object twice. This holds
+    // too if the reverse pass needs the pointer, as for the null check of a C++
+    // `delete`: it is cached then, and only the second free is left out.
+    const bool freedByProgram = gutils->isConstantValue(&call) &&
+                                isOnlyFreedThroughPointer(&call, gutils);
+    if (freedByProgram && (!primalNeededInReverse ||
+                           gutils->unnecessaryIntermediates.count(&call))) {
+      if (Mode == DerivativeMode::ReverseModeGradient ||
+          Mode == DerivativeMode::ForwardModeSplit)
+        eraseIfUnused(call, /*erase*/ true, /*check*/ false);
+      return true;
+    }
+
+    if (EnzymeFreeInternalAllocations && !freedByProgram)
       hasPDFree = true;
 
     // TODO enable this if we need to free the memory
