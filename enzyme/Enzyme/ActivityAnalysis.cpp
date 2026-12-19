@@ -632,7 +632,8 @@ static const char *DemangledKnownInactiveFunctionsStartingWith[] = {
     }
   }
 
-  if (isRustInactiveRuntimeFunction(Name) || isRustPrintFunction(Name))
+  if (isRustInactiveRuntimeFunction(Name) || isRustPrintFunction(Name) ||
+      isStdExceptionMember(Name))
     return true;
 
   if (!EnzymeLoadInactiveFiles.empty()) {

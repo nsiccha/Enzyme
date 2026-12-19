@@ -10148,7 +10148,7 @@ llvm::Function *EnzymeLogic::CreateNoFree(RequestContext context, Function *F) {
   // statement state.
   if (isFlangRuntimeNoFree(F->getName()) ||
       isRustInactiveRuntimeFunction(F->getName()) ||
-      isRustPrintFunction(F->getName()))
+      isRustPrintFunction(F->getName()) || isStdExceptionMember(F->getName()))
     return F;
 
   switch (F->getIntrinsicID()) {

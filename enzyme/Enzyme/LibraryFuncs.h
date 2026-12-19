@@ -122,6 +122,42 @@ static inline bool isRustFmtFunction(llvm::StringRef Name) {
          startsWith(Demangled, "<core::fmt::");
 }
 
+/// Return whether Name is a member function of a standard C++ exception class,
+/// under libstdc++'s names or libc++'s. Such an object holds a message or an
+/// error code, never active data, and its members free no memory but its own.
+///
+/// The deleting destructor (D0) also frees the object itself, and is not one of
+/// them. std::exception_ptr, std::nested_exception and std::bad_expected_access
+/// can hold a program's own data, and are not such classes.
+static inline bool isStdExceptionMember(llvm::StringRef Name) {
+  if (!startsWith(Name, "_ZNSt") && !startsWith(Name, "_ZNKSt"))
+    return false;
+  if (Name.contains("D0"))
+    return false;
+  std::string Demangled = llvm::demangle(Name.str());
+  llvm::StringRef Member(Demangled);
+  if (!Member.consume_front("std::"))
+    return false;
+  // libc++ keeps some of these classes in an inline namespace.
+  if (!Member.consume_front("__1::"))
+    Member.consume_front("__u::");
+  for (llvm::StringRef Class :
+       {"exception", "bad_exception", "bad_alloc", "bad_array_new_length",
+        "bad_cast", "bad_typeid", "logic_error", "domain_error",
+        "invalid_argument", "length_error", "out_of_range", "runtime_error",
+        "range_error", "overflow_error", "underflow_error", "bad_any_cast",
+        "bad_optional_access", "bad_variant_access", "bad_function_call",
+        "bad_weak_ptr", "future_error", "regex_error", "system_error",
+        "ios_base::failure", "ios_base::failure[abi:cxx11]",
+        "filesystem::filesystem_error", "filesystem::__cxx11::filesystem_error",
+        "__fs::filesystem::filesystem_error"}) {
+    llvm::StringRef Rest = Member;
+    if (Rest.consume_front(Class) && startsWith(Rest, "::"))
+      return true;
+  }
+  return false;
+}
+
 static inline bool isCertainPrint(const llvm::StringRef name) {
   if (name == "printf" || name == "puts" || name == "fprintf" ||
       name == "putchar" || name == "fputc" ||
