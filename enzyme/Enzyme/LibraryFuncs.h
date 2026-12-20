@@ -158,6 +158,21 @@ static inline bool isStdExceptionMember(llvm::StringRef Name) {
   return false;
 }
 
+/// Return whether Name is a function which returns one of the standard
+/// library's error category objects (std::generic_category and its like), under
+/// libstdc++'s names or libc++'s. The object is a constant of the library: the
+/// call allocates and frees nothing, and what it returns is inactive.
+static inline bool isStdErrorCategoryFunction(llvm::StringRef Name) {
+  if (!Name.consume_front("_ZNSt3"))
+    return Name == "_ZSt17iostream_categoryv" ||
+           Name == "_ZSt15future_categoryv";
+  // The inline namespaces of libstdc++ (_V2) and of libc++ (__1, or __u).
+  if (!Name.consume_front("_V2") && !Name.consume_front("__1"))
+    Name.consume_front("__u");
+  return Name == "16generic_categoryEv" || Name == "15system_categoryEv" ||
+         Name == "17iostream_categoryEv" || Name == "15future_categoryEv";
+}
+
 static inline bool isCertainPrint(const llvm::StringRef name) {
   if (name == "printf" || name == "puts" || name == "fprintf" ||
       name == "putchar" || name == "fputc" ||

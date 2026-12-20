@@ -327,6 +327,7 @@ static const StringSet<> KnownInactiveFunctions = {
     "enzyme_zerotype",
     "abort",
     "time",
+    "strcmp",
     "memcmp",
     "memchr",
     "gettimeofday",
@@ -662,7 +663,7 @@ static const char *DemangledKnownInactiveFunctionsStartingWith[] = {
   }
 
   if (isRustInactiveRuntimeFunction(Name) || isRustPrintFunction(Name) ||
-      isStdExceptionMember(Name))
+      isStdExceptionMember(Name) || isStdErrorCategoryFunction(Name))
     return true;
 
   if (!EnzymeLoadInactiveFiles.empty()) {

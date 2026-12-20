@@ -9951,6 +9951,9 @@ llvm::Function *EnzymeLogic::CreateNoFree(RequestContext context, Function *F) {
       "std::basic_ofstream<char, std::char_traits<char>>::~basic_ofstream()",
 
       "std::__cxx11::basic_stringstream<char, std::char_traits<char>, std::allocator<char>>::basic_stringstream(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char>> const&, std::_Ios_Openmode)",
+      "std::__cxx11::basic_stringstream<char, std::char_traits<char>, std::allocator<char>>::basic_stringstream()",
+      "std::__cxx11::basic_stringstream<char, std::char_traits<char>, std::allocator<char>>::basic_stringstream(std::_Ios_Openmode)",
+      "std::__cxx11::basic_stringstream<char, std::char_traits<char>, std::allocator<char>>::str() const",
       "std::__cxx11::basic_stringstream<char, std::char_traits<char>, std::allocator<char>>::~basic_stringstream()",
       "std::basic_ostream<wchar_t, std::char_traits<wchar_t>>::put(wchar_t)",
 
@@ -10094,6 +10097,8 @@ llvm::Function *EnzymeLogic::CreateNoFree(RequestContext context, Function *F) {
                          "memchr",
                          "time",
                          "strlen",
+                         "strcmp",
+                         "__cxa_atexit",
                          "__cxa_begin_catch",
                          "__cxa_guard_acquire",
                          "__cxa_guard_release",
@@ -10148,7 +10153,8 @@ llvm::Function *EnzymeLogic::CreateNoFree(RequestContext context, Function *F) {
   // statement state.
   if (isFlangRuntimeNoFree(F->getName()) ||
       isRustInactiveRuntimeFunction(F->getName()) ||
-      isRustPrintFunction(F->getName()) || isStdExceptionMember(F->getName()))
+      isRustPrintFunction(F->getName()) || isStdExceptionMember(F->getName()) ||
+      isStdErrorCategoryFunction(F->getName()))
     return F;
 
   switch (F->getIntrinsicID()) {

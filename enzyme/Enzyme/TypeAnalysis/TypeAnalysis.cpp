@@ -6816,7 +6816,7 @@ void TypeAnalyzer::visitCallBase(CallBase &call) {
       return;
     }
 
-    if (funcName == "__dynamic_cast" ||
+    if (funcName == "__dynamic_cast" || isStdErrorCategoryFunction(funcName) ||
         funcName == "_ZSt18_Rb_tree_decrementPKSt18_Rb_tree_node_base" ||
         funcName == "_ZSt18_Rb_tree_incrementPKSt18_Rb_tree_node_base" ||
         funcName == "_ZSt18_Rb_tree_decrementPSt18_Rb_tree_node_base" ||

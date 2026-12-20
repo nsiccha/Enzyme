@@ -7278,7 +7278,8 @@ bool isNoEscapingAllocation(const llvm::Function *F) {
     return true;
   if (F->getName() == "llvm.enzyme.lifetime_start" ||
       F->getName() == "llvm.enzyme.lifetime_end" ||
-      isRustPrintFunction(F->getName())) {
+      isRustPrintFunction(F->getName()) ||
+      isStdErrorCategoryFunction(F->getName())) {
     return true;
   }
   using namespace llvm;
