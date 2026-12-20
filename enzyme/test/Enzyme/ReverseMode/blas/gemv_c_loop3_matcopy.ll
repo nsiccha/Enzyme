@@ -200,13 +200,29 @@ entry:
 ; CHECK-DAG:   %[[r40:.+]] = select i1 true, double* %x0, double* %"v0'"
 ; CHECK-NEXT:   call void @cblas_dger(i32 101, i32 %N, i32 %N, double 1.000000e-03, double* %[[r39]], i32 1, double* %[[r40]], i32 1, double* %"K'", i32 %N)
 ; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %K, i32 %N, double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[noM1:.+]] = icmp eq i32 %N, 0
+; CHECK-NEXT:   %[[noN1:.+]] = icmp eq i32 %N, 0
 ; CHECK-NEXT:   %[[i47:.+]] = select i1 true, i32 %N, i32 %N
+; CHECK-NEXT:   %[[nonemptyN1:.+]] = select i1 %[[noN1]], i32 0, i32 %[[i47]]
+; CHECK-NEXT:   %[[length1:.+]] = select i1 %[[noM1]], i32 0, i32 %[[nonemptyN1]]
+; CHECK-NOT: cblas_dscal
+; CHECK:   %[[skip1:.+]] = icmp sle i32 %[[length1]], 0
+; CHECK-NEXT:   br i1 %[[skip1]], label %__enzyme_vec_scal_cblas_d_i32_f64_p0_i32.exit
 ; CHECK-NOT: cblas_dscal
 ; CHECK:   %[[r42:.+]] = select i1 true, double* %"v0'", double* %cache.x
 ; CHECK-DAG:   %[[r43:.+]] = select i1 true, double* %cache.x, double* %"v0'"
 ; CHECK-NEXT:   call void @cblas_dger(i32 101, i32 %N, i32 %N, double 1.000000e-03, double* %[[r42]], i32 1, double* %[[r43]], i32 1, double* %"K'", i32 %N)
-; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A, i32 %N, double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[short1:.+]] = icmp slt i32 %N, 1
+; CHECK-NEXT:   %[[cacheLD1:.+]] = select i1 %[[short1]], i32 1, i32 %N
+; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A, i32 %[[cacheLD1]], double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[noM2:.+]] = icmp eq i32 %N, 0
+; CHECK-NEXT:   %[[noN2:.+]] = icmp eq i32 %N, 0
 ; CHECK-NEXT:   %[[i49:.+]] = select i1 true, i32 %N, i32 %N
+; CHECK-NEXT:   %[[nonemptyN2:.+]] = select i1 %[[noN2]], i32 0, i32 %[[i49]]
+; CHECK-NEXT:   %[[length2:.+]] = select i1 %[[noM2]], i32 0, i32 %[[nonemptyN2]]
+; CHECK-NOT: cblas_dscal
+; CHECK:   %[[skip2:.+]] = icmp sle i32 %[[length2]], 0
+; CHECK-NEXT:   br i1 %[[skip2]], label %__enzyme_vec_scal_cblas_d_i32_f64_p0_i32.exit
 ; CHECK-NOT: cblas_dscal
 ; CHECK:   %[[i50:.+]] = bitcast double* %cache.A to i8*
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %[[i50]])
@@ -215,8 +231,17 @@ entry:
 ; CHECK-DAG:   %[[r48:.+]] = select i1 true, double* %"v0'", double* %cache.x8
 ; CHECK-DAG:   %[[r49:.+]] = select i1 true, double* %cache.x8, double* %"v0'"
 ; CHECK-NEXT:   call void @cblas_dger(i32 101, i32 %N, i32 %N, double 1.000000e-03, double* %[[r48]], i32 1, double* %[[r49]], i32 1, double* %"K'", i32 %N)
-; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A5, i32 %N, double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[short2:.+]] = icmp slt i32 %N, 1
+; CHECK-NEXT:   %[[cacheLD2:.+]] = select i1 %[[short2]], i32 1, i32 %N
+; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A5, i32 %[[cacheLD2]], double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[noM3:.+]] = icmp eq i32 %N, 0
+; CHECK-NEXT:   %[[noN3:.+]] = icmp eq i32 %N, 0
 ; CHECK-NEXT:   %[[i53:.+]] = select i1 true, i32 %N, i32 %N
+; CHECK-NEXT:   %[[nonemptyN3:.+]] = select i1 %[[noN3]], i32 0, i32 %[[i53]]
+; CHECK-NEXT:   %[[length3:.+]] = select i1 %[[noM3]], i32 0, i32 %[[nonemptyN3]]
+; CHECK-NOT: cblas_dscal
+; CHECK:   %[[skip3:.+]] = icmp sle i32 %[[length3]], 0
+; CHECK-NEXT:   br i1 %[[skip3]], label %__enzyme_vec_scal_cblas_d_i32_f64_p0_i32.exit
 ; CHECK-NOT: cblas_dscal
 ; CHECK:   %[[i54:.+]] = bitcast double* %cache.A5 to i8*
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %[[i54]])
@@ -225,8 +250,17 @@ entry:
 ; CHECK-DAG:   %[[r54:.+]] = select i1 true, double* %"v0'", double* %cache.x16
 ; CHECK-DAG:   %[[r55:.+]] = select i1 true, double* %cache.x16, double* %"v0'"
 ; CHECK-NEXT:   call void @cblas_dger(i32 101, i32 %N, i32 %N, double 1.000000e-03, double* %[[r54]], i32 1, double* %[[r55]], i32 1, double* %"K'", i32 %N)
-; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A13, i32 %N, double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[short3:.+]] = icmp slt i32 %N, 1
+; CHECK-NEXT:   %[[cacheLD3:.+]] = select i1 %[[short3]], i32 1, i32 %N
+; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A13, i32 %[[cacheLD3]], double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[noM4:.+]] = icmp eq i32 %N, 0
+; CHECK-NEXT:   %[[noN4:.+]] = icmp eq i32 %N, 0
 ; CHECK-NEXT:   %[[i57:.+]] = select i1 true, i32 %N, i32 %N
+; CHECK-NEXT:   %[[nonemptyN4:.+]] = select i1 %[[noN4]], i32 0, i32 %[[i57]]
+; CHECK-NEXT:   %[[length4:.+]] = select i1 %[[noM4]], i32 0, i32 %[[nonemptyN4]]
+; CHECK-NOT: cblas_dscal
+; CHECK:   %[[skip4:.+]] = icmp sle i32 %[[length4]], 0
+; CHECK-NEXT:   br i1 %[[skip4]], label %__enzyme_vec_scal_cblas_d_i32_f64_p0_i32.exit
 ; CHECK-NOT: cblas_dscal
 ; CHECK:   %[[i58:.+]] = bitcast double* %cache.A13 to i8*
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %[[i58]])
@@ -235,8 +269,17 @@ entry:
 ; CHECK-DAG:   %[[r60:.+]] = select i1 true, double* %"v0'", double* %cache.x24
 ; CHECK-DAG:   %[[r61:.+]] = select i1 true, double* %cache.x24, double* %"v0'"
 ; CHECK-NEXT:   call void @cblas_dger(i32 101, i32 %N, i32 %N, double 1.000000e-03, double* %[[r60]], i32 1, double* %[[r61]], i32 1, double* %"K'", i32 %N)
-; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A21, i32 %N, double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[short4:.+]] = icmp slt i32 %N, 1
+; CHECK-NEXT:   %[[cacheLD4:.+]] = select i1 %[[short4]], i32 1, i32 %N
+; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A21, i32 %[[cacheLD4]], double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[noM5:.+]] = icmp eq i32 %N, 0
+; CHECK-NEXT:   %[[noN5:.+]] = icmp eq i32 %N, 0
 ; CHECK-NEXT:   %[[i61:.+]] = select i1 true, i32 %N, i32 %N
+; CHECK-NEXT:   %[[nonemptyN5:.+]] = select i1 %[[noN5]], i32 0, i32 %[[i61]]
+; CHECK-NEXT:   %[[length5:.+]] = select i1 %[[noM5]], i32 0, i32 %[[nonemptyN5]]
+; CHECK-NOT: cblas_dscal
+; CHECK:   %[[skip5:.+]] = icmp sle i32 %[[length5]], 0
+; CHECK-NEXT:   br i1 %[[skip5]], label %__enzyme_vec_scal_cblas_d_i32_f64_p0_i32.exit
 ; CHECK-NOT: cblas_dscal
 ; CHECK:   %[[i62:.+]] = bitcast double* %cache.A21 to i8*
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %[[i62]])

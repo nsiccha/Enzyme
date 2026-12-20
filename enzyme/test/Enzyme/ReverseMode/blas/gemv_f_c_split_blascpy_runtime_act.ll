@@ -119,6 +119,14 @@ entry:
 ; CHECK-DAG:   %byref.abs.inc.i = alloca i64
 ; CHECK-DAG:   %ret = alloca double
 ; CHECK-DAG:   %byref.int.one = alloca i64
+; CHECK-DAG:   %[[m1flag:byref[.]is_zero[0-9]*]] = alloca i1
+; CHECK-DAG:   %[[m1zero:byref[.]constant[.]int[.]0[0-9]*]] = alloca i64
+; CHECK-DAG:   %[[n1flag:byref[.]is_zero[0-9]*]] = alloca i1
+; CHECK-DAG:   %[[n1zero:byref[.]constant[.]int[.]0[0-9]*]] = alloca i64
+; CHECK-DAG:   %[[m2flag:byref[.]is_zero[0-9]*]] = alloca i1
+; CHECK-DAG:   %[[m2zero:byref[.]constant[.]int[.]0[0-9]*]] = alloca i64
+; CHECK-DAG:   %[[n2flag:byref[.]is_zero[0-9]*]] = alloca i1
+; CHECK-DAG:   %[[n2zero:byref[.]constant[.]int[.]0[0-9]*]] = alloca i64
 ; CHECK:   %incy = alloca i64, i64 1, align 16
 ; CHECK-NEXT:   %1 = bitcast i64* %incy to i8*
 ; CHECK-NEXT:   %incx = alloca i64, i64 1, align 16
@@ -182,12 +190,27 @@ entry:
 ; CHECK-NEXT:   br i1 %rt.inactive.beta, label %invertentry.beta.done, label %invertentry.beta.active
 
 ; CHECK: invertentry.beta.active:                          ; preds = %invertentry.A.done
-; CHECK-NEXT:   %ld.row.trans2 = load i8, i8* %malloccall
-; CHECK-DAG:   %[[r39:.+]] = icmp eq i8 %ld.row.trans2, 110
-; CHECK-DAG:   %[[r40:.+]] = icmp eq i8 %ld.row.trans2, 78
+; CHECK-NEXT:   %[[m1ptr:.+]] = bitcast i8* %m_p to i64*
+; CHECK-NEXT:   %[[m1val:.+]] = load i64, i64* %[[m1ptr]]
+; CHECK-NEXT:   %[[m1empty:.+]] = icmp eq i64 %[[m1val]], 0
+; CHECK-NEXT:   store i1 %[[m1empty]], i1* %[[m1flag]]
+; CHECK-NEXT:   store i64 0, i64* %[[m1zero]]
+; CHECK-NEXT:   %[[n1ptr:.+]] = bitcast i8* %n_p to i64*
+; CHECK-NEXT:   %[[n1val:.+]] = load i64, i64* %[[n1ptr]]
+; CHECK-NEXT:   %[[n1empty:.+]] = icmp eq i64 %[[n1val]], 0
+; CHECK-NEXT:   store i1 %[[n1empty]], i1* %[[n1flag]]
+; CHECK-NEXT:   store i64 0, i64* %[[n1zero]]
+; CHECK-NEXT:   %[[trans1:ld[.]row[.]trans[0-9]+]] = load i8, i8* %malloccall
+; CHECK-DAG:   %[[r39:.+]] = icmp eq i8 %[[trans1]], 110
+; CHECK-DAG:   %[[r40:.+]] = icmp eq i8 %[[trans1]], 78
 ; CHECK-NEXT:   %[[r41:.+]] = or i1 %[[r40]], %[[r39]]
 ; CHECK-NEXT:   %[[r42:.+]] = select i1 %[[r41]], i8* %m_p, i8* %n_p
-; CHECK-NEXT:   %[[r43:.+]] = call fast double @ddot_64_(i8* %[[r42]], i8* %"y'", i8* %incy_p, i8* %[[i12]], i64* %byref.int.one)
+; CHECK-NEXT:   %[[noN1:.+]] = load i1, i1* %[[n1flag]]
+; CHECK-NEXT:   %[[rows1:.+]] = bitcast i8* %[[r42]] to i64*
+; CHECK-NEXT:   %[[nonemptyN1:.+]] = select i1 %[[noN1]], i64* %[[n1zero]], i64* %[[rows1]]
+; CHECK-NEXT:   %[[noM1:.+]] = load i1, i1* %[[m1flag]]
+; CHECK-NEXT:   %[[length1:.+]] = select i1 %[[noM1]], i64* %[[m1zero]], i64* %[[nonemptyN1]]
+; CHECK-NEXT:   %[[r43:.+]] = call fast double @ddot_64_(i64* %[[length1]], i8* %"y'", i8* %incy_p, i8* %[[i12]], i64* %byref.int.one)
 ; CHECK-NEXT:   %[[r44:.+]] = bitcast i8* %"beta'" to double*
 ; CHECK-NEXT:   %[[r45:.+]] = load double, double* %[[r44]]
 ; CHECK-NEXT:   %[[r46:.+]] = fadd fast double %[[r45]], %[[r43]]
@@ -198,12 +221,30 @@ entry:
 ; CHECK-NEXT:   br i1 %rt.inactive.y, label %invertentry.y.done, label %invertentry.y.active
 
 ; CHECK: invertentry.y.active:                             ; preds = %invertentry.beta.done
-; CHECK-NEXT:   %ld.row.trans3 = load i8, i8* %malloccall
-; CHECK-DAG:   %[[r47:.+]] = icmp eq i8 %ld.row.trans3, 110
-; CHECK-DAG:   %[[r48:.+]] = icmp eq i8 %ld.row.trans3, 78
+; CHECK-NEXT:   %[[m2ptr:.+]] = bitcast i8* %m_p to i64*
+; CHECK-NEXT:   %[[m2val:.+]] = load i64, i64* %[[m2ptr]]
+; CHECK-NEXT:   %[[m2empty:.+]] = icmp eq i64 %[[m2val]], 0
+; CHECK-NEXT:   store i1 %[[m2empty]], i1* %[[m2flag]]
+; CHECK-NEXT:   store i64 0, i64* %[[m2zero]]
+; CHECK-NEXT:   %[[n2ptr:.+]] = bitcast i8* %n_p to i64*
+; CHECK-NEXT:   %[[n2val:.+]] = load i64, i64* %[[n2ptr]]
+; CHECK-NEXT:   %[[n2empty:.+]] = icmp eq i64 %[[n2val]], 0
+; CHECK-NEXT:   store i1 %[[n2empty]], i1* %[[n2flag]]
+; CHECK-NEXT:   store i64 0, i64* %[[n2zero]]
+; CHECK-NEXT:   %[[trans2:ld[.]row[.]trans[0-9]+]] = load i8, i8* %malloccall
+; CHECK-DAG:   %[[r47:.+]] = icmp eq i8 %[[trans2]], 110
+; CHECK-DAG:   %[[r48:.+]] = icmp eq i8 %[[trans2]], 78
 ; CHECK-NEXT:   %[[r49:.+]] = or i1 %[[r48]], %[[r47]]
 ; CHECK-NEXT:   %[[r50:.+]] = select i1 %[[r49]], i8* %m_p, i8* %n_p
-; CHECK:   call void @dscal_64_(i8* %[[r50]], i8* %beta, i8* %"y'", i8* %{{.+}})
+; CHECK-NEXT:   %[[noN2:.+]] = load i1, i1* %[[n2flag]]
+; CHECK-NEXT:   %[[rows2:.+]] = bitcast i8* %[[r50]] to i64*
+; CHECK-NEXT:   %[[nonemptyN2:.+]] = select i1 %[[noN2]], i64* %[[n2zero]], i64* %[[rows2]]
+; CHECK-NEXT:   %[[noM2:.+]] = load i1, i1* %[[m2flag]]
+; CHECK-NEXT:   %[[length2:.+]] = select i1 %[[noM2]], i64* %[[m2zero]], i64* %[[nonemptyN2]]
+; CHECK:   %[[count:.+]] = load i64, i64* %[[length2]]
+; CHECK-NEXT:   %[[skip:.+]] = icmp sle i64 %[[count]], 0
+; CHECK-NEXT:   br i1 %[[skip]], label %__enzyme_vec_scal_d_64__{{.*}}.exit, label %work.i
+; CHECK:   call void @dscal_64_(i64* %[[length2]], i8* %beta, i8* %"y'", i8* %{{.+}})
 ; CHECK:   br label %invertentry.y.done
 
 ; CHECK: invertentry.y.done:                               ; preds = %__enzyme_vec_scal_d_64_

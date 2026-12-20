@@ -136,6 +136,10 @@ entry:
 ; CHECK-DAG:   %byref.abs.inc.i = alloca i64
 ; CHECK-DAG:   %ret = alloca double
 ; CHECK-DAG:   %byref.int.one = alloca i64
+; CHECK-DAG:   %[[m1flag:byref[.]is_zero[0-9]*]] = alloca i1
+; CHECK-DAG:   %[[m1zero:byref[.]constant[.]int[.]0[0-9]*]] = alloca i64
+; CHECK-DAG:   %[[n1flag:byref[.]is_zero[0-9]*]] = alloca i1
+; CHECK-DAG:   %[[n1zero:byref[.]constant[.]int[.]0[0-9]*]] = alloca i64
 ; CHECK-DAG:   %byref.transpose.transa = alloca i8
 ; CHECK-DAG:   %byref.constant.char.N = alloca i8
 ; CHECK-DAG:   %byref.constant.fp.1.0 = alloca double
@@ -206,12 +210,30 @@ entry:
 ; CHECK-NEXT:   store double 1.000000e+00, double* %byref.constant.fp.1.0
 ; CHECK-NEXT:   %fpcast.constant.fp.1.0 = bitcast double* %byref.constant.fp.1.0 to i8*
 ; CHECK-NEXT:   call void @dgemv_64_(i8* %byref.transpose.transa, i8* %m_p, i8* %n_p, i8* %alpha_p, i8* %A, i8* %lda_p, i8* %"y'", i8* %incy_p, i8* %fpcast.constant.fp.1.0, i8* %"x'", i8* %incx_p, i64 1)
-; CHECK-NEXT:   %ld.row.trans1 = load i8, i8* %malloccall
-; CHECK-DAG:    %[[r40:.+]] = icmp eq i8 %ld.row.trans1, 110
-; CHECK-DAG:    %[[r41:.+]] = icmp eq i8 %ld.row.trans1, 78
+; CHECK-NEXT:   %[[m1ptr:.+]] = bitcast i8* %m_p to i64*
+; CHECK-NEXT:   %[[m1val:.+]] = load i64, i64* %[[m1ptr]]
+; CHECK-NEXT:   %[[m1empty:.+]] = icmp eq i64 %[[m1val]], 0
+; CHECK-NEXT:   store i1 %[[m1empty]], i1* %[[m1flag]]
+; CHECK-NEXT:   store i64 0, i64* %[[m1zero]]
+; CHECK-NEXT:   %[[n1ptr:.+]] = bitcast i8* %n_p to i64*
+; CHECK-NEXT:   %[[n1val:.+]] = load i64, i64* %[[n1ptr]]
+; CHECK-NEXT:   %[[n1empty:.+]] = icmp eq i64 %[[n1val]], 0
+; CHECK-NEXT:   store i1 %[[n1empty]], i1* %[[n1flag]]
+; CHECK-NEXT:   store i64 0, i64* %[[n1zero]]
+; CHECK-NEXT:   %[[trans1:ld[.]row[.]trans[0-9]+]] = load i8, i8* %malloccall
+; CHECK-DAG:    %[[r40:.+]] = icmp eq i8 %[[trans1]], 110
+; CHECK-DAG:    %[[r41:.+]] = icmp eq i8 %[[trans1]], 78
 ; CHECK-NEXT:   %[[r42:.+]] = or i1 %[[r41]], %[[r40]]
 ; CHECK-NEXT:   %[[r43:.+]] = select i1 %[[r42]], i8* %m_p, i8* %n_p
-; CHECK:   call void @dscal_64_(i8* %[[r43]], i8* %beta_p, i8* %"y'", i8* %{{.+}})
+; CHECK-NEXT:   %[[noN1:.+]] = load i1, i1* %[[n1flag]]
+; CHECK-NEXT:   %[[rows1:.+]] = bitcast i8* %[[r43]] to i64*
+; CHECK-NEXT:   %[[nonemptyN1:.+]] = select i1 %[[noN1]], i64* %[[n1zero]], i64* %[[rows1]]
+; CHECK-NEXT:   %[[noM1:.+]] = load i1, i1* %[[m1flag]]
+; CHECK-NEXT:   %[[length1:.+]] = select i1 %[[noM1]], i64* %[[m1zero]], i64* %[[nonemptyN1]]
+; CHECK:   %[[count:.+]] = load i64, i64* %[[length1]]
+; CHECK-NEXT:   %[[skip:.+]] = icmp sle i64 %[[count]], 0
+; CHECK-NEXT:   br i1 %[[skip]], label %__enzyme_vec_scal_d_64__{{.*}}.exit, label %work.i
+; CHECK:   call void @dscal_64_(i64* %[[length1]], i8* %beta_p, i8* %"y'", i8* %{{.+}})
 ; CHECK:   %[[r44:.+]] = bitcast double* %0 to i8*
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %[[r44]])
 ; CHECK-NEXT:   ret void
