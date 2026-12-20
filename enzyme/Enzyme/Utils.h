@@ -1220,9 +1220,11 @@ allFollowersOf(llvm::Instruction *inst,
 
 /// Call the function f for all instructions that happen before inst
 /// If the function returns true, the iteration will early exit
+/// A skipped predecessor block and the edges into it are not visited.
 static inline void
 allPredecessorsOf(llvm::Instruction *inst,
-                  llvm::function_ref<bool(llvm::Instruction *)> f) {
+                  llvm::function_ref<bool(llvm::Instruction *)> f,
+                  llvm::function_ref<bool(llvm::BasicBlock *)> skip = nullptr) {
 
   for (auto uinst = inst->getPrevNode(); uinst != nullptr;
        uinst = uinst->getPrevNode()) {
@@ -1231,16 +1233,15 @@ allPredecessorsOf(llvm::Instruction *inst,
   }
 
   std::deque<llvm::BasicBlock *> todo;
-  std::set<llvm::BasicBlock *> done;
+  llvm::SmallPtrSet<llvm::BasicBlock *, 16> done;
   for (auto suc : llvm::predecessors(inst->getParent())) {
     todo.push_back(suc);
   }
   while (todo.size()) {
     auto BB = todo.front();
     todo.pop_front();
-    if (done.count(BB))
+    if (!done.insert(BB).second || (skip && skip(BB)))
       continue;
-    done.insert(BB);
 
     llvm::BasicBlock::reverse_iterator I = BB->rbegin(), E = BB->rend();
     for (; I != E; ++I) {

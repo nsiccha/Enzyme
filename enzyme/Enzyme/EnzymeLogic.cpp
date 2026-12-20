@@ -84,6 +84,7 @@
 #include "llvm/Support/AMDGPUMetadata.h"
 #include "llvm/Support/TimeProfiler.h"
 
+#include "llvm/ADT/SCCIterator.h"
 #include "llvm/ADT/StringSet.h"
 
 #include "DiffeGradientUtils.h"
@@ -1377,6 +1378,38 @@ struct CacheAnalysis {
            (off + size <= offset || off >= offset + fieldSize);
   }
 
+  // A block outside all cycles executes at most once. LoopInfo alone would
+  // miss irreducible cycles. Compute this set once, on the first cross-block
+  // field query. The entry block is always in the set.
+  SmallPtrSet<BasicBlock *, 32> acyclicBlocks;
+  bool isAcyclic(BasicBlock *BB) {
+    if (acyclicBlocks.empty())
+      for (auto I = scc_begin(oldFunc); !I.isAtEnd(); ++I)
+        if (!I.hasCycle())
+          acyclicBlocks.insert(I->front());
+    return acyclicBlocks.count(BB);
+  }
+
+  // Match allInstructionsBetween, including writes after ld on a cycle
+  // back to it. If the owner dominates ld and cannot execute again, every
+  // reachable predecessor up to the owner's block must be reached from it,
+  // and none beyond it can be. No forward search or earlier blocks needed.
+  void forFieldInstructions(Instruction *owner, LoadInst *ld,
+                            function_ref<bool(Instruction *)> visit) {
+    BasicBlock *start = owner->getParent();
+    BasicBlock *end = ld->getParent();
+    if (start == end || !OrigDT.isReachableFromEntry(end) ||
+        !OrigDT.dominates(owner, ld) || !isAcyclic(start))
+      return allInstructionsBetween(OrigLI, owner, ld, visit);
+
+    for (auto I = owner->getNextNode(); I; I = I->getNextNode())
+      if (visit(I))
+        return;
+    allPredecessorsOf(ld, visit, [&](BasicBlock *BB) {
+      return BB == start || !OrigDT.isReachableFromEntry(BB);
+    });
+  }
+
   // The object whose own storage the pointer ld loads names, when ld reads a
   // field of an object this function creates (isNewObject) that holds the
   // address of storage inside that object. Julia 1.11+ allocates a Memory of
@@ -1405,8 +1438,8 @@ struct CacheAnalysis {
              getBaseObject(SI->getValueOperand()) == owner;
     };
     bool stored = false, other = false;
-    allInstructionsBetween(
-        OrigLI, cast<Instruction>(owner), ld, [&](Instruction *J) -> bool {
+    forFieldInstructions(
+        cast<Instruction>(owner), ld, [&](Instruction *J) -> bool {
           if (!J->mayWriteToMemory())
             return /*earlyBreak*/ false;
           if (writesOtherOwnerBytes(J, owner, offset, fieldSize))
@@ -1555,7 +1588,7 @@ struct CacheAnalysis {
     StoreInst *fill = nullptr;
     SmallVector<LoadInst *, 4> reloads;
     bool other = false;
-    allInstructionsBetween(OrigLI, ownerI, ld, [&](Instruction *J) -> bool {
+    forFieldInstructions(ownerI, ld, [&](Instruction *J) -> bool {
       if (!J->mayWriteToMemory() ||
           writesOtherOwnerBytes(J, owner, offset, fieldSize))
         return /*earlyBreak*/ false;
@@ -1715,6 +1748,24 @@ struct CacheAnalysis {
     return writesToNewObjectStorage(obj, callsite);
   }
 
+  // Many callsites can see the same later write. Only the source of the
+  // loaded pointer (including failure to find one) is independent of the
+  // callsite. Recheck exposure and allocation order for each call below.
+  struct FieldSource {
+    Instruction *owner;
+    Value *forwarded;
+  };
+  DenseMap<LoadInst *, FieldSource> fieldSources;
+  FieldSource fieldSource(LoadInst *ld) {
+    auto found = fieldSources.find(ld);
+    if (found != fieldSources.end())
+      return found->second;
+    auto owner = selfPointerFieldOwner(ld);
+    FieldSource source{owner, owner ? nullptr : forwardedFieldValue(ld)};
+    fieldSources.insert({ld, source});
+    return source;
+  }
+
   // Whether a write whose base object is obj writes only storage the call
   // could not reach (see writesToNewOwnedStorage).
   bool writesToNewObjectStorage(Value *obj, CallInst *callsite) {
@@ -1745,10 +1796,11 @@ struct CacheAnalysis {
     auto ld = dyn_cast<LoadInst>(obj);
     if (!ld)
       return false;
-    if (auto owner = selfPointerFieldOwner(ld))
-      return newToCall(owner);
-    if (auto stored = forwardedFieldValue(ld))
-      return namesNewOwnedStorage(stored, callsite);
+    auto source = fieldSource(ld);
+    if (source.owner)
+      return newToCall(source.owner);
+    if (source.forwarded)
+      return namesNewOwnedStorage(source.forwarded, callsite);
     SmallVector<CallInst *, 2> allocs;
     bool mergedWithEmpty = false;
     if (!getFreshPointerAllocations(ld, allocs)) {
