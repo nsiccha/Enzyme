@@ -55,6 +55,7 @@
 #include "llvm/IR/Value.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
@@ -13584,24 +13585,41 @@ void GradientUtils::computeSelectMasked() {
   if (!notForAnalysis.empty())
     PDT = &returning.emplace(*oldFunc);
 
-  // Visit users first, so that protection propagates along a hoisted
-  // expression, and revisit the operands of every newly protected
-  // instruction. A phi merges paths and cannot itself be hoisted.
-  SmallVector<const Instruction *, 32> pending;
-  for (auto &BB : *oldFunc)
-    for (auto &I : BB)
+  // Decide users before their operands, so that protection propagates along
+  // a hoisted expression. Whether a value needs protection depends on which
+  // of its users have it, and can only change towards protection as more of
+  // them do. A user other than a phi sits later in its operand's block or in
+  // a block that block dominates, so visiting the dominator tree in
+  // post-order, each block from its end, decides each value once, after all
+  // of its users. Values in unreachable blocks have users only there, and
+  // reachable values may have users there, so those blocks go first. An
+  // operand is examined again only when a user it saw undecided is protected
+  // later, which this order leaves to the order among unreachable blocks.
+  // A phi merges paths and cannot itself be hoisted.
+  SmallVector<const Instruction *, 32> order;
+  auto visit = [&](BasicBlock &BB) {
+    for (auto &I : reverse(BB))
       if (I.getType()->isFPOrFPVectorTy() && !isa<PHINode>(I))
-        pending.push_back(&I);
+        order.push_back(&I);
+  };
+  for (auto &BB : *oldFunc)
+    if (!OrigDT->isReachableFromEntry(&BB))
+      visit(BB);
+  for (auto *node : post_order(OrigDT->getRootNode()))
+    visit(*node->getBlock());
+  SmallPtrSet<const Instruction *, 32> decided;
+  SmallVector<const Instruction *, 32> pending(order.rbegin(), order.rend());
   while (!pending.empty()) {
     auto *I = pending.pop_back_val();
-    if (selectMasked.count(I) ||
-        !hasConditionalUses(*I, *OrigDT, *PDT, selectMasked, noDerivative))
+    if (selectMasked.count(I))
+      continue;
+    decided.insert(I);
+    if (!hasConditionalUses(*I, *OrigDT, *PDT, selectMasked, noDerivative))
       continue;
     selectMasked.insert(I);
     for (const Value *op : I->operands())
       if (auto *OI = dyn_cast<Instruction>(op))
-        if (OI->getType()->isFPOrFPVectorTy() && !isa<PHINode>(OI) &&
-            !selectMasked.count(OI))
+        if (decided.count(OI) && !selectMasked.count(OI))
           pending.push_back(OI);
   }
 }
