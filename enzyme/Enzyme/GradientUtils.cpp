@@ -66,6 +66,9 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/GenericDomTreeConstruction.h"
 #include "llvm/Support/TimeProfiler.h"
+#if __has_include("llvm/Transforms/Utils/MetadataUtils.h")
+#include "llvm/Transforms/Utils/MetadataUtils.h"
+#endif
 
 #if LLVM_VERSION_MAJOR >= 14
 #define addAttribute addAttributeAtIndex

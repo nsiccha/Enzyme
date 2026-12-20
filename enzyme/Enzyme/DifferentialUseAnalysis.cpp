@@ -1447,9 +1447,15 @@ static bool holdsFloatingPoint(Type *T) {
 // Whether Enzyme may have a rule for functions of this name, which then takes
 // the place of the derivative of the body, if the module defines one.
 static bool mayHaveRuleByName(StringRef name, const TargetLibraryInfo &TLI) {
+  if (customCallHandlers.count(name) || customDiffUseHandlers.count(name))
+    return true;
+#if LLVM_VERSION_MAJOR >= 24
+  bool IsLibFunc = TLI.getLibFunc(name) != NotLibFunc;
+#else
   LibFunc libfunc;
-  if (customCallHandlers.count(name) || customDiffUseHandlers.count(name) ||
-      TLI.getLibFunc(name, libfunc) || isMemFreeLibMFunction(name) ||
+  bool IsLibFunc = TLI.getLibFunc(name, libfunc);
+#endif
+  if (IsLibFunc || isMemFreeLibMFunction(name) ||
       extractBLAS(name) || !canonicalizeMPIName(name).empty() ||
       isAllocationFunction(name, TLI) || isDeallocationFunction(name, TLI))
     return true;

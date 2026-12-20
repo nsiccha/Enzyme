@@ -2828,7 +2828,9 @@ static const SCEV *valueWhere(Value *V, const SCEVAddRecExpr *AR, const SCEV *C,
   if (S->getType() != AR->getType() || SE.isLoopInvariant(S, L))
     return S;
   auto *Distance = SE.getMinusSCEV(S, AR);
-  return SE.isLoopInvariant(Distance, L) ? SE.getAddExpr(C, Distance) : S;
+  if (SE.isLoopInvariant(Distance, L))
+    return SE.getAddExpr(C, Distance);
+  return S;
 }
 
 // Whether the condition `Cond` cannot be `Taken` in an iteration in which the
@@ -4724,8 +4726,10 @@ static Type *packedFloatLanes(const DataLayout &dl, Type *T,
 /// two pointers, and -1 for an address with its sign reversed, as in
 /// `offset - src`. A term that is not known to be an address counts 0.
 static int countAddresses(const SCEV *S, TypeAnalyzer &TA) {
-  if (isa<SCEVPtrToIntExpr>(S))
-    return 1;
+  // Only the pointer-to-integer cast (PtrToAddr in LLVM 24) has a pointer
+  // operand. Integer extensions and truncations contribute no address.
+  if (auto *Cast = dyn_cast<SCEVCastExpr>(S))
+    return Cast->getOperand()->getType()->isPointerTy();
   if (auto U = dyn_cast<SCEVUnknown>(S))
     return isa<PtrToIntOperator>(U->getValue()) ||
            TA.getAnalysis(U->getValue()).Inner0() == BaseType::Pointer;
