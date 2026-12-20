@@ -257,6 +257,7 @@ struct ReverseCacheKey {
   const AugmentedReturn *callerStorageLayout = nullptr;
   const llvm::MDNode *subsequent_write_tags = nullptr;
   DisjointViews disjointViews = {};
+  std::vector<bool> constantOriginArgs = {};
 
   ReverseCacheKey replaceTypeInfo(const FnTypeInfo &newTypeInfo) const {
     return {todiff,
@@ -277,7 +278,8 @@ struct ReverseCacheKey {
             strongZero,
             callerStorageLayout,
             subsequent_write_tags,
-            disjointViews};
+            disjointViews,
+            constantOriginArgs};
   }
   /*
   inline bool operator==(const ReverseCacheKey& rhs) const {
@@ -322,6 +324,9 @@ struct ReverseCacheKey {
       return true;
     if (rhs.subsequent_calls_may_write < subsequent_calls_may_write)
       return false;
+
+    if (constantOriginArgs != rhs.constantOriginArgs)
+      return constantOriginArgs < rhs.constantOriginArgs;
 
     if (disjointViews != rhs.disjointViews)
       return disjointViews < rhs.disjointViews;
@@ -619,6 +624,7 @@ public:
     bool callerProvidesStorage;
     const llvm::MDNode *subsequent_write_tags = nullptr;
     DisjointViews disjointViews = {};
+    std::vector<bool> constantOriginArgs = {};
 
     inline bool operator<(const AugmentedCacheKey &rhs) const {
       if (callerProvidesStorage != rhs.callerProvidesStorage)
@@ -646,6 +652,9 @@ public:
         return true;
       if (rhs.subsequent_calls_may_write < subsequent_calls_may_write)
         return false;
+
+      if (constantOriginArgs != rhs.constantOriginArgs)
+        return constantOriginArgs < rhs.constantOriginArgs;
 
       if (disjointViews != rhs.disjointViews)
         return disjointViews < rhs.disjointViews;
@@ -754,7 +763,8 @@ public:
       bool runtimeActivity, bool strongZero, unsigned width, bool AtomicAdd,
       bool omp = false, bool callerProvidesStorage = false,
       const llvm::MDNode *subsequent_write_tags = nullptr,
-      const DisjointViews &disjointViews = {});
+      const DisjointViews &disjointViews = {},
+      const std::vector<bool> &constantOriginArgs = {});
 
   std::map<ReverseCacheKey, llvm::Function *> ReverseCachedFunctions;
 

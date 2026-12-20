@@ -6936,6 +6936,14 @@ public:
                                                : found->second.disjointViews;
   }
 
+  const std::vector<bool> &constantOriginArgs(llvm::CallInst &call) const {
+    static const std::vector<bool> empty;
+    auto found = overwritten_args_map.find(&call);
+    return found == overwritten_args_map.end()
+               ? empty
+               : found->second.constantOriginArgs;
+  }
+
   void recursivelyHandleSubfunction(llvm::CallInst &call,
                                     llvm::Function *called,
                                     uint8_t subsequent_calls_may_write,
@@ -7650,7 +7658,7 @@ public:
               gutils->getWidth(), gutils->AtomicAdd, /*omp*/ false,
               callerProvidesStorage,
               subsequentWriteTags(call, subsequent_calls_may_write),
-              disjointViews(call));
+              disjointViews(call), constantOriginArgs(call));
           if (Mode == DerivativeMode::ReverseModePrimal) {
             assert(augmentedReturn);
             auto subaugmentations =
@@ -8131,7 +8139,8 @@ public:
               .strongZero = gutils->strongZero,
               .subsequent_write_tags =
                   subsequentWriteTags(call, subsequent_calls_may_write),
-              .disjointViews = disjointViews(call)},
+              .disjointViews = disjointViews(call),
+              .constantOriginArgs = constantOriginArgs(call)},
           TR.analyzer->interprocedural, subdata);
       if (!newcalled)
         return;

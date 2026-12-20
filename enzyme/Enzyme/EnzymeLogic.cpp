@@ -470,6 +470,11 @@ struct CacheAnalysis {
   std::map<Value *, bool> seen;
   AllocWrittenBeforeLoadCache allocWrittenBeforeLoad;
   DisjointViews disjointViews;
+  // At entry the frontend checks disjointness of the constant inputs. In a
+  // nested call, an inactive argument can instead be a local header linking
+  // to storage the caller writes through a differentiable pointer. Only
+  // arguments of proven constant origin inherit the disjointness guarantee.
+  std::vector<bool> constantOriginArgs;
   bool omp;
   // The function's own activity analysis, already run
   // (forceActiveDetection), or null where none is available.
@@ -567,6 +572,9 @@ struct CacheAnalysis {
       return arg->getParent() == oldFunc &&
              arg->getArgNo() < gutils->ArgDiffeTypes.size() &&
              gutils->ArgDiffeTypes[arg->getArgNo()] == DIFFE_TYPE::CONSTANT &&
+             (constantOriginArgs.empty() ||
+              (arg->getArgNo() < constantOriginArgs.size() &&
+               constantOriginArgs[arg->getArgNo()])) &&
              (!arg->hasByValAttr() || byValCopyHoldsOnlyPassedData(arg));
     if (auto LI = dyn_cast<LoadInst>(V)) {
       if (auto AI =
@@ -2822,9 +2830,8 @@ struct CacheAnalysis {
     // Whether each argument points to memory reached from a constant argument
     // of this function (isConstantOrigin).
     SmallVector<bool, 4> args_const_origin;
-    // Whether the callee may read memory reached from a constant argument
-    // through an operand this function's activity analysis holds constant.
-    // Only then can the kind of a later write matter to it.
+    // Whether the callee may read through an inactive pointer. Its activity
+    // alone does not establish the origin of the memory it reaches.
     bool reads_constant_memory = false;
 
     // First, we need to propagate the uncacheable status from the parent
@@ -2843,9 +2850,18 @@ struct CacheAnalysis {
       ConcreteType read = pointeeType(callsite_op->getArgOperand(i));
       args_no_pointers.push_back(holdsNoPointers(read));
 
-      const bool constOrigin =
+      bool constOrigin =
           callsite_op->getArgOperand(i)->getType()->isPointerTy() &&
           isConstantOrigin(obj);
+      // A checked input copied into a stack slot can be read by a
+      // non-capturing, read-only call before we load one of its pointers.
+      // The field proof rejects that use, but the whole-slot proof covers it.
+      if (!constOrigin && args.back()->getType()->isPointerTy())
+        if (auto LI = dyn_cast<LoadInst>(obj))
+          if (LI->isUnordered() && LI->getType()->isPointerTy() &&
+              slotHoldsOnlyConstantOrigin(
+                  getBaseObject(LI->getPointerOperand())))
+            constOrigin = true;
       args_const_origin.push_back(constOrigin);
       if (staticActivity() &&
           callsite_op->getArgOperand(i)->getType()->isPointerTy() &&
@@ -3144,9 +3160,8 @@ struct CacheAnalysis {
     // A slot of this function that holds only pointers of constant origin, such
     // as the inline roots Julia 1.12 passes beside an immutable argument,
     // reaches only memory of constant origin when nothing writes its own bytes
-    // after the call either (slotHoldsOnlyConstantOrigin). This is reported to
-    // a custom rule's front end alone: it does not change which writes mark an
-    // argument overwritten above.
+    // after the call either (slotHoldsOnlyConstantOrigin). This does not
+    // change which writes mark an argument overwritten above.
     for (unsigned i = 0; i < args.size(); ++i)
       if (!info.constantOriginArgs[i] && args_safe[i] &&
           args[i]->getType()->isPointerTy() &&
@@ -4873,6 +4888,37 @@ static bool hasExternalDerivative(const Function *F) {
   return F->hasFnAttribute("enzyme_external_derivative");
 }
 
+static bool mayHoldPointer(Type *T) {
+  if (T->isPtrOrPtrVectorTy())
+    return true;
+  if (auto ST = dyn_cast<StructType>(T))
+    return llvm::any_of(ST->elements(), mayHoldPointer);
+  if (auto AT = dyn_cast<ArrayType>(T))
+    return mayHoldPointer(AT->getElementType());
+  return false;
+}
+
+/// The constant arguments of a call that its callee may take as roots of
+/// constant origin (CacheAnalysis::isConstantOrigin), in the form the caches
+/// key on: empty when the callee may take every constant argument that can
+/// hold a pointer as one, as at a call the frontend checked, or when the
+/// callee takes no argument as one (CacheAnalysis::staticActivity).
+static std::vector<bool> constantOriginArgsKey(
+    const Function *todiff, ArrayRef<DIFFE_TYPE> constant_args,
+    const std::vector<bool> &constantOriginArgs, bool runtimeActivity) {
+  const Module *M = todiff->getParent();
+  if (constantOriginArgs.empty() || !EnzymeConstOriginWrites ||
+      runtimeActivity || !M->getModuleFlag("enzyme_const_args_disjoint") ||
+      M->getModuleFlag("enzyme_no_tape_arena"))
+    return {};
+  for (unsigned i = 0; i < constant_args.size() && i < todiff->arg_size(); ++i)
+    if (constant_args[i] == DIFFE_TYPE::CONSTANT &&
+        mayHoldPointer(todiff->getArg(i)->getType()) &&
+        (i >= constantOriginArgs.size() || !constantOriginArgs[i]))
+      return constantOriginArgs;
+  return {};
+}
+
 // For tests of how a caller calls separately compiled derivatives: without a
 // registered provider, take the derivatives of a function with the attribute
 // enzyme_external_derivative from the functions of its module that these
@@ -4931,7 +4977,8 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
     const std::vector<bool> &nowrite_shadows, bool forceAnonymousTape,
     bool runtimeActivity, bool strongZero, unsigned width, bool AtomicAdd,
     bool omp, bool callerProvidesStorage, const MDNode *subsequent_write_tags,
-    const DisjointViews &disjointViews) {
+    const DisjointViews &disjointViews,
+    const std::vector<bool> &constantOriginArgs) {
 
   TimeTraceScope timeScope("CreateAugmentedPrimal", todiff->getName());
 
@@ -4962,7 +5009,10 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
                            strongZero,
                            callerProvidesStorage,
                            subsequent_write_tags,
-                           disjointViews};
+                           disjointViews,
+                           constantOriginArgsKey(todiff, constant_args,
+                                                 constantOriginArgs,
+                                                 runtimeActivity)};
 
   if (_overwritten_args.size() != todiff->arg_size()) {
     std::string s;
@@ -5006,8 +5056,11 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
     return found->second;
   }
 
-  if ((EnzymeExternalAugmented || EnzymeExternalDerivativeAttributes) &&
-      !omp && !forceAnonymousTape && hasExternalDerivative(todiff)) {
+  // A separately compiled derivative takes every constant argument as a root
+  // of constant origin, so it serves only a call that passes only such.
+  if ((EnzymeExternalAugmented || EnzymeExternalDerivativeAttributes) && !omp &&
+      !forceAnonymousTape && hasExternalDerivative(todiff) &&
+      tup.constantOriginArgs.empty()) {
     SmallVector<CDIFFE_TYPE, 4> cargs;
     for (auto v : constant_args)
       cargs.push_back((CDIFFE_TYPE)v);
@@ -5108,8 +5161,8 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
           shadowReturnUsed, oldTypeInfo_, subsequent_calls_may_write,
           _overwritten_args, nowrite_shadows, forceAnonymousTape,
           runtimeActivity, strongZero, width, AtomicAdd, omp,
-          /*callerProvidesStorage*/ false, subsequent_write_tags,
-          disjointViews);
+          /*callerProvidesStorage*/ false, subsequent_write_tags, disjointViews,
+          constantOriginArgs);
 
       FunctionType *FTy =
           FunctionType::get(aug.fn->getReturnType(), dupargs,
@@ -5484,6 +5537,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
                    _overwritten_argsPP, DerivativeMode::ReverseModePrimal, omp,
                    gutils);
   CA.disjointViews = disjointViews;
+  CA.constantOriginArgs = tup.constantOriginArgs;
   const CallOverwriteMap overwritten_args_map =
       CA.compute_overwritten_args_for_callsites();
   gutils->overwritten_args_map_ptr = &overwritten_args_map;
@@ -6867,6 +6921,9 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
   FnTypeInfo oldTypeInfo =
       preventTypeAnalysisLoops(prevkey.typeInfo, prevkey.todiff);
   auto key = prevkey.replaceTypeInfo(oldTypeInfo);
+  key.constantOriginArgs =
+      constantOriginArgsKey(key.todiff, key.constant_args,
+                            key.constantOriginArgs, key.runtimeActivity);
   if (augmenteddata && augmenteddata->usesCallerTapeArena)
     key.callerStorageLayout = augmenteddata;
 
@@ -6892,10 +6949,10 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
     // The reverse pass of a separately compiled augmented forward pass can
     // only come from where that one came from.
     bool externalAugmented = augmenteddata && augmenteddata->external;
-    bool mayAsk = !prevFunction && !omp && !key.forceAnonymousTape &&
-                  hasExternalDerivative(key.todiff) &&
-                  (key.mode == DerivativeMode::ReverseModeCombined ||
-                   externalAugmented);
+    bool mayAsk =
+        !prevFunction && !omp && !key.forceAnonymousTape &&
+        hasExternalDerivative(key.todiff) && key.constantOriginArgs.empty() &&
+        (key.mode == DerivativeMode::ReverseModeCombined || externalAugmented);
     Function *provided = nullptr;
     if (EnzymeExternalGradient && (mayAsk || externalAugmented)) {
       SmallVector<CDIFFE_TYPE, 4> cargs;
@@ -7006,7 +7063,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
           key.subsequent_calls_may_write, key.overwritten_args, nowrite_shadows,
           /*forceAnonymousTape*/ false, key.runtimeActivity, key.strongZero,
           key.width, key.AtomicAdd, omp, /*callerProvidesStorage*/ false,
-          key.subsequent_write_tags, key.disjointViews);
+          key.subsequent_write_tags, key.disjointViews, key.constantOriginArgs);
 
       SmallVector<Value *, 4> fwdargs;
       for (auto &a : NewF->args())
@@ -7711,6 +7768,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
                    key.subsequent_calls_may_write, key.subsequent_write_tags,
                    _overwritten_argsPP, key.mode, omp, gutils);
   CA.disjointViews = key.disjointViews;
+  CA.constantOriginArgs = key.constantOriginArgs;
   const CallOverwriteMap overwritten_args_map =
       augmenteddata ? augmenteddata->overwritten_args_map
                     : CA.compute_overwritten_args_for_callsites();
