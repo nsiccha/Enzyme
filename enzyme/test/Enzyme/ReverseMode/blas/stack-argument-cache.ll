@@ -140,6 +140,14 @@ exit:
 ; CHECK: call void @cblas_dgemv(i32 102, i32 112, {{.*}}ptr %[[CACHE]],
 ; CHECK: ret void
 
+; MCJIT also resolves the general scaling branch of the vector helper.
+; With beta zero that branch must never run.
+declare void @llvm.trap()
+define void @cblas_dscal(i32 %n, double %alpha, ptr %x, i32 %incx) noinline {
+  call void @llvm.trap()
+  unreachable
+}
+
 ; A small reference BLAS implementation keeps this test executable without an
 ; external BLAS library. These requests only use a 2 by 2 column-major matrix.
 define void @cblas_dgemv(i32 %layout, i32 %trans, i32 %m, i32 %n, double %alpha, ptr %a, i32 %lda, ptr %x, i32 %incx, double %beta, ptr %y, i32 %incy) noinline {

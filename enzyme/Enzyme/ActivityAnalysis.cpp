@@ -329,7 +329,19 @@ static const StringSet<> KnownInactiveFunctions = {
     "time",
     "strcmp",
     "memcmp",
+    "bcmp",
     "memchr",
+    "memrchr",
+    "strcmp",
+    "strncmp",
+    "strcoll",
+    "strcasecmp",
+    "strncasecmp",
+    "strspn",
+    "strcspn",
+    "strlen",
+    "strnlen",
+    "wcslen",
     "gettimeofday",
     "stat",
     "mkdir",
@@ -808,7 +820,8 @@ bool ActivityAnalyzer::isFunctionArgumentConstant(CallInst *CI, Value *val) {
 
   // Only the 0-th arg impacts activity
   if (Name == "jl_genericmemory_copy_slice" ||
-      Name == "ijl_genericmemory_copy_slice")
+      Name == "ijl_genericmemory_copy_slice" ||
+      Name == "jl_get_nth_field_checked" || Name == "ijl_get_nth_field_checked")
     return val != CI->getArgOperand(0);
 
   // Allocations, deallocations, and c++ guards don't impact the activity
@@ -888,7 +901,8 @@ bool ActivityAnalyzer::isFunctionArgumentConstant(CallInst *CI, Value *val) {
 /// that could impact the activity of the call instruction
 static inline void propagateArgumentInformation(
     TargetLibraryInfo &TLI, CallInst &CI,
-    llvm::function_ref<bool(Value *)> propagateFromOperand) {
+    llvm::function_ref<bool(Value *)> propagateFromOperand,
+    bool onlyReadableArgs = false) {
   if (isInactiveCall(CI))
     return;
 
@@ -913,7 +927,9 @@ static inline void propagateArgumentInformation(
 
   // Only the 0-th arg impacts activity
   if (Name == "jl_genericmemory_copy_slice" ||
-      Name == "ijl_genericmemory_copy_slice") {
+      Name == "ijl_genericmemory_copy_slice" ||
+      Name == "jl_get_nth_field_checked" ||
+      Name == "ijl_get_nth_field_checked") {
     propagateFromOperand(CI.getArgOperand(0));
     return;
   }
@@ -942,11 +958,22 @@ static inline void propagateArgumentInformation(
 
     if (F->getIntrinsicID() == Intrinsic::memcpy ||
         F->getIntrinsicID() == Intrinsic::memmove) {
-      propagateFromOperand(CI.getOperand(0));
+      if (!onlyReadableArgs)
+        propagateFromOperand(CI.getOperand(0));
       propagateFromOperand(CI.getOperand(1));
       return;
     }
+  } else if (onlyReadableArgs) {
+    // Indirect calls and inline assembly: the called operand itself (e.g., an
+    // active function pointer or InlineAsm) may produce active writes even
+    // when all data arguments are out-parameters.
+    if (propagateFromOperand(CI.getCalledOperand()))
+      return;
   }
+
+  // MPI routines can write active data received from another rank into a
+  // writeonly buffer, so do not skip out-parameters for MPI calls.
+  bool skipOutParams = onlyReadableArgs && canonicalizeMPIName(Name).empty();
 
   // For other calls, check all operands of the instruction
   // as conservatively they may impact the activity of the call
@@ -956,6 +983,12 @@ static inline void propagateArgumentInformation(
     if (CI.getAttributes().hasParamAttr(i, "enzyme_inactive") ||
         (F && F->getCallingConv() == CI.getCallingConv() &&
          F->getAttributes().hasParamAttr(i, "enzyme_inactive"))) {
+      i++;
+      continue;
+    }
+
+    if (skipOutParams && a->getType()->isPointerTy() && isNoCapture(&CI, i) &&
+        (isWriteOnly(&CI, i) || isReturnLikeParam(CI, i))) {
       i++;
       continue;
     }
@@ -988,6 +1021,23 @@ static bool isAllIntegralMemory(TypeResults const &TR, Value *Pointer,
       return false;
   }
   return SeenInteger;
+}
+
+static bool isForcedActiveCallAttr(const CallInst *CI) {
+  if (CI->hasFnAttr("enzyme_active") || CI->hasFnAttr("enzyme_active_inst"))
+    return true;
+  if (auto Called = getFunctionFromCall(CI))
+    return Called->hasFnAttribute("enzyme_active") ||
+           Called->hasFnAttribute("enzyme_active_inst");
+  return false;
+}
+
+static bool isForcedActiveInstruction(const Instruction *I) {
+  if (hasMetadata(I, "enzyme_active") || hasMetadata(I, "enzyme_active_inst"))
+    return true;
+  if (auto CI = dyn_cast<CallInst>(I))
+    return isForcedActiveCallAttr(CI);
+  return false;
 }
 
 /// Return whether this instruction is known not to propagate adjoints
@@ -1049,22 +1099,11 @@ bool ActivityAnalyzer::isConstantInstruction(TypeResults const &TR,
   }
 
   if (auto CI = dyn_cast<CallInst>(I)) {
-    if (CI->hasFnAttr("enzyme_active") || CI->hasFnAttr("enzyme_active_inst")) {
+    if (isForcedActiveCallAttr(CI)) {
       if (EnzymePrintActivity)
         llvm::errs() << "forced active " << *I << "\n";
       ActiveInstructions.insert(I);
       return false;
-    }
-    auto called = getFunctionFromCall(CI);
-
-    if (called) {
-      if (called->hasFnAttribute("enzyme_active") ||
-          called->hasFnAttribute("enzyme_active_inst")) {
-        if (EnzymePrintActivity)
-          llvm::errs() << "forced active " << *I << "\n";
-        ActiveInstructions.insert(I);
-        return false;
-      }
     }
     if (isInactiveCallInst(*CI, TLI)) {
       if (EnzymePrintActivity)
@@ -1319,7 +1358,18 @@ bool ActivityAnalyzer::isConstantInstruction(TypeResults const &TR,
   return false;
 }
 
-bool isValuePotentiallyUsedAsPointer(llvm::Value *val) {
+static inline bool isJuliaNthFieldLoad(const llvm::Value *V) {
+  auto *CI = dyn_cast<CallInst>(V);
+  if (!CI || CI->arg_size() < 1)
+    return false;
+  StringRef Name = getFuncNameFromCall(CI);
+  return Name == "jl_get_nth_field_checked" ||
+         Name == "ijl_get_nth_field_checked";
+}
+
+static bool isValuePotentiallyUsedAsPointer(
+    llvm::Value *val,
+    const llvm::SmallPtrSetImpl<llvm::BasicBlock *> &notForAnalysis) {
   std::deque<llvm::Value *> todo = {val};
   SmallPtrSet<Value *, 3> seen;
   while (todo.size()) {
@@ -1329,13 +1379,18 @@ bool isValuePotentiallyUsedAsPointer(llvm::Value *val) {
       continue;
     seen.insert(cur);
     for (auto u : cur->users()) {
-      if (isa<ReturnInst>(u))
+      auto *UI = dyn_cast<Instruction>(u);
+      if (!UI)
         return true;
-      if (!cast<Instruction>(u)->mayReadOrWriteMemory()) {
-        todo.push_back(u);
+      if (notForAnalysis.count(UI->getParent()))
+        continue;
+      if (isa<ReturnInst>(UI))
+        return true;
+      if (!UI->mayReadOrWriteMemory()) {
+        todo.push_back(UI);
         continue;
       }
-      if (auto *CompareExchange = dyn_cast<AtomicCmpXchgInst>(u)) {
+      if (auto *CompareExchange = dyn_cast<AtomicCmpXchgInst>(UI)) {
         if (CompareExchange->getPointerOperand() != cur &&
             CompareExchange->getNewValOperand() != cur)
           continue;
@@ -1904,7 +1959,8 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
   if (containsPointer && Val->getType()->isFPOrFPVectorTy())
     containsPointer = false;
 
-  if (containsPointer && !isValuePotentiallyUsedAsPointer(Val)) {
+  if (containsPointer &&
+      !isValuePotentiallyUsedAsPointer(Val, notForAnalysis)) {
     containsPointer = false;
     if (auto Arg = dyn_cast<Argument>(Val)) {
       assert(Arg->hasByValAttr());
@@ -1924,8 +1980,8 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
 
     if (auto LI = dyn_cast<LoadInst>(TmpOrig))
       return isConstantValue(TR, LI->getPointerOperand());
-    if (isNVLoad(TmpOrig)) {
-      return isConstantValue(TR, cast<Instruction>(TmpOrig)->getOperand(0));
+    if (isNVLoad(TmpOrig) || isJuliaNthFieldLoad(TmpOrig)) {
+      return isConstantValue(TR, cast<CallInst>(TmpOrig)->getArgOperand(0));
     }
 
     if (TmpOrig == Val)
@@ -2018,24 +2074,25 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
                 TmpOrig);
           }
         }
-      } else if (isNVLoad(TmpOrig)) {
-        auto II = cast<IntrinsicInst>(TmpOrig);
+      } else if (isNVLoad(TmpOrig) || isJuliaNthFieldLoad(TmpOrig)) {
+        auto II = cast<CallInst>(TmpOrig);
         if (directions == UP) {
-          if (isConstantValue(TR, II->getOperand(0))) {
+          if (isConstantValue(TR, II->getArgOperand(0))) {
             InsertConstantValue(TR, Val);
             return true;
           }
         } else {
-          if (UpHypothesis->isConstantValue(TR, II->getOperand(0))) {
+          if (UpHypothesis->isConstantValue(TR, II->getArgOperand(0))) {
             InsertConstantValue(TR, Val);
             insertConstantsFrom(TR, *UpHypothesis);
             return true;
           }
         }
         if (EnzymeEnableRecursiveHypotheses) {
-          ReEvaluateValueIfInactiveValue[II->getOperand(0)].insert(Val);
+          ReEvaluateValueIfInactiveValue[II->getArgOperand(0)].insert(Val);
           if (TmpOrig != Val) {
-            ReEvaluateValueIfInactiveValue[II->getOperand(0)].insert(TmpOrig);
+            ReEvaluateValueIfInactiveValue[II->getArgOperand(0)].insert(
+                TmpOrig);
           }
         }
       } else if (auto RMW = dyn_cast<AtomicRMWInst>(TmpOrig)) {
@@ -2216,6 +2273,7 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
                 std::shared_ptr<ActivityAnalyzer>(
                     new ActivityAnalyzer(*this, directions));
             Hypothesis->ActiveValues.insert(Val);
+            Hypothesis->AssumedActiveValues.insert(Val);
             Instruction *LoadReval = nullptr;
             Value *ValReval = nullptr;
             if (Hypothesis->isValueInactiveFromUsers(TR, TmpOrig,
@@ -2337,6 +2395,7 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
               std::shared_ptr<ActivityAnalyzer>(
                   new ActivityAnalyzer(*this, directions));
           Hypothesis->ActiveValues.insert(Val);
+          Hypothesis->AssumedActiveValues.insert(Val);
           Instruction *LoadReval = nullptr;
           Value *ValLoadReval = nullptr;
           if (Hypothesis->isValueInactiveFromUsers(TR, TmpOrig,
@@ -2415,6 +2474,7 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
     Instruction *potentiallyActiveStore = nullptr;
     Instruction *potentialStore = nullptr;
     Instruction *potentiallyActiveLoad = nullptr;
+    Instruction *loadedPtrActiveReturn = nullptr;
 
     // Assume the value (not instruction) is itself active
     // In spite of that can we show that there are either no active stores
@@ -2422,6 +2482,7 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
     auto Hypothesis = std::unique_ptr<ActivityAnalyzer>(
         new ActivityAnalyzer(*this, directions));
     Hypothesis->ActiveValues.insert(Val);
+    Hypothesis->AssumedActiveValues.insert(Val);
     if (auto VI = dyn_cast<Instruction>(Val)) {
       if (UpHypothesis->isInstructionInactiveFromOrigin(TR, VI, true)) {
         Hypothesis->DeducingPointers.insert(Val);
@@ -2540,8 +2601,8 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
           isRefSet(AARes)) {
         if (EnzymePrintActivity)
           llvm::errs() << "potential active load: " << *I << "\n";
-        if (isa<LoadInst>(I) || isNVLoad(I) || isa<AtomicRMWInst>(I) ||
-            isa<AtomicCmpXchgInst>(I)) {
+        if (isa<LoadInst>(I) || isNVLoad(I) || isJuliaNthFieldLoad(I) ||
+            isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I)) {
           // If the ref'ing value is a load check if the loaded value is
           // active
           if (!Hypothesis->isConstantValue(TR, I)) {
@@ -2555,6 +2616,19 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
                   if (TR.anyPointer(V)) {
                     for (auto UU : V->users()) {
                       auto U = cast<Instruction>(UU);
+                      if (notForAnalysis.count(U->getParent()))
+                        continue;
+                      if (isa<ReturnInst>(U)) {
+                        if (ActiveReturns != DIFFE_TYPE::CONSTANT) {
+                          if (EnzymePrintActivity)
+                            llvm::errs() << "potential active return via "
+                                            "pointer in load: "
+                                         << *I << " of " << *Val << " via "
+                                         << *U << '\n';
+                          loadedPtrActiveReturn = U;
+                        }
+                        continue;
+                      }
                       if (U->mayWriteToMemory()) {
                         if (!Hypothesis->isConstantInstruction(TR, U)) {
                           if (EnzymePrintActivity)
@@ -2653,6 +2727,30 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
             potentiallyActiveStore = MTI;
         } else if (isa<MemSetInst>(I)) {
           potentialStore = I;
+        } else if (auto CI = dyn_cast<CallInst>(I)) {
+          // A call can only store an active value into Val if it has an active
+          // readable input (or is forced active). Ignoring nocapture writeonly
+          // / return-like out-parameters breaks self-referential cycles when
+          // Val itself is passed as an out-parameter.
+          bool cop = false;
+          if (!Hypothesis->ConstantInstructions.count(CI)) {
+            Value *activeArg = nullptr;
+            if (isForcedActiveInstruction(CI) ||
+                !Hypothesis->isCallInactiveFromInputs(
+                    TR, CI, /*OnlyReadableArgs=*/true, &activeArg)) {
+              cop = !Hypothesis->isConstantInstruction(TR, CI);
+              if (cop && activeArg && activeArg != Val &&
+                  EnzymeEnableRecursiveHypotheses)
+                ReEvaluateValueIfInactiveValue[activeArg].insert(Val);
+            }
+          }
+          if (EnzymePrintActivity)
+            llvm::errs() << " -- call store potential activity: " << (int)cop
+                         << " - " << *CI << " of "
+                         << " Val=" << *Val << "\n";
+          potentialStore = CI;
+          if (cop)
+            potentiallyActiveStore = CI;
         } else {
           // Otherwise fallback and check if the instruction is active
           // TODO: note that this can be optimized (especially for function
@@ -2718,12 +2816,19 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
         llvm::errs() << potentialStore;
       llvm::errs() << "\n";
     }
+    if (Hypothesis->ConstantValues.count(Val)) {
+      InsertConstantValue(TR, Val);
+      insertConstantsFrom(TR, *Hypothesis);
+      return true;
+    }
     if (potentiallyActiveLoad && potentiallyActiveStore) {
       if (EnzymeEnableRecursiveHypotheses) {
         ReEvaluateValueIfInactiveInst[potentiallyActiveLoad].insert(Val);
         ReEvaluateValueIfInactiveInst[potentiallyActiveStore].insert(Val);
       }
       insertAllFrom(TR, *Hypothesis, Val, TmpOrig);
+      if (ConstantValues.count(Val))
+        return true;
       if (TmpOrig != Val && EnzymeEnableRecursiveHypotheses) {
         ReEvaluateValueIfInactiveValue[TmpOrig].insert(Val);
         ReEvaluateValueIfInactiveInst[potentiallyActiveLoad].insert(TmpOrig);
@@ -2819,6 +2924,12 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
       // investigate more]
       ActiveMemory |= ActiveDown;
 
+      // Similarly, if a pointer loaded from this memory is returned in an
+      // active return and this memory may be written (e.g., by an out-parameter
+      // call allocating the returned pointer), keep this memory active so the
+      // writer creates a shadow pointer instead of returning a constant one.
+      ActiveMemory |= (loadedPtrActiveReturn && potentialStore);
+
       // If we go to an active return and only load it, however, that doesn't
       // transfer derivatives and we can say this memory is inactive
 
@@ -2826,14 +2937,17 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
         llvm::errs() << " @@MEMSEARCH" << (int)directions << ">" << *Val
                      << " potentiallyActiveLoad=" << potentiallyActiveLoad
                      << " potentialStore=" << potentialStore
+                     << " loadedPtrActiveReturn=" << loadedPtrActiveReturn
                      << " ActiveUp=" << ActiveUp << " ActiveDown=" << ActiveDown
-                     << " ActiveMemory=" << ActiveMemory << "\n";
+                     << " ActiveMemory=" << ActiveMemory << '\n';
 
       if (ActiveMemory) {
         ActiveValues.insert(Val);
         assert(Hypothesis->directions == directions);
         assert(Hypothesis->ActiveValues.count(Val));
         insertAllFrom(TR, *Hypothesis, Val, TmpOrig);
+        if (ConstantValues.count(Val))
+          return true;
         if (TmpOrig != Val && EnzymeEnableRecursiveHypotheses)
           ReEvaluateValueIfInactiveValue[TmpOrig].insert(Val);
         return false;
@@ -2995,6 +3109,50 @@ bool ActivityAnalyzer::isLocalMemoryInactiveForCall(TypeResults const &TR,
     }
   }
   return true;
+}
+
+bool ActivityAnalyzer::isCallInactiveFromInputs(TypeResults const &TR,
+                                                CallInst *CI,
+                                                bool OnlyReadableArgs,
+                                                Value **ActiveArg) {
+  bool SeenUse = false;
+  bool inactiveCallee =
+      !getFunctionFromCall(CI) && isConstantValue(TR, CI->getCalledOperand());
+
+  propagateArgumentInformation(
+      TLI, *CI,
+      [&](Value *A) {
+        if (!isConstantValue(TR, A) &&
+            !(inactiveCallee && isLocalMemoryInactiveForCall(TR, A, CI))) {
+          SeenUse = true;
+          if (ActiveArg)
+            *ActiveArg = A;
+          if (EnzymePrintActivity)
+            llvm::errs() << "nonconstant(" << (int)directions << ")  up-call "
+                         << *CI << " op " << *A << "\n";
+          return true;
+        }
+        return false;
+      },
+      OnlyReadableArgs);
+  if (!SeenUse && EnzymeGlobalActivity) {
+    if (!CI->onlyAccessesArgMemory() && !CI->doesNotAccessMemory()) {
+      StringRef FuncName = getFuncNameFromCall(CI);
+      bool LegalUse =
+          !FuncName.empty() &&
+          (isMemFreeLibMFunction(FuncName) ||
+           isDebugFunction(CI->getCalledFunction()) ||
+           isCertainPrint(FuncName) || isAllocationFunction(FuncName, TLI) ||
+           isDeallocationFunction(FuncName, TLI));
+      if (!LegalUse) {
+        if (EnzymePrintActivity)
+          llvm::errs() << "nonconstant(" << (int)directions << ")  up-global "
+                       << *CI << "\n";
+        SeenUse = true;
+      }
+    }
+  }
+  return !SeenUse;
 }
 
 /// Is the instruction guaranteed to be inactive because of its operands
@@ -3197,52 +3355,13 @@ bool ActivityAnalyzer::isInstructionInactiveFromOrigin(TypeResults const &TR,
     }
     return false;
   } else if (auto ci = dyn_cast<CallInst>(inst)) {
-    bool seenuse = false;
-    bool inactiveCallee =
-        !getFunctionFromCall(ci) && isConstantValue(TR, ci->getCalledOperand());
-
-    propagateArgumentInformation(TLI, *ci, [&](Value *a) {
-      if (!isConstantValue(TR, a) &&
-          !(inactiveCallee && isLocalMemoryInactiveForCall(TR, a, ci))) {
-        seenuse = true;
-        if (EnzymePrintActivity)
-          llvm::errs() << "nonconstant(" << (int)directions << ")  up-call "
-                       << *inst << " op " << *a << "\n";
-        return true;
-      }
-      return false;
-    });
-    if (EnzymeGlobalActivity) {
-      if (!ci->onlyAccessesArgMemory() && !ci->doesNotAccessMemory()) {
-        bool legalUse = false;
-
-        StringRef funcName = getFuncNameFromCall(ci);
-
-        if (funcName == "") {
-        } else if (isMemFreeLibMFunction(funcName) ||
-                   isDebugFunction(ci->getCalledFunction()) ||
-                   isCertainPrint(funcName) ||
-                   isAllocationFunction(funcName, TLI) ||
-                   isDeallocationFunction(funcName, TLI)) {
-          legalUse = true;
-        }
-
-        if (!legalUse) {
-          if (EnzymePrintActivity)
-            llvm::errs() << "nonconstant(" << (int)directions << ")  up-global "
-                         << *inst << "\n";
-          seenuse = true;
-        }
-      }
-    }
-
-    if (!seenuse) {
+    if (isCallInactiveFromInputs(TR, ci)) {
       if (EnzymePrintActivity)
         llvm::errs() << "constant(" << (int)directions << ")  up-call:" << *inst
                      << "\n";
       return true;
     }
-    return !seenuse;
+    return false;
   } else if (auto si = dyn_cast<SelectInst>(inst)) {
 
     if (isConstantValue(TR, si->getTrueValue()) &&
@@ -3339,12 +3458,12 @@ bool ActivityAnalyzer::isValueInactiveFromUsers(TypeResults const &TR,
              .second)
       continue;
 
-    if (auto LI = dyn_cast<LoadInst>(a)) {
+    if (isa<LoadInst>(a) || isJuliaNthFieldLoad(a)) {
       if (UA == UseActivity::OnlyStores)
         continue;
       if (UA == UseActivity::OnlyNonPointerStores ||
           UA == UseActivity::AllStores) {
-        if (!TR.anyPointer(LI))
+        if (!TR.anyPointer(a))
           continue;
       }
     }
@@ -3917,7 +4036,8 @@ bool ActivityAnalyzer::isValueInactiveFromUsers(TypeResults const &TR,
         if (UA == UseActivity::OnlyLoads || UA == UseActivity::OnlyStores ||
             UA == UseActivity::OnlyNonPointerStores) {
           if (!isPointerArithmeticInst(I) &&
-              !(UA == UseActivity::OnlyNonPointerStores && isa<LoadInst>(I)))
+              !(UA == UseActivity::OnlyNonPointerStores &&
+                (isa<LoadInst>(I) || isJuliaNthFieldLoad(I))))
             NU = UseActivity::None;
         }
 
@@ -3928,7 +4048,8 @@ bool ActivityAnalyzer::isValueInactiveFromUsers(TypeResults const &TR,
         pushUsers(I, NU);
         continue;
       }
-      if (!I->mayWriteToMemory() || isa<LoadInst>(I)) {
+      if (!I->mayWriteToMemory() || isa<LoadInst>(I) ||
+          isJuliaNthFieldLoad(I)) {
         if (TR.query(I)[{-1}].isIntegral()) {
           continue;
         }
@@ -3996,7 +4117,7 @@ bool ActivityAnalyzer::isValueActivelyStoredOrReturned(TypeResults const &TR,
       continue;
     }
     // Loading a value prevents its pointer from being captured
-    if (isa<LoadInst>(a)) {
+    if (isa<LoadInst>(a) || isJuliaNthFieldLoad(a)) {
       continue;
     }
 
@@ -4264,6 +4385,10 @@ void ActivityAnalyzer::InsertConstantInstruction(TypeResults const &TR,
     return;
   auto set = ReEvaluateValueIfInactiveInst.take(found);
   for (auto toeval : set) {
+    if (AssumedActiveValues.count(toeval)) {
+      ReEvaluateValueIfInactiveInst[I].insert(toeval);
+      continue;
+    }
     if (!ActiveValues.count(toeval) ||
         !ReEvaluateValueIfInactiveInst.markEvaluated(I, toeval,
                                                      InactiveFactsVersion))
@@ -4294,6 +4419,10 @@ void ActivityAnalyzer::InsertConstantValue(TypeResults const &TR,
     if (found != ReEvaluateValueIfInactiveValue.end()) {
       auto set = ReEvaluateValueIfInactiveValue.take(found);
       for (auto toeval : set) {
+        if (AssumedActiveValues.count(toeval)) {
+          ReEvaluateValueIfInactiveValue[V].insert(toeval);
+          continue;
+        }
         if (!ActiveValues.count(toeval) ||
             !ReEvaluateValueIfInactiveValue.markEvaluated(V, toeval,
                                                           InactiveFactsVersion))
