@@ -48,6 +48,7 @@
 #include "LibraryFuncs.h"
 #include "TraceUtils.h"
 #include "TypeAnalysis/TBAA.h"
+#include "VTableShadows.h"
 
 #define DEBUG_TYPE "enzyme"
 
@@ -8385,6 +8386,102 @@ public:
                                   const std::vector<bool> &overwritten_args,
                                   llvm::CallInst *const newCall);
 
+  /// Store the vtable pointers of the objects that an inactive call constructs
+  /// into their shadows, which the call itself does not write
+  /// (VTableShadows.h).
+  void shadowVTablesOfInactiveCall(llvm::CallInst &call,
+                                   llvm::CallInst *newCall) {
+    using namespace llvm;
+    // The reverse pass of a split derivative has the shadow of its forward
+    // pass.
+    if (Mode != DerivativeMode::ReverseModePrimal &&
+        Mode != DerivativeMode::ReverseModeCombined &&
+        Mode != DerivativeMode::ForwardMode &&
+        Mode != DerivativeMode::ForwardModeError)
+      return;
+    bool Forward = Mode == DerivativeMode::ForwardMode ||
+                   Mode == DerivativeMode::ForwardModeError;
+
+    for (unsigned i = 0; i < call.arg_size(); i++) {
+      Value *object = call.getArgOperand(i);
+      auto PT = dyn_cast<PointerType>(object->getType());
+      if (!PT || PT->getAddressSpace() != 0 || isa<Constant>(object) ||
+          gutils->isConstantValue(object))
+        continue;
+      // Skip a shadow that this pass does not have or must not write.
+      Value *base = getBaseObject(object);
+      if (!Forward) {
+        auto found = gutils->backwardsOnlyShadows.find(base);
+        if (found != gutils->backwardsOnlyShadows.end() &&
+            !found->second.primalInitialize)
+          continue;
+      }
+      if (auto arg = dyn_cast<Argument>(base))
+        if (arg->getArgNo() < gutils->nowrite_shadows.size() &&
+            gutils->nowrite_shadows[arg->getArgNo()])
+          continue;
+
+      if (i == 0) {
+        IRBuilder<> B(newCall);
+        ShadowFunctionOptions options{RequestContext(&call, &B),
+                                      gutils->Logic,
+                                      gutils->TLI,
+                                      gutils->TA,
+                                      Mode,
+                                      gutils->runtimeActivity,
+                                      gutils->strongZero,
+                                      gutils->getWidth(),
+                                      gutils->AtomicAdd};
+        auto pointers = getStdShadowVTablePointers(call, options);
+        if (!pointers.empty()) {
+          // The shadow may be the object itself, if that is inactive at run
+          // time. The constructor then overwrites these pointers.
+          applyChainRule(
+              B,
+              [&](Value *shadow) {
+                for (auto &pointer : pointers)
+                  B.CreateStore(pointer.AddressPoint,
+                                B.CreateConstInBoundsGEP1_64(
+                                    B.getInt8Ty(), shadow, pointer.Offset));
+              },
+              gutils->invertPointerM(object, B));
+          return;
+        }
+      }
+
+      auto pointers = getStoredVTablePointers(call, i, gutils->TLI);
+      if (pointers.empty())
+        continue;
+      // Find out which class the call constructed from the object itself.
+      IRBuilder<> B(newCall->getNextNode());
+      Value *primal = gutils->getNewFromOriginal(object);
+      Value *vtable = B.CreateLoad(PT, primal, "vtable");
+      Value *shadow = gutils->invertPointerM(object, B);
+      Value *shadowVTable = applyChainRule(
+          PT, B,
+          [&](Value *shadow) -> Value * { return B.CreateLoad(PT, shadow); },
+          shadow);
+      for (Constant *pointer : pointers) {
+        Value *same = B.CreateICmpEQ(vtable, pointer);
+        shadowVTable = applyChainRule(
+            PT, B,
+            [&](Value *derivative, Value *otherwise) {
+              return B.CreateSelect(same, derivative, otherwise);
+            },
+            gutils->invertPointerM(pointer, B), shadowVTable);
+      }
+      applyChainRule(
+          B,
+          [&](Value *shadow, Value *shadowVTable) {
+            // An object that is inactive at run time is its own shadow.
+            B.CreateStore(B.CreateSelect(B.CreateICmpEQ(shadow, primal), vtable,
+                                         shadowVTable),
+                          shadow);
+          },
+          shadow, shadowVTable);
+    }
+  }
+
   // Return
   void visitCallInst(llvm::CallInst &call) {
     using namespace llvm;
@@ -8701,6 +8798,7 @@ public:
       }
     }
     if (useConstantFallback) {
+      shadowVTablesOfInactiveCall(call, newCall);
       if (!gutils->isConstantValue(&call)) {
         auto found = gutils->invertedPointers.find(&call);
         if (found != gutils->invertedPointers.end()) {

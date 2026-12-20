@@ -245,6 +245,7 @@ cc_library(
         "Enzyme/TraceInterface.cpp",
         "Enzyme/TraceUtils.cpp",
         "Enzyme/Utils.cpp",
+        "Enzyme/VTableShadows.cpp",
     ],
     hdrs = glob([
         "Enzyme/*.h",
@@ -304,6 +305,7 @@ cc_library(
             "Enzyme/InstructionBatcher.cpp",
             "Enzyme/TraceGenerator.cpp",
             "Enzyme/TraceUtils.cpp",
+            "Enzyme/VTableShadows.cpp",
             "Enzyme/TraceInterface.cpp",
             "Enzyme/CallDerivatives.cpp",
         ],

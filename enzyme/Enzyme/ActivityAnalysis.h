@@ -69,6 +69,9 @@ class PreProcessCache;
 // argument of the Comm* they allocate into.
 extern const llvm::StringMap<size_t> MPIInactiveCommAllocators;
 
+/// Return whether the call is always inactive by definition.
+bool isInactiveCall(llvm::CallBase &CI);
+
 /// Helper class to analyze the differential activity
 class ActivityAnalyzer {
   PreProcessCache &PPC;

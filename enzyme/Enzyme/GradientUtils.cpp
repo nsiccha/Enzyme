@@ -36,6 +36,7 @@
 #include "MustExitScalarEvolution.h"
 #include "PoolAllocations.h"
 #include "Utils.h"
+#include "VTableShadows.h"
 
 #include "DifferentialUseAnalysis.h"
 #include "FunctionUtils.h"
@@ -6157,6 +6158,11 @@ Constant *GradientUtils::GetOrCreateShadowConstant(
       assert(0 && "shared memory not handled in meta global");
     }
 
+    if (auto shadow = getStdExceptionShadowVTable(
+            *arg, {context, Logic, TLI, TA, mode, runtimeActivity, strongZero,
+                   width, AtomicAdd}))
+      return shadow;
+
     // Create global variable locally if not externally visible
     if (arg->isConstant() || arg->hasInternalLinkage() ||
         arg->hasPrivateLinkage() ||
@@ -7479,6 +7485,15 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
               (const Value *)oval, InvertedPointerVH(this, shadow)));
           return shadow;
         }
+      }
+
+      if (auto shadow = getStdExceptionShadowVTable(
+              *arg, {RequestContext(nullptr, &BuilderM), Logic, TLI, TA, mode,
+                     runtimeActivity, strongZero, width, AtomicAdd})) {
+        if (width == 1)
+          return shadow;
+        return ConstantArray::get(ArrayType::get(shadow->getType(), width),
+                                  SmallVector<Constant *, 2>(width, shadow));
       }
 
       // Create global variable locally if not externally visible
