@@ -85,6 +85,7 @@
 #include "llvm/Support/TimeProfiler.h"
 
 #include "llvm/ADT/SCCIterator.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringSet.h"
 
 #include "DiffeGradientUtils.h"
@@ -6722,9 +6723,14 @@ void createInvertedTerminator(DiffeGradientUtils *gutils,
     }
   }
 
+  // A switch can have several edges from the same predecessor. LLVM requires
+  // the same incoming value on those edges, and replacePHIs has one condition
+  // per block. Add the adjoint once for that condition.
+  SmallSetVector<BasicBlock *, 4> phiPreds;
+  if (!phis.empty())
+    phiPreds.insert(pred_begin(oBB), pred_end(oBB));
   for (auto &&[orig, prediff, PNfloatType] : phis) {
-
-    for (BasicBlock *opred : predecessors(oBB)) {
+    for (BasicBlock *opred : phiPreds) {
       auto oval = orig->getIncomingValueForBlock(opred);
       if (gutils->isConstantValue(oval)) {
         continue;
