@@ -8958,16 +8958,23 @@ const TypeTree &TypeResults::query(Value *val) const {
   return analyzer->getAnalysis(val);
 }
 
+// A tape can have thousands of entries. Read-only queries can borrow its
+// analyzed tree. Only an explicit type on the instruction needs local storage.
+static std::optional<TypeTree> readTrueType(const TypeResults &TR, Value *Val) {
+  auto *I = dyn_cast<Instruction>(Val);
+  if (!I)
+    return std::nullopt;
+  auto *MD = hasMetadata(I, "enzyme_truetype");
+  if (!MD || !Val->getType()->isSized())
+    return std::nullopt;
+  const auto &DL = TR.getFunction()->getParent()->getDataLayout();
+  size_t Size = (DL.getTypeSizeInBits(Val->getType()) + 7) / 8;
+  return TypeTree::fromTrueTypeMD(MD, Size, DL);
+}
+
 TypeTree TypeResults::queryOrTrueType(Value *val) const {
-  if (auto *I = dyn_cast<Instruction>(val)) {
-    if (auto MD = hasMetadata(I, "enzyme_truetype")) {
-      if (val->getType()->isSized()) {
-        auto &DL = analyzer->fntypeinfo.Function->getParent()->getDataLayout();
-        size_t size = (DL.getTypeSizeInBits(val->getType()) + 7) / 8;
-        return TypeTree::fromTrueTypeMD(MD, size, DL);
-      }
-    }
-  }
+  if (auto MetadataType = readTrueType(*this, val))
+    return std::move(*MetadataType);
   return query(val);
 }
 
@@ -8994,7 +9001,8 @@ size_t skippedBytes(SmallSet<size_t, 8> &offs, Type *T, const DataLayout &DL,
 bool TypeResults::allFloat(Value *val) const {
   assert(val);
   assert(val->getType());
-  auto q = queryOrTrueType(val);
+  auto MetadataType = readTrueType(*this, val);
+  const TypeTree &q = MetadataType ? *MetadataType : query(val);
   auto dt = q[{-1}];
   if (dt != BaseType::Anything && dt != BaseType::Unknown)
     return dt.isFloat();
@@ -9023,7 +9031,8 @@ bool TypeResults::allFloat(Value *val) const {
 bool TypeResults::anyFloat(Value *val, bool anythingIsFloat) const {
   assert(val);
   assert(val->getType());
-  auto q = queryOrTrueType(val);
+  auto MetadataType = readTrueType(*this, val);
+  const TypeTree &q = MetadataType ? *MetadataType : query(val);
   auto dt = q[{-1}];
   if (!anythingIsFloat && dt == BaseType::Anything)
     return false;
@@ -9074,7 +9083,8 @@ bool TypeResults::anyFloat(StoreInst *SI, bool anythingIsFloat) const {
 bool TypeResults::anyPointer(Value *val) const {
   assert(val);
   assert(val->getType());
-  auto q = queryOrTrueType(val);
+  auto MetadataType = readTrueType(*this, val);
+  const TypeTree &q = MetadataType ? *MetadataType : query(val);
   auto dt = q[{-1}];
   if (dt != BaseType::Anything && dt != BaseType::Unknown)
     return dt == BaseType::Pointer;
@@ -9112,7 +9122,8 @@ ConcreteType TypeResults::intType(size_t num, Value *val, llvm::Instruction *I,
                                   bool pointerIntSame) const {
   assert(val);
   assert(val->getType());
-  auto q = queryOrTrueType(val);
+  auto MetadataType = readTrueType(*this, val);
+  const TypeTree &q = MetadataType ? *MetadataType : query(val);
   auto dt = q[{0}];
   /*
   size_t ObjSize = 1;
@@ -9139,7 +9150,8 @@ ConcreteType TypeResults::intType(size_t num, Value *val, llvm::Instruction *I,
 Type *TypeResults::addingType(size_t num, Value *val, size_t start) const {
   assert(val);
   assert(val->getType());
-  auto q = queryOrTrueType(val);
+  auto MetadataType = readTrueType(*this, val);
+  const TypeTree &q = MetadataType ? *MetadataType : query(val);
   Type *ty = q[{-1}].isFloat();
   for (size_t i = start; i < num; ++i) {
     auto ty2 = q[{(int)i}].isFloat();
