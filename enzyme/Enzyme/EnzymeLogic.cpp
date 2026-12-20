@@ -9660,6 +9660,10 @@ llvm::Value *EnzymeLogic::CreateNoFree(RequestContext context,
     return todiff;
   else if (auto F = dyn_cast<Function>(todiff))
     return CreateNoFree(context, F);
+  // At -O0 clang emits a constructor as an alias of another one.
+  if (auto GA = dyn_cast<GlobalAlias>(todiff))
+    if (!GA->isInterposable())
+      return CreateNoFree(context, GA->getAliasee());
   if (auto castinst = dyn_cast<ConstantExpr>(todiff))
     if (castinst->isCast()) {
       llvm::Constant *reps[] = {
