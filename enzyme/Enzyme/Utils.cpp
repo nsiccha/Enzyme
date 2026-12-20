@@ -2236,6 +2236,22 @@ static void setBlasHelperAttrs(Function *F, const BlasHelperABI &abi,
   }
 }
 
+// The type key records a pointer's address space but omits its pointee.
+// With typed pointers, getOrInsertFunction can thus return a bitcast of a
+// helper built for a different signature. Reuse only an exact match.
+static Function *getOrCreateBlasFunction(Module &M, StringRef Base,
+                                         FunctionType *FT) {
+  std::string Name = Base.str();
+  unsigned Suffix = 0;
+  while (GlobalValue *GV = M.getNamedValue(Name)) {
+    if (auto *F = dyn_cast<Function>(GV))
+      if (F->getFunctionType() == FT)
+        return F;
+    Name = (Base + "." + Twine(++Suffix)).str();
+  }
+  return Function::Create(FT, GlobalValue::InternalLinkage, Name, &M);
+}
+
 /// Emits a call to the internal helper \p base, specialized for the BLAS
 /// library described by \p abi and for the types of \p args. The call only
 /// runs if \p cond, when given, holds. Returns the helper if its body has yet
@@ -2263,8 +2279,7 @@ static Function *getOrInsertBlasHelper(IRBuilder<> &B, const BlasHelperABI &abi,
   }
 
   FunctionType *FT = FunctionType::get(B.getVoidTy(), tys, false);
-  FunctionCallee callee = M.getOrInsertFunction(name, FT);
-  Function *F = cast<Function>(callee.getCallee());
+  Function *F = getOrCreateBlasFunction(M, name, FT);
   const bool isNew = F->empty();
   if (isNew) {
     F->setLinkage(Function::LinkageTypes::InternalLinkage);
@@ -2273,7 +2288,7 @@ static Function *getOrInsertBlasHelper(IRBuilder<> &B, const BlasHelperABI &abi,
   }
   // Emit the conditional call after attributing F so callIfBlasCond can
   // propagate F's attributes to its wrapper.
-  callIfBlasCond(B, cond, callee, name, args, bundles);
+  callIfBlasCond(B, cond, F, F->getName(), args, bundles);
   return isNew ? F : nullptr;
 }
 
@@ -2416,9 +2431,8 @@ llvm::Value *callIfBlasCond(IRBuilder<> &B, Value *cond, FunctionCallee callee,
 
   LLVMContext &Ctx = B.getContext();
   FunctionType *wFT = FunctionType::get(retTy, wTys, false);
-  FunctionCallee wrap = M.getOrInsertFunction(name, wFT);
-  CallInst *res = B.CreateCall(wrap, wArgs, bundles);
-  Function *F = cast<Function>(wrap.getCallee());
+  Function *F = getOrCreateBlasFunction(M, name, wFT);
+  CallInst *res = B.CreateCall(F, wArgs, bundles);
   if (!F->empty())
     return res;
   F->setLinkage(Function::LinkageTypes::InternalLinkage);
@@ -4099,8 +4113,7 @@ static Function *getOrInsertTriRankKBlk(Module &M, const BlasHelperABI &abi,
   }
   std::string blkName = "__enzyme_tri_rank_k_blk" + suffix;
   FunctionType *blkFT = FunctionType::get(Type::getVoidTy(Ctx), blkTys, false);
-  Function *FBlk =
-      cast<Function>(M.getOrInsertFunction(blkName, blkFT).getCallee());
+  Function *FBlk = getOrCreateBlasFunction(M, blkName, blkFT);
   if (!FBlk->empty())
     return FBlk;
 
@@ -4126,8 +4139,7 @@ static Function *getOrInsertTriRankKBlk(Module &M, const BlasHelperABI &abi,
   recTys.push_back(abi.vecType);
   std::string recName = "__enzyme_tri_rank_k_rec" + suffix;
   FunctionType *recFT = FunctionType::get(Type::getVoidTy(Ctx), recTys, false);
-  Function *FRec =
-      cast<Function>(M.getOrInsertFunction(recName, recFT).getCallee());
+  Function *FRec = getOrCreateBlasFunction(M, recName, recFT);
   if (FRec->empty()) {
     FRec->setLinkage(Function::LinkageTypes::InternalLinkage);
     SmallVector<BlasArgAccess, 21> recAcc(blkAcc.begin(), blkAcc.end());
@@ -5821,8 +5833,7 @@ getorInsertInnerProd(llvm::IRBuilder<> &B, llvm::Module &M, BlasInfo blas,
         appendTypeKey(prod_name, ty);
     }
   }
-  Function *F =
-      cast<Function>(M.getOrInsertFunction(prod_name, FInnerProdT).getCallee());
+  Function *F = getOrCreateBlasFunction(M, prod_name, FInnerProdT);
 
   if (!F->empty())
     return B.CreateCall(F, args, bundles);
