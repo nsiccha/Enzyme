@@ -34,6 +34,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/ImmutableSet.h"
 #include "llvm/ADT/SmallSet.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 
@@ -226,6 +227,33 @@ struct {
     return functionNames;
   }
 } InactiveFileCache;
+
+/// Return whether Demangled, which starts with the Prefix of a class name, is
+/// instead a function that returns a reference to a pointer to that class. The
+/// demangled name of a function template starts with its return type, as in
+///   std::ostream*& std::get<0ul, std::ostream*, ...>(std::tuple<...>&)
+/// Such a function gives access to memory which holds the pointer, whose shadow
+/// is the shadow of that memory.
+static bool returnsReferenceToPointer(StringRef Demangled, StringRef Prefix) {
+  StringRef Rest = Demangled.drop_front(Prefix.size());
+  Rest = Rest.drop_while([](char c) { return isAlnum(c) || c == '_'; });
+  if (startsWith(Rest, "<")) {
+    size_t Depth = 0, End = 0;
+    for (; End < Rest.size(); End++) {
+      if (Rest[End] == '<')
+        Depth++;
+      else if (Rest[End] == '>' && --Depth == 0)
+        break;
+    }
+    Rest = Rest.drop_front(std::min(End + 1, Rest.size()));
+  }
+  Rest.consume_front(" const");
+  if (!Rest.consume_front("*"))
+    return false;
+  while (Rest.consume_front("*") || Rest.consume_front(" const"))
+    ;
+  return startsWith(Rest, "&");
+}
 
 /// Return whether the call is always inactive by definition.
 bool isInactiveCall(CallBase &CI) {
@@ -627,7 +655,8 @@ static const char *DemangledKnownInactiveFunctionsStartingWith[] = {
   std::string demangledName = llvm::demangle(Name.str());
   auto dName = StringRef(demangledName);
   for (auto FuncName : DemangledKnownInactiveFunctionsStartingWith) {
-    if (startsWith(dName, FuncName)) {
+    if (startsWith(dName, FuncName) &&
+        !returnsReferenceToPointer(dName, FuncName)) {
       return true;
     }
   }
