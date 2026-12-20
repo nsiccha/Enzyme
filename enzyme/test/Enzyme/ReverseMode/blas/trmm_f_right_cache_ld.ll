@@ -1,8 +1,8 @@
 ;RUN: %opt < %s %newLoadEnzyme -passes="enzyme" -S -enzyme-detect-readthrow=0 | FileCheck %s
 
-; trmm overwrites B, so its reverse rule for A works on the dense copy of B
-; from before the call (m rows). Applied from the right, it passes that copy
-; to gemv as a matrix: its leading dimension is max(1, m), not m.
+; TRMM overwrites B. Its adjoint uses a dense cache of B with stride m.
+; For right multiplication p is m. The rank-k update must skip that cache
+; when either dimension is empty, whichever operand holds the copy.
 
 declare void @dtrmm_64_(i8* nocapture readonly, i8* nocapture readonly, i8* nocapture readonly, i8* nocapture readonly, i64* nocapture readonly, i64* nocapture readonly, double* nocapture readonly, i8* nocapture readonly, i64* nocapture readonly, i8* nocapture, i64* nocapture readonly, i64, i64, i64, i64)
 
@@ -28,8 +28,20 @@ entry:
   ret void
 }
 
-; CHECK: define internal void @diffef(
-; CHECK:        %[[e:.+]] = icmp slt i64 %{{.+}}, 1
-; CHECK-NEXT:   %[[ld:.+]] = select i1 %[[e]], i64* %byref.int.one, i64* %m
-; CHECK:        %[[lda:.+]] = select i1 %{{.+}}, i64* %ldb, i64* %[[ld]]
-; CHECK:        call void @dgemv_64_(i8* %byref.side_to_trans.side, i64* %{{.+}}, i64* %{{.+}}, double* %alpha, i8* %{{.+}}, i64* %[[lda]], i8* %{{.+}})
+; CHECK-LABEL: define internal void @diffef(
+; CHECK: %cache.B = bitcast i8* %malloccall to double*
+; CHECK: invertentry:
+; CHECK: %[[M:.+]] = load i64, i64* %m,
+; CHECK-NEXT: %[[N:.+]] = load i64, i64* %n,
+; CHECK: %k.i = select i1 %[[LEFT:.+]], i64 %[[M]], i64 %[[N]]
+; CHECK: %p.i = select i1 %[[LEFT]], i64 %[[N]], i64 %[[M]]
+; CHECK: %ld1.i = select i1 %w.first.i, i64* %ldb, i64* %m
+; CHECK: %ld2.i = select i1 %w.first.i, i64* %m, i64* %ldb
+; CHECK: %k.eff.i = sub i64 %k.i,
+; CHECK: %[[NO_K:.+]] = icmp sle i64 %k.eff.i, 0
+; CHECK-NEXT: %[[NO_P:.+]] = icmp sle i64 %p.i, 0
+; CHECK-NEXT: %[[EMPTY:.+]] = or i1 %[[NO_K]], %[[NO_P]]
+; CHECK-NEXT: br i1 %[[EMPTY]], label %[[EXIT:__enzyme_tri_rank_k_.*[.]exit]], label %trk.work.i
+; CHECK: call void @__enzyme_tri_rank_k_blk_{{.*}}i64* %ld1.i, {{.*}}i64* %ld2.i,
+; CHECK: [[EXIT]]:
+; CHECK: call void @dtrmm_64_({{.*}}i8* %"B'", i64* %ldb,
