@@ -344,7 +344,7 @@ def lascl : CallBlasPattern<(Op $layout, $type, $kl, $ku, $cfrom, $cto, $m, $n, 
                   /* A */ (BlasCall<"lascl"> $layout, $type, $kl, $ku, $cfrom, $cto, $m, $n, (Shadow $A), Alloca<1>)
                   ],
                   // FWD: dA = (cto / cfrom) dA, refusing an active cfrom or cto
-                  (Seq<[], [], 1>
+                  (Seq<[], []>
                     (BlasCall<"axpy"> (AssertingInactiveArg), (Shadow $cfrom), $A, (Shadow $A)),
                     (BlasCall<"axpy"> (AssertingInactiveArg), (Shadow $cto), $A, (Shadow $A)),
                     (BlasCall<"lascl"> $layout, $type, $kl, $ku, $cfrom, $cto, $m, $n, (Shadow $A), Alloca<1>)
