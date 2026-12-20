@@ -52,6 +52,7 @@
 
 #include "ActivityReEvaluation.h"
 #include "PersistentPtrSet.h"
+#include "ScopedPtrSet.h"
 #include "TypeAnalysis/TypeAnalysis.h"
 #include "Utils.h"
 
@@ -116,6 +117,11 @@ private:
 
   /// Values that may contain derivative information
   PersistentPtrSet<llvm::Value> ActiveValues;
+
+  /// Values currently assumed active by this or an enclosing hypothesis.
+  /// They must not be erased from ActiveValues and re-evaluated until the
+  /// hypothesis finishes and merges back into its parent.
+  ScopedPtrSet<llvm::Value *, 2> AssumedActiveValues;
 
   /// Intermediate pointers which are created by inactive instructions
   /// but are marked as active values to inductively determine their
@@ -207,6 +213,7 @@ private:
         ConstantInstructions(Other.ConstantInstructions),
         ActiveInstructions(Other.ActiveInstructions),
         ConstantValues(Other.ConstantValues), ActiveValues(Other.ActiveValues),
+        AssumedActiveValues(Other.AssumedActiveValues),
         DeducingPointers(Other.DeducingPointers),
         MemorySearch(Other.MemorySearch) {
     assert(directions != 0);
@@ -229,7 +236,11 @@ private:
   /// Import known data from an existing analyzer
   void insertAllFrom(TypeResults const &TR, ActivityAnalyzer &Hypothesis,
                      llvm::Value *Orig, llvm::Value *Orig2 = nullptr) {
-    insertConstantsFrom(TR, Hypothesis);
+    // Record what the hypothesis found active before importing its constants.
+    // Importing a constant re-evaluates whatever was waiting on it, but only
+    // if that is already recorded as active. In the other order, a value the
+    // hypothesis found active is recorded as active after the constant it was
+    // waiting on has been imported, and is never re-evaluated.
     Hypothesis.ActiveInstructions.forEachMissingFrom(
         ActiveInstructions, [&](llvm::Instruction *I) {
           ActiveInstructions.insert(I);
@@ -248,10 +259,11 @@ private:
               ReEvaluateValueIfInactiveValue[Orig2].insert(V);
           }
         });
+    insertConstantsFrom(TR, Hypothesis);
 
     for (auto &pair : Hypothesis.ReEvaluateValueIfInactiveInst) {
-      ReEvaluateValueIfInactiveValue[pair.first].insert(pair.second.begin(),
-                                                        pair.second.end());
+      ReEvaluateValueIfInactiveInst[pair.first].insert(pair.second.begin(),
+                                                       pair.second.end());
       if (ConstantInstructions.count(pair.first)) {
         InsertConstantInstruction(TR, pair.first);
       }
@@ -284,6 +296,13 @@ private:
   /// Can a local buffer passed to this call receive active data elsewhere?
   bool isLocalMemoryInactiveForCall(TypeResults const &TR, llvm::Value *val,
                                     llvm::CallInst *call);
+
+  /// Return whether all inputs of call \p CI (its arguments, and globals under
+  /// EnzymeGlobalActivity) are constant. When \p OnlyReadableArgs is true,
+  /// nocapture write-only / return-like out-parameters are skipped.
+  bool isCallInactiveFromInputs(TypeResults const &TR, llvm::CallInst *CI,
+                                bool OnlyReadableArgs = false,
+                                llvm::Value **ActiveArg = nullptr);
 
 public:
   enum class UseActivity {

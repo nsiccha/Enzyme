@@ -49,10 +49,10 @@ entry:
 
 ; CHECK: define internal void @diffef(i8* %C, i8* %"C'", i8* %A, i8* %"A'", i8* %B, i8* %"B'")
 ; CHECK-NEXT: entry:
+; CHECK-NEXT:   %byref.one.i = alloca i64, align 8
+; CHECK-NEXT:   %byref.eff.inner.i = alloca i64, align 8
 ; CHECK-NEXT:   %[[byrefgarbage:.+]] = alloca i8
-; CHECK-NEXT:   %[[intone1:.+]] = alloca i64, align 8
 ; CHECK-NEXT:   %[[byrefgarbage2:.+]] = alloca i8
-; CHECK-NEXT:   %[[intone2:.+]] = alloca i64, align 8
 ; CHECK-NEXT:   %ret = alloca double
 ; CHECK-NEXT:   %byref.int.one = alloca i64
 ; CHECK-NEXT:   %byref.transpose.transb = alloca i8
@@ -102,13 +102,7 @@ entry:
 ; CHECK-NEXT:   %malloccall = tail call noalias nonnull i8* @malloc(i64 %mallocsize)
 ; CHECK-NEXT:   %cache.A = bitcast i8* %malloccall to double*
 ; CHECK-NEXT:   store i8 0, i8* %[[byrefgarbage]]
-; CHECK-NEXT:   store i64 1, i64* %[[intone1]], align 4
-; CHECK-NEXT:   %[[ldptr3:.+]] = bitcast i8* %[[i3]] to i64*
-; CHECK-NEXT:   %[[ldval4:.+]] = load i64, i64* %[[ldptr3]], align 4
-; CHECK-NEXT:   %[[empty5:.+]] = icmp slt i64 %[[ldval4]], 1
-; CHECK-NEXT:   %[[ldone6:.+]] = bitcast i64* %[[intone1]] to i8*
-; CHECK-NEXT:   %[[ld7:.+]] = select i1 %[[empty5]], i8* %[[ldone6]], i8* %[[i3]]
-; CHECK-NEXT:   call void @dlacpy_64_(i8* %[[byrefgarbage]], i8* %[[i3]], i8* %[[i4]], i8* %A, i8* %lda_p, double* %cache.A, i8* %[[ld7]], i64 1)
+; CHECK-NEXT:   call void @dlacpy_64_(i8* %[[byrefgarbage]], i8* %[[i3]], i8* %[[i4]], i8* %A, i8* %lda_p, double* %cache.A, i8* %[[i3]], i64 1)
 ; CHECK-NEXT:   %loaded.trans1 = load i8, i8* %transb
 ; CHECK-DAG:   %[[i10:.+]] = icmp eq i8 %loaded.trans1, 78
 ; CHECK-DAG:   %[[i11:.+]] = icmp eq i8 %loaded.trans1, 110
@@ -124,13 +118,7 @@ entry:
 ; CHECK-NEXT:   %[[malloccall2:.+]] = tail call noalias nonnull i8* @malloc(i64 %[[mallocsize1]])
 ; CHECK-NEXT:   %cache.B = bitcast i8* %[[malloccall2]] to double*
 ; CHECK-NEXT:   store i8 0, i8* %byref.copy.garbage4
-; CHECK-NEXT:   store i64 1, i64* %[[intone2]], align 4
-; CHECK-NEXT:   %[[ldptr8:.+]] = bitcast i8* %[[i13]] to i64*
-; CHECK-NEXT:   %[[ldval9:.+]] = load i64, i64* %[[ldptr8]], align 4
-; CHECK-NEXT:   %[[empty10:.+]] = icmp slt i64 %[[ldval9]], 1
-; CHECK-NEXT:   %[[ldone11:.+]] = bitcast i64* %[[intone2]] to i8*
-; CHECK-NEXT:   %[[ld12:.+]] = select i1 %[[empty10]], i8* %[[ldone11]], i8* %[[i13]]
-; CHECK-NEXT:   call void @dlacpy_64_(i8* %[[byrefgarbage2]], i8* %[[i13]], i8* %[[i14]], i8* %B, i8* %ldb_p, double* %cache.B, i8* %[[ld12]], i64 1)
+; CHECK-NEXT:   call void @dlacpy_64_(i8* %[[byrefgarbage2]], i8* %[[i13]], i8* %[[i14]], i8* %B, i8* %ldb_p, double* %cache.B, i8* %[[i13]], i64 1)
 ; CHECK-NEXT:   call void @dgemm_64_(i8* %transa, i8* %transb, i8* %m_p, i8* %n_p, i8* %k_p, i8* %alpha_p, i8* %A, i8* %lda_p, i8* %B, i8* %ldb_p, i8* %beta_p, i8* %C, i8* %ldc_p, i64 1, i64 1)
 ; CHECK-NEXT:   %"ptr'ipc" = bitcast i8* %"A'" to double*
 ; CHECK-NEXT:   %ptr = bitcast i8* %A to double*
@@ -160,34 +148,24 @@ entry:
 ; CHECK-NEXT:   %[[a42:.+]] = select i1 %[[a40]], i8* %byref.transpose.transb, i8* %transa
 ; CHECK-NEXT:   %[[a43:.+]] = select i1 %[[a40]], i8* %m_p, i8* %k_p
 ; CHECK-NEXT:   %[[a44:.+]] = select i1 %[[a40]], i8* %k_p, i8* %m_p
-; CHECK-NEXT:   %loaded.trans6 = load i8, i8* %transb
-; CHECK-DAG:   %[[i40:.+]] = icmp eq i8 %loaded.trans6, 78
-; CHECK-DAG:   %[[i41:.+]] = icmp eq i8 %loaded.trans6, 110
+; CHECK-NEXT:   %loaded.trans5 = load i8, i8* %transb
+; CHECK-DAG:   %[[i40:.+]] = icmp eq i8 %loaded.trans5, 78
+; CHECK-DAG:   %[[i41:.+]] = icmp eq i8 %loaded.trans5, 110
 ; CHECK-NEXT:   %[[i42:.+]] = or i1 %[[i41]], %[[i40]]
 ; CHECK-NEXT:   %[[i43:.+]] = select i1 %[[i42]], i8* %k_p, i8* %n_p
-; CHECK-NEXT:   %[[ldptr13:.+]] = bitcast i8* %[[i43]] to i64*
-; CHECK-NEXT:   %[[ldval14:.+]] = load i64, i64* %[[ldptr13]], align 4
-; CHECK-NEXT:   %[[empty15:.+]] = icmp slt i64 %[[ldval14]], 1
-; CHECK-NEXT:   %[[ldone16:.+]] = bitcast i64* %byref.int.one to i8*
-; CHECK-NEXT:   %[[ld17:.+]] = select i1 %[[empty15]], i8* %[[ldone16]], i8* %[[i43]]
-; CHECK-NEXT:   %loaded.trans7 = load i8, i8* %transb, align 1
-; CHECK-NEXT:   %[[a49:.+]] = icmp eq i8 %loaded.trans7, 78
-; CHECK-NEXT:   %[[a50:.+]] = icmp eq i8 %loaded.trans7, 110
+; CHECK-NEXT:   %loaded.trans6 = load i8, i8* %transb, align 1
+; CHECK-NEXT:   %[[a49:.+]] = icmp eq i8 %loaded.trans6, 78
+; CHECK-NEXT:   %[[a50:.+]] = icmp eq i8 %loaded.trans6, 110
 ; CHECK-NEXT:   %[[a51:.+]] = or i1 %[[a50]], %[[a49]]
 ; CHECK-NEXT:   %[[a52:.+]] = select i1 %[[a51]], i8* %k_p, i8* %n_p
-; CHECK-NEXT:   %[[ldptr18:.+]] = bitcast i8* %[[a52]] to i64*
-; CHECK-NEXT:   %[[ldval19:.+]] = load i64, i64* %[[ldptr18]], align 4
-; CHECK-NEXT:   %[[empty20:.+]] = icmp slt i64 %[[ldval19]], 1
-; CHECK-NEXT:   %[[ldone21:.+]] = bitcast i64* %byref.int.one to i8*
-; CHECK-NEXT:   %[[ld22:.+]] = select i1 %[[empty20]], i8* %[[ldone21]], i8* %[[a52]]
-; CHECK-NEXT:   %ld.row.trans8 = load i8, i8* %transa, align 1
-; CHECK-NEXT:   %[[a53:.+]] = icmp eq i8 %ld.row.trans8, 110
-; CHECK-NEXT:   %[[a54:.+]] = icmp eq i8 %ld.row.trans8, 78
+; CHECK-NEXT:   %ld.row.trans7 = load i8, i8* %transa, align 1
+; CHECK-NEXT:   %[[a53:.+]] = icmp eq i8 %ld.row.trans7, 110
+; CHECK-NEXT:   %[[a54:.+]] = icmp eq i8 %ld.row.trans7, 78
 ; CHECK-NEXT:   %[[a55:.+]] = or i1 %[[a54]], %[[a53]]
 ; CHECK-NEXT:   %[[a56:.+]] = select i1 %[[a55]], i8* %"C'", i8* %[[i25]]
-; CHECK-NEXT:   %[[a57:.+]] = select i1 %[[a55]], i8* %ldc_p, i8* %[[ld17]]
+; CHECK-NEXT:   %[[a57:.+]] = select i1 %[[a55]], i8* %ldc_p, i8* %[[i43]]
 ; CHECK-NEXT:   %[[a58:.+]] = select i1 %[[a55]], i8* %[[i25]], i8* %"C'"
-; CHECK-NEXT:   %[[a59:.+]] = select i1 %[[a55]], i8* %[[ld22]], i8* %ldc_p
+; CHECK-NEXT:   %[[a59:.+]] = select i1 %[[a55]], i8* %[[a52]], i8* %ldc_p
 ; CHECK-NEXT:   store double 1.000000e+00, double* %byref.constant.fp.1.0, align 8
 ; CHECK-NEXT:   %fpcast.constant.fp.1.0 = bitcast double* %byref.constant.fp.1.0 to i8*
 ; CHECK-NEXT:   call void @dgemm_64_(i8* %[[a41]], i8* %[[a42]], i8* %[[a43]], i8* %[[a44]], i8* %n_p, i8* %alpha_p, i8* %[[a56]], i8* %[[a57]], i8* %[[a58]], i8* %[[a59]], i8* %fpcast.constant.fp.1.0, i8* %"A'", i8* %lda_p, i64 1, i64 1)
@@ -214,92 +192,89 @@ entry:
 ; CHECK-DAG:   %[[i55:.+]] = icmp eq i8 %[[cachedtrans2]], 110
 ; CHECK-NEXT:   %[[i56:.+]] = or i1 %[[i55]], %[[i54]]
 ; CHECK-NEXT:   %[[i57:.+]] = select i1 %[[i56]], i8* %m_p, i8* %k_p
-; CHECK-NEXT:   %[[ldptr23:.+]] = bitcast i8* %[[i57]] to i64*
-; CHECK-NEXT:   %[[ldval24:.+]] = load i64, i64* %[[ldptr23]], align 4
-; CHECK-NEXT:   %[[empty25:.+]] = icmp slt i64 %[[ldval24]], 1
-; CHECK-NEXT:   %[[ldone26:.+]] = bitcast i64* %byref.int.one to i8*
-; CHECK-NEXT:   %[[ld27:.+]] = select i1 %[[empty25]], i8* %[[ldone26]], i8* %[[i57]]
 ; CHECK-NEXT:   %[[loaded_trans12:.+]] = load i8, i8* %transa, align 1
 ; CHECK-NEXT:   %[[a71:.+]] = icmp eq i8 %[[loaded_trans12]], 78
 ; CHECK-NEXT:   %[[a72:.+]] = icmp eq i8 %[[loaded_trans12]], 110
 ; CHECK-NEXT:   %[[a73:.+]] = or i1 %[[a72]], %[[a71]]
 ; CHECK-NEXT:   %[[a74:.+]] = select i1 %[[a73]], i8* %m_p, i8* %k_p
-; CHECK-NEXT:   %[[ldptr28:.+]] = bitcast i8* %[[a74]] to i64*
-; CHECK-NEXT:   %[[ldval29:.+]] = load i64, i64* %[[ldptr28]], align 4
-; CHECK-NEXT:   %[[empty30:.+]] = icmp slt i64 %[[ldval29]], 1
-; CHECK-NEXT:   %[[ldone31:.+]] = bitcast i64* %byref.int.one to i8*
-; CHECK-NEXT:   %[[ld32:.+]] = select i1 %[[empty30]], i8* %[[ldone31]], i8* %[[a74]]
 ; CHECK-NEXT:   %[[ld_row_trans13:.+]] = load i8, i8* %transb, align 1
 ; CHECK-NEXT:   %[[a75:.+]] = icmp eq i8 %[[ld_row_trans13]], 110
 ; CHECK-NEXT:   %[[a76:.+]] = icmp eq i8 %[[ld_row_trans13]], 78
 ; CHECK-NEXT:   %[[a77:.+]] = or i1 %[[a76]], %[[a75]]
 ; CHECK-NEXT:   %[[a78:.+]] = select i1 %[[a77]], i8* %[[i24]], i8* %"C'"
-; CHECK-NEXT:   %[[a79:.+]] = select i1 %[[a77]], i8* %[[ld32]], i8* %ldc_p
+; CHECK-NEXT:   %[[a79:.+]] = select i1 %[[a77]], i8* %[[a74]], i8* %ldc_p
 ; CHECK-NEXT:   %[[a80:.+]] = select i1 %[[a77]], i8* %"C'", i8* %[[i24]]
-; CHECK-NEXT:   %[[a81:.+]] = select i1 %[[a77]], i8* %ldc_p, i8* %[[ld27]]
+; CHECK-NEXT:   %[[a81:.+]] = select i1 %[[a77]], i8* %ldc_p, i8* %[[i57]]
 ; CHECK-NEXT:   store double 1.000000e+00, double* %[[byref_fp_1_014]], align 8
 ; CHECK-NEXT:   %[[fpcast_1_015:.+]] = bitcast double* %[[byref_fp_1_014]] to i8*
 ; CHECK-NEXT:   call void @dgemm_64_(i8* %[[a63]], i8* %[[a64]], i8* %[[a65]], i8* %[[a66]], i8* %m_p, i8* %alpha_p, i8* %[[a78]], i8* %[[a79]], i8* %[[a80]], i8* %[[a81]], i8* %[[fpcast_1_015]], i8* %"B'", i8* %ldb_p, i64 1, i64 1)
-; CHECK-NEXT:   %[[soz1:.+]] = bitcast i8* %n_p to i64*
-; CHECK-NEXT:   %[[soz2:.+]] = load i64, i64* %[[soz1]], align 4
-; CHECK-NEXT:   %[[soz3:.+]] = bitcast i8* %m_p to i64*
-; CHECK-NEXT:   %[[soz4:.+]] = load i64, i64* %[[soz3]], align 4
-; CHECK-NEXT:   %[[soz5:.+]] = bitcast i8* %ldc_p to i64*
-; CHECK-NEXT:   %[[soz6:.+]] = load i64, i64* %[[soz5]], align 4
-; CHECK-NEXT:   %[[soz7:.+]] = bitcast i8* %beta_p to double*
-; CHECK-NEXT:   %[[soz8:.+]] = load double, double* %[[soz7]], align 8
-; CHECK-NEXT:   %[[soz9:.+]] = bitcast i8* %"C'" to double*
-; CHECK-NEXT:   %identity.i = fcmp oeq double %[[soz8]], 1.000000e+00
-; CHECK-NEXT:   %[[soz10:.+]] = icmp sle i64 %[[soz2]], 0
-; CHECK-NEXT:   %[[soz11:.+]] = icmp sle i64 %[[soz4]], 0
-; CHECK-NEXT:   %[[soz12:.+]] = or i1 %[[soz11]], %[[soz10]]
-; CHECK-NEXT:   %[[soz13:.+]] = or i1 %[[soz12]], %identity.i
-; CHECK-NEXT:   br i1 %[[soz13]], label %__enzyme_scale_or_zero_double_64.exit, label %init.i
-; CHECK: init.i:                                           ; preds = %invertentry
-; CHECK-NEXT:   %overwrite.i = fcmp oeq double %[[soz8]], 0.000000e+00
-; CHECK-NEXT:   %[[soz24:.+]] = icmp eq i64 %[[soz6]], %[[soz4]]
-; CHECK-NEXT:   br i1 %[[soz24]], label %flat.i, label %col.i
-; CHECK: flat.i:                                           ; preds = %init.i
-; CHECK-NEXT:   %total.i = mul nuw nsw i64 %[[soz4]], %[[soz2]]
-; CHECK-NEXT:   br i1 %overwrite.i, label %flat.zero.i, label %flat.scale.i
-; CHECK: flat.zero.i:                                      ; preds = %flat.i
-; CHECK-NEXT:   %[[soz25:.+]] = mul nuw nsw i64 %total.i, 8
-; CHECK-NEXT:   call void @llvm.memset.p0i8.i64(i8* %"C'", i8 0, i64 %[[soz25]], i1 false)
-; CHECK-NEXT:   br label %__enzyme_scale_or_zero_double_64.exit
-; CHECK: flat.scale.i:                                     ; preds = %flat.scale.i, %flat.i
-; CHECK-NEXT:   %k.i = phi i64 [ 0, %flat.i ], [ %k.next.i, %flat.scale.i ]
-; CHECK-NEXT:   %out.k.i = getelementptr inbounds double, double* %[[soz9]], i64 %k.i
-; CHECK-NEXT:   %[[soz26:.+]] = load double, double* %out.k.i, align 8
-; CHECK-NEXT:   %scaled.k.i = fmul double %[[soz8]], %[[soz26]]
-; CHECK-NEXT:   store double %scaled.k.i, double* %out.k.i, align 8
-; CHECK-NEXT:   %k.next.i = add nuw nsw i64 %k.i, 1
-; CHECK-NEXT:   %[[soz27:.+]] = icmp eq i64 %k.next.i, %total.i
-; CHECK-NEXT:   br i1 %[[soz27]], label %__enzyme_scale_or_zero_double_64.exit, label %flat.scale.i
-; CHECK: col.i:                                            ; preds = %col.end.i, %init.i
-; CHECK-NEXT:   %j.i = phi i64 [ 0, %init.i ], [ %j.next.i, %col.end.i ]
-; CHECK-NEXT:   %j.next.i = add nuw nsw i64 %j.i, 1
-; CHECK-NEXT:   %[[soz14:.+]] = icmp slt i64 %j.next.i, %[[soz4]]
-; CHECK-NEXT:   %[[soz15:.+]] = select i1 %[[soz14]], i64 %j.next.i, i64 %[[soz4]]
-; CHECK-NEXT:   %[[soz16:.+]] = icmp slt i64 %j.i, %[[soz4]]
-; CHECK-NEXT:   %[[soz17:.+]] = select i1 %[[soz16]], i64 %j.i, i64 %[[soz4]]
-; CHECK-NEXT:   %col.offset.i = mul nuw nsw i64 %j.i, %[[soz6]]
-; CHECK-NEXT:   %[[soz18:.+]] = icmp slt i64 0, %[[soz4]]
-; CHECK-NEXT:   br i1 %[[soz18]], label %row.i, label %col.end.i
-; CHECK: row.i:                                            ; preds = %row.i, %col.i
-; CHECK-NEXT:   %i.i = phi i64 [ 0, %col.i ], [ %i.next.i, %row.i ]
-; CHECK-NEXT:   %[[soz19:.+]] = add nuw nsw i64 %i.i, %col.offset.i
-; CHECK-NEXT:   %out.i.i = getelementptr inbounds double, double* %[[soz9]], i64 %[[soz19]]
-; CHECK-NEXT:   %[[soz20:.+]] = load double, double* %out.i.i, align 8
-; CHECK-NEXT:   %scaled.i = fmul double %[[soz8]], %[[soz20]]
-; CHECK-NEXT:   %[[soz21:.+]] = select i1 %overwrite.i, double 0.000000e+00, double %scaled.i
-; CHECK-NEXT:   store double %[[soz21]], double* %out.i.i, align 8
-; CHECK-NEXT:   %i.next.i = add nuw nsw i64 %i.i, 1
-; CHECK-NEXT:   %[[soz22:.+]] = icmp eq i64 %i.next.i, %[[soz4]]
-; CHECK-NEXT:   br i1 %[[soz22]], label %col.end.i, label %row.i
-; CHECK: col.end.i:                                        ; preds = %row.i, %col.i
-; CHECK-NEXT:   %[[soz23:.+]] = icmp eq i64 %j.next.i, %[[soz2]]
-; CHECK-NEXT:   br i1 %[[soz23]], label %__enzyme_scale_or_zero_double_64.exit, label %col.i
-; CHECK: __enzyme_scale_or_zero_double_64.exit:            ; preds = %invertentry, %flat.zero.i, %flat.scale.i, %col.end.i
+; CHECK-NEXT:   call void @llvm.experimental.noalias.scope.decl(metadata !{{[0-9]+}})
+; CHECK-NEXT:  %[[ma0:.+]] = bitcast i64* %byref.one.i to i8*
+; CHECK-NEXT:  call void @llvm.lifetime.start.p0i8(i64 8, i8* %[[ma0]])
+; CHECK-NEXT:  %[[ma1:.+]] = bitcast i64* %byref.eff.inner.i to i8*
+; CHECK-NEXT:  call void @llvm.lifetime.start.p0i8(i64 8, i8* %[[ma1]])
+; CHECK-NEXT:  %[[ma2:.+]] = load i64, i64* %m, align 4
+; CHECK-NEXT:  %[[ma3:.+]] = load i64, i64* %n, align 4
+; CHECK-NEXT:  %[[ma4:.+]] = icmp sle i64 %[[ma2]], 0
+; CHECK-NEXT:  %[[ma5:.+]] = icmp sle i64 %[[ma3]], 0
+; CHECK-NEXT:  %[[ma6:.+]] = or i1 %[[ma4]], %[[ma5]]
+; CHECK-NEXT:  br i1 %[[ma6]], label %__enzyme_mat_axpby_d_64__p0_p0_p0_p0_p0.exit, label %work.i
+; CHECK: work.i:
+; CHECK-NEXT:  %[[ma7:.+]] = load i64, i64* %ldc, align 4
+; CHECK-NEXT:  %[[ma8:.+]] = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 %[[ma2]], i64 %[[ma3]])
+; CHECK-NEXT:  %[[ma9:.+]] = extractvalue { i64, i1 } %[[ma8]], 0
+; CHECK-NEXT:  %[[ma10:.+]] = extractvalue { i64, i1 } %[[ma8]], 1
+; CHECK-NEXT:  %[[ma11:.+]] = xor i1 %[[ma10]], true
+; CHECK-NEXT:  %[[ma12:.+]] = icmp eq i64 %[[ma7]], %[[ma2]]
+; CHECK-NEXT:  %[[ma13:.+]] = and i1 %[[ma11]], %[[ma12]]
+; CHECK-NEXT:  %eff.inner.i = select i1 %[[ma13]], i64 %[[ma9]], i64 %[[ma2]]
+; CHECK-NEXT:  %eff.outer.i = select i1 %[[ma13]], i64 1, i64 %[[ma3]]
+; CHECK-NEXT:  %eff.inner.y.i = select i1 %[[ma13]], i64 %[[ma9]], i64 %[[ma2]]
+; CHECK-NEXT:  %eff.outer.y.i = select i1 %[[ma13]], i64 1, i64 %[[ma3]]
+; CHECK-NEXT:  store i64 %eff.inner.i, i64* %byref.eff.inner.i, align 4
+; CHECK-NEXT:  %[[ma14:.+]] = bitcast i64* %byref.eff.inner.i to i8*
+; CHECK-NEXT:  store i64 1, i64* %byref.one.i, align 4
+; CHECK-NEXT:  %[[ma15:.+]] = bitcast i64* %byref.one.i to i8*
+; CHECK-NEXT:  %[[ma16:.+]] = load double, double* %beta, align 8
+; CHECK-NEXT:  %[[ma17:.+]] = fcmp oeq double %[[ma16]], 0.000000e+00
+; CHECK-NEXT:  br i1 %[[ma17]], label %beta.zero.i, label %beta.nonzero.i
+; CHECK: beta.zero.i:
+; CHECK-NEXT:  %[[ma18:.+]] = mul i64 %eff.inner.y.i, 8
+; CHECK-NEXT:  br label %zero.i
+; CHECK: beta.nonzero.i:
+; CHECK-NEXT:  %[[ma19:.+]] = fcmp oeq double %[[ma16]], 1.000000e+00
+; CHECK-NEXT:  br i1 %[[ma19]], label %__enzyme_mat_axpby_d_64__p0_p0_p0_p0_p0.exit, label %beta.gen.i
+; CHECK: beta.gen.i:
+; CHECK-NEXT:  br label %loop.i
+; CHECK: zero.i:
+; CHECK-NEXT:  %zero.j.i = phi i64 [ 0, %beta.zero.i ], [ %zero.next.i, %zero.i ]
+; CHECK-NEXT:  %[[ma20:.+]] = mul i64 %zero.j.i, %[[ma7]]
+; CHECK-NEXT:  %[[ma21:.+]] = bitcast i8* %"C'" to double*
+; CHECK-NEXT:  %[[ma22:.+]] = getelementptr double, double* %[[ma21]], i64 %[[ma20]]
+; CHECK-NEXT:  %[[ma23:.+]] = bitcast double* %[[ma22]] to i8*
+; CHECK-NEXT:  call void @llvm.memset.p0i8.i64(i8* %[[ma23]], i8 0, i64 %[[ma18]], i1 false)
+; CHECK-NEXT:  %zero.next.i = add nuw nsw i64 %zero.j.i, 1
+; CHECK-NEXT:  %[[ma24:.+]] = icmp eq i64 %zero.next.i, %eff.outer.y.i
+; CHECK-NEXT:  br i1 %[[ma24]], label %zero.end.i, label %zero.i
+; CHECK: zero.end.i:
+; CHECK-NEXT:  br label %__enzyme_mat_axpby_d_64__p0_p0_p0_p0_p0.exit
+; CHECK: loop.i:
+; CHECK-NEXT:  %loop.j.i = phi i64 [ 0, %beta.gen.i ], [ %loop.next.i, %loop.i ]
+; CHECK-NEXT:  %[[ma25:.+]] = mul i64 %loop.j.i, %[[ma7]]
+; CHECK-NEXT:  %[[ma26:.+]] = bitcast i8* %"C'" to double*
+; CHECK-NEXT:  %[[ma27:.+]] = getelementptr double, double* %[[ma26]], i64 %[[ma25]]
+; CHECK-NEXT:  %[[ma28:.+]] = bitcast double* %[[ma27]] to i8*
+; CHECK-NEXT:  call void @dscal_64_(i8* %[[ma14]], i8* %beta_p, i8* %[[ma28]], i8* %[[ma15]])
+; CHECK-NEXT:  %loop.next.i = add nuw nsw i64 %loop.j.i, 1
+; CHECK-NEXT:  %[[ma29:.+]] = icmp eq i64 %loop.next.i, %eff.outer.i
+; CHECK-NEXT:  br i1 %[[ma29]], label %loop.end.i, label %loop.i
+; CHECK: loop.end.i:
+; CHECK-NEXT:  br label %__enzyme_mat_axpby_d_64__p0_p0_p0_p0_p0.exit
+; CHECK: __enzyme_mat_axpby_d_64__p0_p0_p0_p0_p0.exit:
+; CHECK-NEXT:  %[[ma30:.+]] = bitcast i64* %byref.one.i to i8*
+; CHECK-NEXT:  call void @llvm.lifetime.end.p0i8(i64 8, i8* %[[ma30]])
+; CHECK-NEXT:  %[[ma31:.+]] = bitcast i64* %byref.eff.inner.i to i8*
+; CHECK-NEXT:  call void @llvm.lifetime.end.p0i8(i64 8, i8* %[[ma31]])
 ; CHECK-NEXT:   %[[free1:.+]] = bitcast double* %cache.A to i8*
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %[[free1]])
 ; CHECK-NEXT:   %[[free2:.+]] = bitcast double* %cache.B to i8*
