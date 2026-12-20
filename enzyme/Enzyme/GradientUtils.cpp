@@ -26,9 +26,11 @@
 //===----------------------------------------------------------------------===//
 
 #include <algorithm>
+#include <deque>
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -55,6 +57,8 @@
 #include "llvm/IR/Value.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DepthFirstIterator.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -13387,6 +13391,241 @@ struct ReturningPostDominatorTree : PostDominatorTree {
 #endif
   }
 };
+
+// LLVM's findNearestCommonDominator walks parent links individually. A
+// sequence of hoisted values can each have uses at opposite ends of a long
+// chain. Index the tree once, lazily, by heavy paths. Crossing from a path
+// head to its parent at least doubles the subtree size (the DFS interval
+// has two numbers per node), giving O(log blocks) per query in linear space.
+class DominatorPaths {
+  SmallVector<DomTreeNode *, 0> heads;
+
+public:
+  template <typename Tree>
+  BasicBlock *common(Tree &tree, BasicBlock *a, BasicBlock *b) {
+    auto *x = tree.getNode(a);
+    auto *y = tree.getNode(b);
+    if (tree.dominates(x, y))
+      return a;
+    if (tree.dominates(y, x))
+      return b;
+    if (heads.empty()) {
+      tree.updateDFSNumbers();
+      auto *root = tree.getRootNode();
+      heads.resize(root->getDFSNumOut() + 1);
+      for (auto *n : depth_first(root)) {
+        auto *p = n->getIDom();
+        bool heavy = p && n->getDFSNumOut() - n->getDFSNumIn() + 1 >
+                              (p->getDFSNumOut() - p->getDFSNumIn() + 1) / 2;
+        heads[n->getDFSNumIn()] = heavy ? heads[p->getDFSNumIn()] : n;
+      }
+    }
+    while (true) {
+      auto *hx = heads[x->getDFSNumIn()];
+      auto *hy = heads[y->getDFSNumIn()];
+      if (hx == hy)
+        return (x->getLevel() < y->getLevel() ? x : y)->getBlock();
+      if (hx->getLevel() > hy->getLevel())
+        x = hx->getIDom();
+      else
+        y = hy->getIDom();
+    }
+  }
+};
+
+// Reduce the CFG once to a graph of paths in series and in parallel. Each
+// block is a leaf of exactly one expression. A use closes its leaf, closing
+// a series if any part closes and a parallel choice only if both arms close.
+// A query touches just the uses and the remaining graph, independent of the
+// size and nesting depth of the reduced regions.
+class BypassGraph {
+  struct Path {
+    enum Kind { Block, Series, Parallel } kind;
+    Path *left, *right;
+    unsigned width, first = 0;
+    BasicBlock *dest = nullptr;
+    Path *parent = nullptr, *series = nullptr;
+  };
+  // A null path is always open. A null destination is a normal return.
+  std::deque<Path> paths;
+  struct Vertex {
+    Path *leaf = nullptr, *body = nullptr;
+    std::set<BasicBlock *> in;
+    std::map<BasicBlock *, Path *> out;
+    bool exit = false;
+  };
+  DenseMap<BasicBlock *, Vertex> graph;
+
+  Path *join(Path::Kind kind, Path *l, Path *r) {
+    if (kind == Path::Series && (!l || !r))
+      return l ? l : r;
+    unsigned width = (l ? l->width : 0) + (r ? r->width : 0);
+    paths.push_back({kind, l, r, width});
+    return &paths.back();
+  }
+
+  // A self-loop or a path with no predecessor can only help a query
+  // starting inside it. Such a query must next visit b. Keep the path
+  // as an optional prefix so that failures elsewhere inside it are local.
+  void prefix(BasicBlock *b, Path *path) {
+    auto &v = graph[b];
+    v.body = join(Path::Series, join(Path::Parallel, nullptr, path), v.body);
+  }
+
+  void link(BasicBlock *a, BasicBlock *b, Path *path) {
+    auto &v = graph[a];
+    if (a == b) {
+      prefix(a, path);
+      return;
+    }
+    auto edge = v.out.emplace(b, path);
+    if (!edge.second)
+      edge.first->second = join(Path::Parallel, edge.first->second, path);
+    else if (b)
+      graph[b].in.insert(a);
+  }
+
+public:
+  BypassGraph(Function &f, PostDominatorTree &pdt) {
+    // O((blocks + edges) log blocks) construction and linear space. Remove
+    // paths that cannot reach a root of the chosen postdominator tree.
+    SmallVector<BasicBlock *, 32> work;
+    for (auto &bb : f) {
+      if (!pdt.getNode(&bb))
+        continue;
+      auto &v = graph[&bb];
+      paths.push_back({Path::Block, nullptr, nullptr, 1});
+      v.body = v.leaf = &paths.back();
+      work.push_back(&bb);
+    }
+    for (auto *root : pdt.roots()) {
+      if (isa<ReturnInst>(root->getTerminator()))
+        link(root, nullptr, nullptr);
+      else
+        graph[root].exit = true;
+    }
+    // If a successor must revisit bb before any exit, a simple path
+    // to an exit cannot take this edge, even when starting in the loop.
+    for (auto *bb : work)
+      for (auto *succ : successors(bb))
+        if (graph.count(succ) && !pdt.dominates(bb, succ))
+          link(bb, succ, nullptr);
+
+    while (!work.empty()) {
+      auto *bb = work.pop_back_val();
+      auto &v = graph[bb];
+      if (v.exit || v.in.size() > 1 || v.out.size() != 1)
+        continue;
+      auto *a = v.in.empty() ? nullptr : *v.in.begin();
+      auto *b = v.out.begin()->first;
+      auto *path = join(Path::Series, v.body, v.out.begin()->second);
+      if (a) {
+        auto &pred = graph[a];
+        path = join(Path::Series, pred.out[bb], path);
+        pred.out.erase(bb);
+      }
+      v.in.clear();
+      v.out.clear();
+      v.body = nullptr;
+      if (b) {
+        graph[b].in.erase(bb);
+        work.push_back(b);
+      }
+      if (a) {
+        link(a, b, path);
+        work.push_back(a);
+      } else if (b) {
+        prefix(b, path);
+      }
+    }
+
+    // Give each subtree a contiguous interval of leaves. Record the end
+    // of the enclosing edge and skip consecutive series gates in one step.
+    for (auto &item : graph) {
+      if (item.second.body)
+        item.second.body->dest = item.first;
+      for (auto &edge : item.second.out)
+        if (edge.second)
+          edge.second->dest = edge.first;
+    }
+    unsigned next = 0;
+    for (auto &p : reverse(paths)) {
+      if (!p.parent) {
+        p.first = next;
+        next += p.width;
+      }
+      p.series =
+          p.parent && p.parent->kind == Path::Series ? p.parent->series : &p;
+      unsigned first = p.first;
+      for (auto *child : {p.left, p.right}) {
+        if (!child)
+          continue;
+        child->first = first;
+        child->dest = p.dest;
+        child->parent = &p;
+        first += child->width;
+      }
+    }
+  }
+
+  bool bypass(BasicBlock *start, BasicBlock *sink, PostDominatorTree &pdt,
+              const SmallPtrSetImpl<BasicBlock *> &blocked) const {
+    auto *source = graph.find(start)->second.leaf;
+    SmallPtrSet<Path *, 16> closed, oneArm;
+    for (auto *bb : blocked) {
+      auto it = graph.find(bb);
+      if (it == graph.end())
+        continue;
+      auto *p = it->second.leaf;
+      while (true) {
+        auto *top = p->series;
+        // A start inside this edge needs only its suffix. A failed
+        // factor cuts that suffix exactly for starts in earlier factors.
+        // Test even when another failure already closed the entire edge.
+        if (top->first <= source->first && source->first < p->first)
+          return false;
+        if (!closed.insert(top).second || !top->parent)
+          break;
+        p = top->parent;
+        if (oneArm.insert(p).second)
+          break;
+        // Both children failed. Each such step combines two disjoint
+        // failures, so propagation is linear in the number of use blocks.
+      }
+    }
+
+    // The suffix reaches its destination. Search only the remaining
+    // graph, once per vertex and edge in the worst case per query.
+    SmallVector<BasicBlock *, 8> work = {source->dest};
+    SmallPtrSet<BasicBlock *, 8> seen;
+    while (!work.empty()) {
+      auto *bb = work.pop_back_val();
+      if (!bb)
+        return true;
+      if (!seen.insert(bb).second)
+        continue;
+      const auto &v = graph.find(bb)->second;
+      if (closed.count(v.body))
+        continue;
+      // A real sink postdominates start and all returning uses. Every
+      // path to any PDT root must pass it, and from its last occurrence
+      // to a root no use is possible. With a virtual sink only an actual
+      // return counts (the cached PDT can also have infinite-loop roots).
+      if (sink && (v.exit || pdt.dominates(bb, sink)))
+        return true;
+      for (const auto &edge : v.out)
+        if (!edge.second || !closed.count(edge.second))
+          work.push_back(edge.first);
+    }
+    return false;
+  }
+};
+
+struct BypassAnalysis {
+  DominatorPaths dom, postDom;
+  std::optional<BypassGraph> graph;
+  size_t blocks = 0, edgesVisited = 0;
+};
 } // namespace
 
 // LLVM can speculate an instruction ahead of a conditional without forming a
@@ -13399,7 +13638,7 @@ struct ReturningPostDominatorTree : PostDominatorTree {
 // comparison.
 static bool
 hasConditionalUses(const Instruction &I, DominatorTree &DT,
-                   PostDominatorTree &PDT,
+                   PostDominatorTree &PDT, BypassAnalysis &analysis,
                    const SmallPtrSetImpl<const Value *> &masked,
                    const SmallPtrSetImpl<const Value *> &noDerivative) {
   BasicBlock *common = nullptr;
@@ -13426,7 +13665,7 @@ hasConditionalUses(const Instruction &I, DominatorTree &DT,
       return false;
     if (!blocked.insert(block).second)
       continue;
-    common = common ? DT.findNearestCommonDominator(common, block) : block;
+    common = common ? analysis.dom.common(DT, common, block) : block;
     if (!common)
       return false;
   }
@@ -13456,18 +13695,29 @@ hasConditionalUses(const Instruction &I, DominatorTree &DT,
     if (!sink)
       break;
     if (PDT.getNode(B))
-      sink = PDT.findNearestCommonDominator(sink, B);
+      sink = analysis.postDom.common(PDT, sink, B);
   }
   if (sink == common)
     return true;
   if (sink && blocked.count(sink))
     return false;
 
+  // Most functions need only a few short searches. Finish each one
+  // exactly, indexing the graph for subsequent queries once their combined
+  // work pays for a pass over the blocks. The last direct search examines
+  // at most all CFG edges, so the total direct work is O(blocks + edges).
+  if (analysis.edgesVisited >= analysis.blocks) {
+    if (!analysis.graph)
+      analysis.graph.emplace(*common->getParent(), PDT);
+    return analysis.graph->bypass(common, sink, PDT, blocked);
+  }
+
   // Each block is visited once; the use blocks are never entered.
   blocked.insert(common);
   SmallVector<BasicBlock *, 8> work = {common};
   while (!work.empty()) {
     for (auto *succ : successors(work.pop_back_val())) {
+      ++analysis.edgesVisited;
       if (!blocked.insert(succ).second)
         continue;
       if (succ == sink || isa<ReturnInst>(succ->getTerminator()))
@@ -13585,6 +13835,8 @@ void GradientUtils::computeSelectMasked() {
   if (!notForAnalysis.empty())
     PDT = &returning.emplace(*oldFunc);
 
+  BypassAnalysis analysis;
+
   // Decide users before their operands, so that protection propagates along
   // a hoisted expression. Whether a value needs protection depends on which
   // of its users have it, and can only change towards protection as more of
@@ -13598,6 +13850,7 @@ void GradientUtils::computeSelectMasked() {
   // A phi merges paths and cannot itself be hoisted.
   SmallVector<const Instruction *, 32> order;
   auto visit = [&](BasicBlock &BB) {
+    ++analysis.blocks;
     for (auto &I : reverse(BB))
       if (I.getType()->isFPOrFPVectorTy() && !isa<PHINode>(I))
         order.push_back(&I);
@@ -13614,7 +13867,8 @@ void GradientUtils::computeSelectMasked() {
     if (selectMasked.count(I))
       continue;
     decided.insert(I);
-    if (!hasConditionalUses(*I, *OrigDT, *PDT, selectMasked, noDerivative))
+    if (!hasConditionalUses(*I, *OrigDT, *PDT, analysis, selectMasked,
+                            noDerivative))
       continue;
     selectMasked.insert(I);
     for (const Value *op : I->operands())
