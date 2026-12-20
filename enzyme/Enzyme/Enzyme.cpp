@@ -2198,12 +2198,13 @@ public:
     // from a copy in which constant data kept in memory is marked. The two
     // halves of a split request each see only part of the derivative, and
     // would have to agree on the copy, so they are left as they are.
-    bool Unsplit =
-        mode == DerivativeMode::ReverseModeCombined ||
-        ((mode == DerivativeMode::ForwardMode ||
-          mode == DerivativeMode::ForwardModeError) &&
-         !(options->primalReturn && fn->getReturnType()->isVoidTy()));
+    bool Unsplit = mode == DerivativeMode::ReverseModeCombined ||
+                   mode == DerivativeMode::ForwardMode ||
+                   mode == DerivativeMode::ForwardModeError;
+    // Leave invalid requests to HandleAutoDiff's PrimalRetOfVoid diagnostic.
+    // The speculative derivative also assumes a non-void primal result.
     if ((EnzymeConstantPlaces || EnzymeMixedActivityError) && Unsplit &&
+        !(options->primalReturn && fn->getReturnType()->isVoidTy()) &&
         !sizeOnly && !options->runtimeActivity)
       fn = constantPlaceRoot(CI, fn, mode, constants, *options);
 
