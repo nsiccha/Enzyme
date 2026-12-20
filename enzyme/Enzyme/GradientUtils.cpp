@@ -13402,6 +13402,7 @@ hasConditionalUses(const Instruction &I, DominatorTree &DT,
                    const SmallPtrSetImpl<const Value *> &masked,
                    const SmallPtrSetImpl<const Value *> &noDerivative) {
   BasicBlock *common = nullptr;
+  SmallPtrSet<BasicBlock *, 8> blocked;
   bool feedsMasked = false;
   for (const Use &U : I.uses()) {
     auto *user = dyn_cast<Instruction>(U.getUser());
@@ -13422,14 +13423,58 @@ hasConditionalUses(const Instruction &I, DominatorTree &DT,
     }
     if (block == I.getParent() || !DT.isReachableFromEntry(block))
       return false;
+    if (!blocked.insert(block).second)
+      continue;
     common = common ? DT.findNearestCommonDominator(common, block) : block;
-    if (!common || common == I.getParent())
+    if (!common)
       return false;
   }
   if (!common)
     return feedsMasked;
-  return DT.dominates(I.getParent(), common) &&
-         !PDT.dominates(common, I.getParent());
+  if (!DT.dominates(I.getParent(), common))
+    return false;
+  if (!PDT.dominates(common, I.getParent()))
+    return true;
+
+  // Every returning path visits the common dominator. When the uses sit in
+  // several blocks, as when each of several branches guards its own use,
+  // a path can still bypass all of them; skipping each one on some path is
+  // not enough. Search from the common dominator for a path to a normal
+  // return that avoids every use block.
+  if (blocked.count(common) || !PDT.getNode(common))
+    return false;
+
+  // A block that postdominates the common dominator and every use ends the
+  // search as well as a return does. Every returning path from a use visits
+  // it again, so a returning path meets no use after its last visit there.
+  // The search thus stays between the common dominator and that block. Uses
+  // on paths that cannot return never start the reverse pass; they do not
+  // move that block.
+  BasicBlock *sink = common;
+  for (auto *B : blocked) {
+    if (!sink)
+      break;
+    if (PDT.getNode(B))
+      sink = PDT.findNearestCommonDominator(sink, B);
+  }
+  if (sink == common)
+    return true;
+  if (sink && blocked.count(sink))
+    return false;
+
+  // Each block is visited once; the use blocks are never entered.
+  blocked.insert(common);
+  SmallVector<BasicBlock *, 8> work = {common};
+  while (!work.empty()) {
+    for (auto *succ : successors(work.pop_back_val())) {
+      if (!blocked.insert(succ).second)
+        continue;
+      if (succ == sink || isa<ReturnInst>(succ->getTerminator()))
+        return true;
+      work.push_back(succ);
+    }
+  }
+  return false;
 }
 
 // Fills selectMasked. A value is masked when it is a floating-point
