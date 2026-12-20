@@ -141,6 +141,14 @@ struct CallOverwriteInfo {
   // write of differentiable data alone (SubsequentWriteDifferentiable) cannot
   // reach that memory, nor what pointers in it lead to.
   std::vector<bool> constantOriginArgs;
+  // For each operand that constantOriginArgs does not mark, the pointer-sized
+  // fields, as bits from its start, of a slot of the calling function it
+  // points to that hold only null and pointers of constant origin for the
+  // whole call (CacheAnalysis::slotFieldsOfConstantOrigin): the call only
+  // reads the slot, and its address goes nowhere else. Julia 1.12 passes the
+  // inline roots of a tuple that holds a constant struct beside an active
+  // array this way. Empty when no operand has such a field.
+  std::vector<uint64_t> constantOriginFields;
 };
 
 using CallOverwriteMap = std::map<llvm::CallInst *, CallOverwriteInfo>;
@@ -258,6 +266,7 @@ struct ReverseCacheKey {
   const llvm::MDNode *subsequent_write_tags = nullptr;
   DisjointViews disjointViews = {};
   std::vector<bool> constantOriginArgs = {};
+  std::vector<uint64_t> constantOriginFields = {};
 
   ReverseCacheKey replaceTypeInfo(const FnTypeInfo &newTypeInfo) const {
     return {todiff,
@@ -279,7 +288,8 @@ struct ReverseCacheKey {
             callerStorageLayout,
             subsequent_write_tags,
             disjointViews,
-            constantOriginArgs};
+            constantOriginArgs,
+            constantOriginFields};
   }
   /*
   inline bool operator==(const ReverseCacheKey& rhs) const {
@@ -327,6 +337,9 @@ struct ReverseCacheKey {
 
     if (constantOriginArgs != rhs.constantOriginArgs)
       return constantOriginArgs < rhs.constantOriginArgs;
+
+    if (constantOriginFields != rhs.constantOriginFields)
+      return constantOriginFields < rhs.constantOriginFields;
 
     if (disjointViews != rhs.disjointViews)
       return disjointViews < rhs.disjointViews;
@@ -625,6 +638,7 @@ public:
     const llvm::MDNode *subsequent_write_tags = nullptr;
     DisjointViews disjointViews = {};
     std::vector<bool> constantOriginArgs = {};
+    std::vector<uint64_t> constantOriginFields = {};
 
     inline bool operator<(const AugmentedCacheKey &rhs) const {
       if (callerProvidesStorage != rhs.callerProvidesStorage)
@@ -655,6 +669,9 @@ public:
 
       if (constantOriginArgs != rhs.constantOriginArgs)
         return constantOriginArgs < rhs.constantOriginArgs;
+
+      if (constantOriginFields != rhs.constantOriginFields)
+        return constantOriginFields < rhs.constantOriginFields;
 
       if (disjointViews != rhs.disjointViews)
         return disjointViews < rhs.disjointViews;
@@ -764,7 +781,8 @@ public:
       bool omp = false, bool callerProvidesStorage = false,
       const llvm::MDNode *subsequent_write_tags = nullptr,
       const DisjointViews &disjointViews = {},
-      const std::vector<bool> &constantOriginArgs = {});
+      const std::vector<bool> &constantOriginArgs = {},
+      const std::vector<uint64_t> &constantOriginFields = {});
 
   std::map<ReverseCacheKey, llvm::Function *> ReverseCachedFunctions;
 

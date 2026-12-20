@@ -476,6 +476,10 @@ struct CacheAnalysis {
   // to storage the caller writes through a differentiable pointer. Only
   // arguments of proven constant origin inherit the disjointness guarantee.
   std::vector<bool> constantOriginArgs;
+  // The fields of the slots the caller passes as arguments that hold only
+  // null and pointers of constant origin for the whole call
+  // (CallOverwriteInfo::constantOriginFields), empty when there are none.
+  std::vector<uint64_t> constantOriginFields;
   bool omp;
   // The function's own activity analysis, already run
   // (forceActiveDetection), or null where none is available.
@@ -581,6 +585,8 @@ struct CacheAnalysis {
       if (auto AI =
               dyn_cast<AllocaInst>(getBaseObject(LI->getPointerOperand())))
         return slotFieldHoldsConstantOrigin(AI, LI, visiting);
+      if (readsArgFieldOfConstantOrigin(LI))
+        return true;
       return isConstantOrigin(LI->getPointerOperand(), visiting);
     }
     if (auto EVI = dyn_cast<ExtractValueInst>(V))
@@ -627,8 +633,22 @@ struct CacheAnalysis {
     if (LI->getPointerOperand()->stripAndAccumulateConstantOffsets(
             DL, fieldOffset, /*AllowNonInbounds*/ true) != AI)
       return false;
-    const int64_t field = fieldOffset.getSExtValue();
-    const int64_t fieldSize = DL.getTypeStoreSize(LI->getType());
+    return slotFieldHoldsConstantOrigin(AI, fieldOffset.getSExtValue(),
+                                        DL.getTypeStoreSize(LI->getType()),
+                                        /*readingCall*/ nullptr, visiting);
+  }
+
+  // The same for the fieldSize bytes at offset field of AI, where readingCall,
+  // if given, is also a use: a call that receives the slot as an operand it
+  // neither writes through nor captures, so that the field holds what the
+  // proof finds for the whole call.
+  bool slotFieldHoldsConstantOrigin(AllocaInst *AI, const int64_t field,
+                                    const int64_t fieldSize,
+                                    const CallBase *readingCall,
+                                    SmallPtrSetImpl<Value *> &visiting) {
+    if (AI->getParent()->getParent() != oldFunc)
+      return false;
+    const DataLayout &DL = oldFunc->getParent()->getDataLayout();
     auto overlaps = [&](int64_t off, int64_t size) {
       return off < field + fieldSize && field < off + size;
     };
@@ -691,6 +711,10 @@ struct CacheAnalysis {
           if (CB->isLifetimeStartOrEnd() ||
               isDebugFunction(CB->getCalledFunction()))
             continue;
+          if (CB == readingCall && CB->isArgOperand(&U) &&
+              CB->doesNotCapture(CB->getArgOperandNo(&U)) &&
+              CB->onlyReadsMemory(CB->getArgOperandNo(&U)))
+            continue;
           if (!CB->doesNotReturn() || !CB->isArgOperand(&U))
             return false;
           unsigned i = CB->getArgOperandNo(&U);
@@ -709,6 +733,65 @@ struct CacheAnalysis {
         return false;
     }
     return true;
+  }
+
+  // The pointer-sized fields, as bits from its start, of the stack slot of
+  // this function that operand i of CB points to, that hold only null and
+  // pointers of constant origin for the whole call
+  // (CallOverwriteInfo::constantOriginFields): CB neither writes through nor
+  // captures the operand, and every other use of the slot is one that
+  // slotFieldHoldsConstantOrigin accepts. Julia 1.12 passes a tuple that holds
+  // a constant struct beside an active array with the struct's references and
+  // the array's together in one such slot of inline roots, so the slot is
+  // active as a whole while the struct's fields are of constant origin.
+  uint64_t slotFieldsOfConstantOrigin(CallBase *CB, unsigned i) {
+    if (!staticActivity() || !CB->doesNotCapture(i) || !CB->onlyReadsMemory(i))
+      return 0;
+    const DataLayout &DL = oldFunc->getParent()->getDataLayout();
+    Value *op = CB->getArgOperand(i);
+    APInt offset(DL.getIndexTypeSizeInBits(op->getType()), 0);
+    auto AI = dyn_cast<AllocaInst>(op->stripAndAccumulateConstantOffsets(
+        DL, offset, /*AllowNonInbounds*/ true));
+    if (!AI || AI->getParent()->getParent() != oldFunc || !offset.isZero())
+      return 0;
+    auto bits = AI->getAllocationSizeInBits(DL);
+    if (!bits || bits->isScalable())
+      return 0;
+    const int64_t ptrSize = DL.getPointerSize();
+    uint64_t fields = 0;
+    for (int64_t k = 0;
+         k < 64 && (k + 1) * ptrSize * 8 <= (int64_t)bits->getFixedValue();
+         ++k) {
+      SmallPtrSet<Value *, 4> visiting;
+      if (slotFieldHoldsConstantOrigin(AI, k * ptrSize, ptrSize, CB, visiting))
+        fields |= uint64_t(1) << k;
+    }
+    return fields;
+  }
+
+  // Whether LI reads, as a pointer that activity analysis holds constant, one
+  // of the fields that the caller found to hold only null and pointers of
+  // constant origin in the slot it passes as an argument of this function
+  // (constantOriginFields). The caller's call neither writes through nor
+  // captures that slot, so nothing writes the field before LI reads it.
+  bool readsArgFieldOfConstantOrigin(LoadInst *LI) {
+    if (constantOriginFields.empty() || !gutils || !LI->isUnordered() ||
+        !LI->getType()->isPointerTy() || !gutils->isConstantValue(LI))
+      return false;
+    const DataLayout &DL = oldFunc->getParent()->getDataLayout();
+    APInt offset(DL.getIndexTypeSizeInBits(LI->getPointerOperandType()), 0);
+    auto arg = dyn_cast<Argument>(
+        LI->getPointerOperand()->stripAndAccumulateConstantOffsets(
+            DL, offset, /*AllowNonInbounds*/ true));
+    if (!arg || arg->getParent() != oldFunc ||
+        arg->getArgNo() >= constantOriginFields.size())
+      return false;
+    const int64_t ptrSize = DL.getPointerSize();
+    const int64_t off = offset.getSExtValue();
+    if ((int64_t)DL.getTypeStoreSize(LI->getType()) != ptrSize || off < 0 ||
+        off % ptrSize != 0 || off / ptrSize >= 64)
+      return false;
+    return (constantOriginFields[arg->getArgNo()] >> (off / ptrSize)) & 1;
   }
 
   // Whether obj, a stack slot of this function or one Enzyme.jl moved to the
@@ -3168,6 +3251,16 @@ struct CacheAnalysis {
           args[i]->getType()->isPointerTy() &&
           slotHoldsOnlyConstantOrigin(objs[i]))
         info.constantOriginArgs[i] = true;
+    // Where it does not, single fields of such a slot may still be.
+    info.constantOriginFields.assign(args.size(), 0);
+    bool anyConstantOriginField = false;
+    for (unsigned i = 0; i < args.size(); ++i)
+      if (!info.constantOriginArgs[i] && args[i]->getType()->isPointerTy() &&
+          (info.constantOriginFields[i] =
+               slotFieldsOfConstantOrigin(callsite_op, i)))
+        anyConstantOriginField = true;
+    if (!anyConstantOriginField)
+      info.constantOriginFields.clear();
 
     if (differentiablePointersOnly && info.subsequentWrites)
       info.subsequentWrites |= SubsequentWritesDifferentiablePointers;
@@ -4920,6 +5013,29 @@ static std::vector<bool> constantOriginArgsKey(
   return {};
 }
 
+/// The fields of the slots a call passes that its callee may take as holding
+/// only pointers of constant origin (CallOverwriteInfo::constantOriginFields),
+/// in the form the caches key on: empty when there are none or when the
+/// callee takes no argument as one (CacheAnalysis::staticActivity).
+static std::vector<uint64_t>
+constantOriginFieldsKey(const Function *todiff,
+                        const std::vector<uint64_t> &constantOriginFields,
+                        bool runtimeActivity) {
+  const Module *M = todiff->getParent();
+  if (constantOriginFields.empty() || !EnzymeConstOriginWrites ||
+      runtimeActivity || !M->getModuleFlag("enzyme_const_args_disjoint") ||
+      M->getModuleFlag("enzyme_no_tape_arena"))
+    return {};
+  std::vector<uint64_t> key(
+      constantOriginFields.begin(),
+      constantOriginFields.begin() +
+          std::min<size_t>(constantOriginFields.size(), todiff->arg_size()));
+  for (auto fields : key)
+    if (fields)
+      return key;
+  return {};
+}
+
 // For tests of how a caller calls separately compiled derivatives: without a
 // registered provider, take the derivatives of a function with the attribute
 // enzyme_external_derivative from the functions of its module that these
@@ -4979,7 +5095,8 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
     bool runtimeActivity, bool strongZero, unsigned width, bool AtomicAdd,
     bool omp, bool callerProvidesStorage, const MDNode *subsequent_write_tags,
     const DisjointViews &disjointViews,
-    const std::vector<bool> &constantOriginArgs) {
+    const std::vector<bool> &constantOriginArgs,
+    const std::vector<uint64_t> &constantOriginFields) {
 
   TimeTraceScope timeScope("CreateAugmentedPrimal", todiff->getName());
 
@@ -4993,27 +5110,28 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
            !todiff->getReturnType()->isVoidTy());
 
   FnTypeInfo oldTypeInfo = preventTypeAnalysisLoops(oldTypeInfo_, todiff);
-  AugmentedCacheKey tup = {todiff,
-                           retType,
-                           constant_args,
-                           subsequent_calls_may_write,
-                           _overwritten_args,
-                           nowrite_shadows,
-                           returnUsed,
-                           shadowReturnUsed,
-                           oldTypeInfo,
-                           forceAnonymousTape,
-                           AtomicAdd,
-                           omp,
-                           width,
-                           runtimeActivity,
-                           strongZero,
-                           callerProvidesStorage,
-                           subsequent_write_tags,
-                           disjointViews,
-                           constantOriginArgsKey(todiff, constant_args,
-                                                 constantOriginArgs,
-                                                 runtimeActivity)};
+  AugmentedCacheKey tup = {
+      todiff,
+      retType,
+      constant_args,
+      subsequent_calls_may_write,
+      _overwritten_args,
+      nowrite_shadows,
+      returnUsed,
+      shadowReturnUsed,
+      oldTypeInfo,
+      forceAnonymousTape,
+      AtomicAdd,
+      omp,
+      width,
+      runtimeActivity,
+      strongZero,
+      callerProvidesStorage,
+      subsequent_write_tags,
+      disjointViews,
+      constantOriginArgsKey(todiff, constant_args, constantOriginArgs,
+                            runtimeActivity),
+      constantOriginFieldsKey(todiff, constantOriginFields, runtimeActivity)};
 
   if (_overwritten_args.size() != todiff->arg_size()) {
     std::string s;
@@ -5058,10 +5176,11 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
   }
 
   // A separately compiled derivative takes every constant argument as a root
-  // of constant origin, so it serves only a call that passes only such.
+  // of constant origin, and no field of another as one, so it serves only a
+  // call that passes only such roots and no such fields.
   if ((EnzymeExternalAugmented || EnzymeExternalDerivativeAttributes) && !omp &&
       !forceAnonymousTape && hasExternalDerivative(todiff) &&
-      tup.constantOriginArgs.empty()) {
+      tup.constantOriginArgs.empty() && tup.constantOriginFields.empty()) {
     SmallVector<CDIFFE_TYPE, 4> cargs;
     for (auto v : constant_args)
       cargs.push_back((CDIFFE_TYPE)v);
@@ -5163,7 +5282,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
           _overwritten_args, nowrite_shadows, forceAnonymousTape,
           runtimeActivity, strongZero, width, AtomicAdd, omp,
           /*callerProvidesStorage*/ false, subsequent_write_tags, disjointViews,
-          constantOriginArgs);
+          constantOriginArgs, constantOriginFields);
 
       FunctionType *FTy =
           FunctionType::get(aug.fn->getReturnType(), dupargs,
@@ -5539,6 +5658,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
                    gutils);
   CA.disjointViews = disjointViews;
   CA.constantOriginArgs = tup.constantOriginArgs;
+  CA.constantOriginFields = tup.constantOriginFields;
   const CallOverwriteMap overwritten_args_map =
       CA.compute_overwritten_args_for_callsites();
   gutils->overwritten_args_map_ptr = &overwritten_args_map;
@@ -6930,6 +7050,8 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
   key.constantOriginArgs =
       constantOriginArgsKey(key.todiff, key.constant_args,
                             key.constantOriginArgs, key.runtimeActivity);
+  key.constantOriginFields = constantOriginFieldsKey(
+      key.todiff, key.constantOriginFields, key.runtimeActivity);
   if (augmenteddata && augmenteddata->usesCallerTapeArena)
     key.callerStorageLayout = augmenteddata;
 
@@ -6958,6 +7080,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
     bool mayAsk =
         !prevFunction && !omp && !key.forceAnonymousTape &&
         hasExternalDerivative(key.todiff) && key.constantOriginArgs.empty() &&
+        key.constantOriginFields.empty() &&
         (key.mode == DerivativeMode::ReverseModeCombined || externalAugmented);
     Function *provided = nullptr;
     if (EnzymeExternalGradient && (mayAsk || externalAugmented)) {
@@ -7069,7 +7192,8 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
           key.subsequent_calls_may_write, key.overwritten_args, nowrite_shadows,
           /*forceAnonymousTape*/ false, key.runtimeActivity, key.strongZero,
           key.width, key.AtomicAdd, omp, /*callerProvidesStorage*/ false,
-          key.subsequent_write_tags, key.disjointViews, key.constantOriginArgs);
+          key.subsequent_write_tags, key.disjointViews, key.constantOriginArgs,
+          key.constantOriginFields);
 
       SmallVector<Value *, 4> fwdargs;
       for (auto &a : NewF->args())
@@ -7775,6 +7899,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
                    _overwritten_argsPP, key.mode, omp, gutils);
   CA.disjointViews = key.disjointViews;
   CA.constantOriginArgs = key.constantOriginArgs;
+  CA.constantOriginFields = key.constantOriginFields;
   const CallOverwriteMap overwritten_args_map =
       augmenteddata ? augmenteddata->overwritten_args_map
                     : CA.compute_overwritten_args_for_callsites();
