@@ -13478,6 +13478,7 @@ struct BypassPort {
 // deletes its use blocks. Only ancestors of changed layers need new
 // summaries, including for starts inside loops.
 class BypassLayers {
+  size_t &wideWork;
   using Row = uint64_t;
   static Row bit(unsigned i) { return Row(1) << i; }
 
@@ -13507,6 +13508,8 @@ class BypassLayers {
     unsigned end = 2 * width;
     SmallVector<BypassPort *, 32> work;
     for (auto *v : gap.ports) {
+      if (gap.dirty)
+        wideWork += 1 + v->out.size() + v->in.size();
       v->targets = 0;
       if (v->blocked)
         continue;
@@ -13631,6 +13634,7 @@ class BypassLayers {
       if (!budget)
         return std::nullopt;
       --budget;
+      ++wideWork;
       if (seen.insert(byDepth[i]).second)
         work.push_back(byDepth[i]);
     }
@@ -13641,6 +13645,7 @@ class BypassLayers {
       if (v->out.size() > budget)
         return std::nullopt;
       budget -= v->out.size();
+      wideWork += v->out.size();
       for (auto *succ : v->out)
         if (succ->depth >= first && seen.insert(succ).second)
           work.push_back(succ);
@@ -13733,7 +13738,7 @@ class BypassLayers {
   }
 
 public:
-  explicit BypassLayers(BypassPort &entry) {
+  BypassLayers(BypassPort &entry, size_t &wideWork) : wideWork(wideWork) {
     SmallVector<BypassPort *, 32> work, next, order;
     enqueue(&entry, next);
     while (!next.empty()) {
@@ -13910,15 +13915,16 @@ class BypassRegions {
 
     bool search(BypassPort *start, BypassPort *stop, bool escape,
                 ArrayRef<BypassPort *> blocked,
-                const DenseMap<BypassPort *, unsigned> &lost) {
+                const DenseMap<BypassPort *, unsigned> &lost, size_t &wideWork) {
       if (!index)
-        index = std::make_unique<BypassLayers>(entry);
+        index = std::make_unique<BypassLayers>(entry, wideWork);
       return index->bypass(start, stop, escape ? &entry : nullptr, blocked, lost);
     }
   };
 
   DenseMap<BasicBlock *, Vertex> vertices;
   std::deque<Region> regions;
+  size_t wideWork = 0, budget = 0;
 
   // Iterative low-link DFS. Until the second traversal, first is the
   // discovery number and last is the lowest number reachable by a back
@@ -13986,8 +13992,10 @@ public:
     auto *entry = &f.getEntryBlock();
     for (auto *bb : depth_first(entry))
       vertices[bb].port.returns = isa<ReturnInst>(bb->getTerminator());
+    budget = vertices.size();
     for (auto &item : vertices)
       for (auto *succ : successors(item.first)) {
+        ++budget;
         auto &dest = vertices.find(succ)->second;
         item.second.adjacent.push_back(&dest);
         dest.adjacent.push_back(&item.second);
@@ -14017,6 +14025,10 @@ public:
     for (auto &r : reverse(regions))
       r.findExits();
   }
+
+  // Count frontier probes and the size of recomputed wide gaps. Each
+  // query can overrun the budget by at most one pass over the regions.
+  bool expensive() const { return wideWork >= budget; }
 
   // For k use blocks, sort once and charge each failed interval to
   // its single removal. Total query work is O((k+1) log(V+1)) plus
@@ -14081,8 +14093,8 @@ public:
       if (r == top)
         return r->search(&source.port, target,
                          r->outside || (stop && !r->contains(sink)), closed,
-                         lost);
-      if (!r->search(&r->entry, target, false, closed, lost))
+                         lost, wideWork);
+      if (!r->search(&r->entry, target, false, closed, lost, wideWork))
         failed.push_back(r);
     }
 
@@ -14093,6 +14105,298 @@ public:
         stop = nullptr;
     }
     return remaining || source.outside || stop;
+  }
+};
+
+// Once repeated searches inside wide gaps pay for another pass, share
+// them across the whole returning DAG. Use a persistent version per
+// longest-path rank: which users are masked can change between queries.
+class BypassCuts {
+  struct Interval {
+    unsigned begin = 0, end = 0;
+    bool contains(unsigned i) const { return begin <= i && i < end; }
+    void include(unsigned i) {
+      begin = std::min(begin, i);
+      end = std::max(end, i + 1);
+    }
+    void merge(Interval b) {
+      begin = std::min(begin, b.begin);
+      end = std::max(end, b.end);
+    }
+    bool outside(Interval b) const { return begin < b.begin || end > b.end; }
+  };
+  struct Vertex {
+    Interval dom, post;
+    unsigned rank = 0;
+  };
+  DenseMap<BasicBlock *, unsigned> ids;
+  std::vector<Vertex> vertices;
+
+  // A leaf represents a tail at or before rank d. Bound all its heads
+  // in dominator order, and just those strictly past d in postdominator
+  // order. Empty extrema never witness a path, even against [0,0).
+  struct Heads {
+    Interval all{~0u, 0}, across{~0u, 0};
+    void merge(const Heads &b) {
+      all.merge(b.all);
+      across.merge(b.across);
+    }
+  };
+  struct Node {
+    Heads heads;
+    size_t left = 0, right = 0;
+  };
+  std::deque<Node> nodes;
+  std::vector<size_t> roots;
+  unsigned limit = 0;
+
+  // Copy only nodes shared with a previous version. Deque references
+  // stay valid while descending. Node zero denotes an empty subtree.
+  void update(size_t &n, unsigned lo, unsigned hi, unsigned at,
+              const Heads &value, size_t first) {
+    if (n < first) {
+      nodes.push_back(nodes[n]);
+      n = nodes.size() - 1;
+    }
+    auto &node = nodes[n];
+    if (hi - lo == 1) {
+      node.heads = value;
+      return;
+    }
+    unsigned mid = lo + (hi - lo) / 2;
+    if (at < mid)
+      update(node.left, lo, mid, at, value, first);
+    else
+      update(node.right, mid, hi, at, value, first);
+    node.heads = nodes[node.left].heads;
+    node.heads.merge(nodes[node.right].heads);
+  }
+
+  bool witness(size_t n, unsigned lo, unsigned hi, Interval range,
+               Interval start, Interval late) const {
+    if (!n || hi <= range.begin || range.end <= lo)
+      return false;
+    auto &node = nodes[n];
+    if (range.begin <= lo && hi <= range.end)
+      return node.heads.all.outside(start) || node.heads.across.outside(late);
+    unsigned mid = lo + (hi - lo) / 2;
+    return witness(node.left, lo, mid, range, start, late) ||
+           witness(node.right, mid, hi, range, start, late);
+  }
+
+  // The supplied postdominator tree can include non-returning exits.
+  // On the DAG, insert vertices in postorder under the LCA of their
+  // successors, starting with the artificial normal exit (id zero).
+  void numberPostDom(const std::vector<SmallVector<unsigned, 2>> &edges) {
+    unsigned count = vertices.size();
+    std::vector<unsigned> depth(count), size(count, 1), next(count);
+    std::vector<std::vector<unsigned>> up;
+    for (unsigned n = count; n; n >>= 1)
+      up.emplace_back(count);
+    for (unsigned i = 1; i < count; ++i) {
+      unsigned p = edges[i].front();
+      for (unsigned v : drop_begin(edges[i])) {
+        if (depth[p] < depth[v])
+          std::swap(p, v);
+        unsigned delta = depth[p] - depth[v];
+        for (unsigned j = 0; delta; ++j, delta >>= 1)
+          if (delta & 1)
+            p = up[j][p];
+        if (p == v)
+          continue;
+        for (auto &row : reverse(up))
+          if (row[p] != row[v]) {
+            p = row[p];
+            v = row[v];
+          }
+        p = up[0][p];
+      }
+      depth[i] = depth[p] + 1;
+      up[0][i] = p;
+      for (unsigned j = 1; j < up.size(); ++j)
+        up[j][i] = up[j - 1][up[j - 1][i]];
+    }
+    // A parent always has a smaller id. Reserve its children's
+    // disjoint preorder intervals without recursing down long chains.
+    for (unsigned i = count - 1; i; --i)
+      size[up[0][i]] += size[i];
+    next[0] = 1;
+    for (unsigned i = 1; i < count; ++i) {
+      auto &pos = next[up[0][i]];
+      vertices[i].post = {pos, pos + size[i]};
+      next[i] = pos + 1;
+      pos += size[i];
+    }
+  }
+
+public:
+  BypassCuts(Function &f, DominatorTree &dt) {
+    SmallVector<BasicBlock *, 32> work;
+    for (auto &bb : f)
+      if (isa<ReturnInst>(bb.getTerminator()) && dt.getNode(&bb)) {
+        ids[&bb] = 0;
+        work.push_back(&bb);
+      }
+    while (!work.empty())
+      for (auto *pred : predecessors(work.pop_back_val()))
+        if (dt.getNode(pred) && ids.try_emplace(pred, 0).second)
+          work.push_back(pred);
+    if (ids.empty())
+      return;
+
+    SmallVector<BasicBlock *, 32> order = {nullptr};
+    for (auto *bb : post_order(&f.getEntryBlock())) {
+      auto it = ids.find(bb);
+      if (it != ids.end()) {
+        it->second = order.size();
+        order.push_back(bb);
+      }
+    }
+    // Every entry path to a retained vertex extends to a return, so
+    // removing non-returning vertices preserves forward dominance.
+    dt.updateDFSNumbers();
+    limit = dt.getRootNode()->getDFSNumOut() + 1;
+    vertices.resize(order.size());
+    vertices[0].dom.begin = limit;
+    vertices[0].rank = ~0u;
+    std::vector<SmallVector<unsigned, 2>> edges(order.size());
+    std::vector<unsigned> seen(order.size());
+    unsigned last = 0;
+    for (unsigned i = order.size() - 1; i; --i) {
+      auto *bb = order[i];
+      auto *node = dt.getNode(bb);
+      auto &u = vertices[i];
+      u.dom = {node->getDFSNumIn(), node->getDFSNumOut()};
+      last = std::max(last, u.rank);
+      if (isa<ReturnInst>(bb->getTerminator()))
+        edges[i].push_back(0);
+      for (auto *succ : successors(bb)) {
+        unsigned v = ids.lookup(succ);
+        if (!v || seen[v] == i)
+          continue;
+        if (v >= i)
+          return; // A cycle on a returning path. Keep the region search.
+        seen[v] = i;
+        vertices[v].rank = std::max(vertices[v].rank, u.rank + 1);
+        edges[i].push_back(v);
+      }
+    }
+    numberPostDom(edges);
+
+    // One insertion per tail, one change per distinct real head rank.
+    // Scan backwards so a change at d already excludes all heads at d.
+    struct Change {
+      unsigned at;
+      Heads value;
+    };
+    std::vector<std::vector<Change>> changes(last + 1);
+    for (unsigned i = 1; i < order.size(); ++i) {
+      auto &out = edges[i];
+      llvm::sort(out, [&](unsigned a, unsigned b) {
+        return vertices[a].rank > vertices[b].rank;
+      });
+      Heads value;
+      for (unsigned v : out)
+        value.all.include(vertices[v].dom.begin);
+      unsigned at = vertices[i].dom.begin;
+      unsigned prev = ~0u;
+      for (unsigned v : out) {
+        unsigned rank = vertices[v].rank;
+        if (rank != prev)
+          changes[rank].push_back({at, value});
+        value.across.include(vertices[v].post.begin);
+        prev = rank;
+      }
+      changes[vertices[i].rank].push_back({at, value});
+    }
+    nodes.emplace_back();
+    size_t root = 0;
+    for (auto &batch : changes) {
+      size_t first = nodes.size();
+      for (auto &change : batch)
+        update(root, 0, limit, change.at, change.value, first);
+      roots.push_back(root);
+    }
+  }
+
+  // O((V+E) log(V+1)) setup and space, O((k+1) log(V+1)) per query.
+  std::optional<bool> bypass(BasicBlock *start, BasicBlock *stop,
+                             const SmallPtrSetImpl<BasicBlock *> &blocked) const {
+    if (roots.empty() || !ids.count(start) || (stop && !ids.count(stop)))
+      return std::nullopt;
+    // A real stop postdominates the start and every returning use.
+    // A normal suffix from it cannot visit a use: it would have to
+    // revisit the stop, impossible on a DAG.
+    Interval source = vertices[ids.lookup(start)].dom;
+    SmallVector<const Vertex *, 8> uses;
+    for (auto *bb : blocked) {
+      if (bb == start || bb == stop)
+        return false;
+      if (unsigned id = ids.lookup(bb)) {
+        auto &v = vertices[id];
+        if (!source.contains(v.dom.begin))
+          return std::nullopt;
+        uses.push_back(&v);
+      }
+    }
+    if (uses.empty())
+      return true;
+
+    // First discard redundant blockers in dominator order. Any path
+    // visiting a discarded use already visits a retained ancestor.
+    llvm::sort(uses, [](const Vertex *a, const Vertex *b) {
+      return a->dom.begin < b->dom.begin;
+    });
+    unsigned end = 0, count = 0;
+    for (auto *v : uses)
+      if (v->dom.begin >= end) {
+        end = v->dom.end;
+        uses[count++] = v;
+      }
+    uses.resize(count);
+    // Any three ranks admit a median d with at most one exception
+    // on either side. Also admit arbitrarily many blockers at d.
+    unsigned d = 0, second = 0;
+    for (auto *v : uses) {
+      if (v->rank >= d) {
+        second = d;
+        d = v->rank;
+      } else {
+        second = std::max(second, v->rank);
+      }
+    }
+    if (count > 1)
+      d = second;
+    Interval late;
+    bool early = false;
+    for (auto *v : uses) {
+      if (v->rank > d)
+        late = v->post;
+      if (v->rank < d) {
+        if (early)
+          return std::nullopt;
+        early = true;
+      }
+    }
+
+    // At or before d, the reachable tails inside D(start) are exactly
+    // those outside the forbidden subtrees. An earlier blocker can be
+    // avoided iff it does not dominate the tail. A blocker at d can
+    // only remove itself at these ranks. An edge leaving D(start) even
+    // before d escapes all blockers: reaching one would contradict
+    // dominance, since it cannot revisit start. Otherwise the first
+    // edge across d must have a suffix avoiding the lone late blocker.
+    unsigned pos = source.begin;
+    for (auto *v : uses) {
+      if (v->rank > d)
+        continue;
+      if (pos < v->dom.begin &&
+          witness(roots[d], 0, limit, {pos, v->dom.begin}, source, late))
+        return true;
+      pos = v->dom.end;
+    }
+    return pos < source.end &&
+           witness(roots[d], 0, limit, {pos, source.end}, source, late);
   }
 };
 
@@ -14120,6 +14424,7 @@ class BypassGraph {
   DenseMap<BasicBlock *, Vertex> graph;
   size_t residual = 0;
   std::optional<BypassRegions> regions;
+  std::optional<BypassCuts> cuts;
 
   Path *join(Path::Kind kind, Path *l, Path *r) {
     if (kind == Path::Series && (!l || !r))
@@ -14234,13 +14539,18 @@ public:
   }
 
   bool bypass(BasicBlock *start, BasicBlock *sink, PostDominatorTree &pdt,
-              const SmallPtrSetImpl<BasicBlock *> &blocked) {
+              const SmallPtrSetImpl<BasicBlock *> &blocked, DominatorTree &dt) {
     // When the reduced graph is still expensive, index the original CFG.
     // Charge at most one final search past the threshold. Fully reduced
     // paths have no residual edges and never need this second index.
     if (!regions && residual >= graph.size())
       regions.emplace(*start->getParent());
     if (regions) {
+      if (!cuts && regions->expensive())
+        cuts.emplace(*start->getParent(), dt);
+      if (cuts)
+        if (auto result = cuts->bypass(start, sink, blocked))
+          return *result;
       if (auto result = regions->bypass(start, sink, blocked))
         return *result;
     }
@@ -14385,7 +14695,7 @@ hasConditionalUses(const Instruction &I, DominatorTree &DT,
   if (analysis.edgesVisited >= analysis.blocks) {
     if (!analysis.graph)
       analysis.graph.emplace(*common->getParent(), PDT);
-    return analysis.graph->bypass(common, sink, PDT, blocked);
+    return analysis.graph->bypass(common, sink, PDT, blocked, DT);
   }
 
   // Each block is visited once; the use blocks are never entered.
