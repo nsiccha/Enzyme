@@ -3514,12 +3514,34 @@ void calculateUnusedValuesInFunction(
     return false;
   };
 
+  // The augmented forward pass hands an augmented call the primal of every
+  // argument, also of one that the callee's reverse pass never reads
+  // (callIgnoresPrimalInReverse). That argument is then not needed in the
+  // reverse pass, so it is not taped, but the forward pass must still compute
+  // it, even where the call itself has no side effect and its result is unused:
+  // the call is augmented all the same (shouldAugmentCall).
+  auto passedToAugmentedCall = [&](const Value *val) {
+    if (mode != DerivativeMode::ReverseModePrimal)
+      return false;
+    for (const Use &U : val->uses()) {
+      auto CI = dyn_cast<CallInst>(U.getUser());
+      if (!CI || !CI->isArgOperand(&U))
+        continue;
+      if (oldUnreachable.count(CI->getParent()))
+        continue;
+      if (DifferentialUseAnalysis::callIgnoresPrimalInReverse(
+              gutils, *CI, CI->getArgOperandNo(&U)))
+        return true;
+    }
+    return false;
+  };
+
   calculateUnusedValues(
       func, unnecessaryValues, unnecessaryInstructions, returnValue,
       [&](const Value *val) {
         bool ivn = DifferentialUseAnalysis::is_value_needed_in_reverse<
             QueryType::Primal>(gutils, val, mode, PrimalSeen, oldUnreachable);
-        return ivn;
+        return ivn || passedToAugmentedCall(val);
       },
       [&](const Instruction *inst) {
         if (auto II = dyn_cast<IntrinsicInst>(inst)) {
@@ -3746,7 +3768,7 @@ void calculateUnusedValuesInFunction(
 
         bool ivn = DifferentialUseAnalysis::is_value_needed_in_reverse<
             QueryType::Primal>(gutils, inst, mode, PrimalSeen, oldUnreachable);
-        if (ivn) {
+        if (ivn || passedToAugmentedCall(inst)) {
           return UseReq::Need;
         }
         return UseReq::Recur;
