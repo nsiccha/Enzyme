@@ -3460,6 +3460,14 @@ static TypeTree OutermostEntries(const TypeTree &T) {
   return Result;
 }
 
+/// Whether \p T says no more than that every byte may be anything, as for a
+/// constant such as 0, 0.0, -1 or undef.
+static bool IsAnythingEverywhere(const TypeTree &T) {
+  return T.getMapping().size() == 1 &&
+         T.getMapping().begin()->first == std::vector<int>({-1}) &&
+         T.getMapping().begin()->second == BaseType::Anything;
+}
+
 /// Intersect facts about a finite value using the same outer offsets on both
 /// sides. Separate updates can give a vector {0:double, 8:double} while another
 /// value has {-1:double}; a constant such as <1.0, 0.0> also has explicit offsets.
@@ -3679,9 +3687,7 @@ void TypeAnalyzer::visitPHINode(PHINode &phi) {
       // loaded as one i64); join it byte by byte instead, keeping the other
       // value's outermost entries as a [-1] entry would.
       bool AnythingConstant =
-          isa<Constant>(UniqueValues[i]) && newData.getMapping().size() == 1 &&
-          newData.getMapping().begin()->first == std::vector<int>({-1}) &&
-          newData[{-1}] == BaseType::Anything;
+          isa<Constant>(UniqueValues[i]) && IsAnythingEverywhere(newData);
       if (set) {
         if (AnythingConstant) {
           PhiTypes = OutermostEntries(PhiTypes);
@@ -4156,6 +4162,20 @@ void TypeAnalyzer::visitSelectInst(SelectInst &I) {
     IntersectValueTypes(any, getAnalysis(I.getFalseValue()).JustAnything(),
                        I.getType(), DL);
     vd |= any;
+    // A floating-point select between a value and a constant that may be
+    // anything (0.0, undef, zeroinitializer) has the value's type, as a phi of
+    // the two does (visitPHINode): the constant's bytes are valid as any type,
+    // so the result has that type whichever arm is chosen. Julia's IEEE
+    // max(x, 0.0) is such a select: it tests the sign bit of x instead of
+    // comparing x with 0.0, so the min/max case above does not apply. An
+    // integer select still needs evidence that it remains an integer (below).
+    if (I.getType()->isFPOrFPVectorTy()) {
+      Value *Arms[2] = {I.getTrueValue(), I.getFalseValue()};
+      for (int i = 0; i < 2; ++i)
+        if (isa<Constant>(Arms[i]) &&
+            IsAnythingEverywhere(getAnalysis(Arms[i])))
+          vd |= OutermostEntries(getAnalysis(Arms[1 - i]).PurgeAnything());
+    }
     if (I.getType()->isIntOrIntVectorTy()) {
       auto getIntType = [&](Value *v) {
         return I.getType()->isIntegerTy() ? getAnalysis(v).Inner0()
