@@ -110,11 +110,13 @@ attributes #8 = { noreturn nounwind }
 ; CHECK-NEXT:   %iv.next_unwrap = add nuw nsw i64 %"iv'ac.0", 1
 ; CHECK-NEXT:   %conv_unwrap = sitofp i64 %iv.next_unwrap to double
 ; CHECK-NEXT:   %[[d0diffepow:.+]] = fdiv fast double %"add'de.0", %conv_unwrap
+; CHECK-NEXT:   %[[isyzero:.+]] = fcmp fast oeq double %conv_unwrap, 0.000000e+00
 ; CHECK-NEXT:   %[[fsub:.+]] = fsub fast double %conv_unwrap, 1.000000e+00
 ; CHECK-NEXT:   %[[pow:.+]] = call fast double @llvm.pow.f64(double %x, double %[[fsub]])
 ; CHECK-NEXT:   %[[fmul:.+]] = fmul fast double %conv_unwrap, %[[pow]]
 ; CHECK-NEXT:   %[[fmul2:.+]] = fmul fast double %[[d0diffepow]], %[[fmul]] 
-; CHECK-NEXT:   %[[fadd]] = fadd fast double %"x'de.0", %[[fmul2]]
+; CHECK-NEXT:   %[[guarded:.+]] = select fast i1 %[[isyzero]], double 0.000000e+00, double %[[fmul2]]
+; CHECK-NEXT:   %[[fadd]] = fadd fast double %"x'de.0", %[[guarded]]
 ; CHECK-NEXT:   %[[cmp:.+]] = icmp eq i64 %"iv'ac.0", 0
 ; CHECK-NEXT:   %[[sel]] = select{{( fast)?}} i1 %[[cmp]], double 0.000000e+00, double %"add'de.0"
 ; CHECK-NEXT:   br i1 %[[cmp]], label %invertentry, label %incinvertfor.body

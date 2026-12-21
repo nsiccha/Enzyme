@@ -120,11 +120,13 @@ attributes #8 = { noreturn nounwind }
 ; CHECK-NEXT:   %_unwrap = trunc i64 %iv.next_unwrap to i32
 ; CHECK-NEXT:   %conv_unwrap = sitofp i32 %_unwrap to double
 ; CHECK-NEXT:   %[[d0diffez:.+]] = fdiv fast double %1, %conv_unwrap
+; CHECK-NEXT:   %[[isyzero:.+]] = fcmp fast oeq double %conv_unwrap, 0.000000e+00
 ; CHECK-NEXT:   %[[i3:.+]] = fsub fast double %conv_unwrap, 1.000000e+00
 ; CHECK-NEXT:   %[[i4:.+]] = call fast double @llvm.pow.f64(double %x, double %[[i3]])
 ; CHECK-NEXT:   %[[i5:.+]] = fmul fast double %conv_unwrap, %[[i4]]
 ; CHECK-NEXT:   %[[i6:.+]] = fmul fast double %[[d0diffez]], %[[i5]]
-; CHECK-NEXT:   %[[i7]] = fadd fast double %"x'de.1", %[[i6]]
+; CHECK-NEXT:   %[[guarded:.+]] = select fast i1 %[[isyzero]], double 0.000000e+00, double %[[i6]]
+; CHECK-NEXT:   %[[i7]] = fadd fast double %"x'de.1", %[[guarded]]
 ; CHECK-NEXT:   %[[i8:.+]] = icmp eq i64 %"iv'ac.0", 0
 ; CHECK-NEXT:   %[[i9:.+]] = select{{( fast)?}} i1 %[[i8]], double 0.000000e+00, double %1
 ; CHECK-NEXT:   br i1 %[[i8]], label %invertentry, label %incinvertfor.body

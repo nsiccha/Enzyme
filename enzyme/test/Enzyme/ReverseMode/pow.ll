@@ -22,17 +22,19 @@ declare double @__enzyme_autodiff(double (double, double)*, ...)
 
 ; CHECK: define internal {{(dso_local )?}}{ double, double } @diffetester(double %x, double %y, double %differeturn)
 ; CHECK-NEXT: entry:
+; CHECK-NEXT:   %[[isyzero:.+]] = fcmp fast oeq double %y, 0.000000e+00
 ; CHECK-NEXT:   %[[ym1:.+]] = fsub fast double %y, 1.000000e+00
 ; CHECK-NEXT:   %[[newpow:.+]] = call fast double @llvm.pow.f64(double %x, double %[[ym1]])
 ; CHECK-NEXT:   %[[newpowdret:.+]] = fmul fast double %y, %[[newpow]]
 ; CHECK-NEXT:   %[[dx:.+]] = fmul fast double %differeturn, %[[newpowdret]]
+; CHECK-NEXT:   %[[guardeddx:.+]] = select fast i1 %[[isyzero]], double 0.000000e+00, double %[[dx]]
 ; CHECK-NEXT:   %[[isxzero:.+]] = fcmp fast oeq double %x, 0.000000e+00
 ; CHECK-NEXT:   %[[origpow:.+]] = call fast double @llvm.pow.f64(double %x, double %y)
 ; CHECK-NEXT:   %[[logy:.+]] = call fast double @llvm.log.f64(double %x)
 ; CHECK-NEXT:   %[[origpowdret:.+]] = fmul fast double %[[origpow]], %[[logy]]
 ; CHECK-NEXT:   %[[guardeddy:.+]] = select fast i1 %[[isxzero]], double 0.000000e+00, double %[[origpowdret]]
 ; CHECK-NEXT:   %[[dy:.+]] = fmul fast double %differeturn, %[[guardeddy]]
-; CHECK-NEXT:   %[[interres:.+]] = insertvalue { double, double } undef, double %[[dx:.+]], 0
+; CHECK-NEXT:   %[[interres:.+]] = insertvalue { double, double } undef, double %[[guardeddx]], 0
 ; CHECK-NEXT:   %[[finalres:.+]] = insertvalue { double, double } %[[interres]], double %[[dy:.+]], 1
 ; CHECK-NEXT:   ret { double, double } %[[finalres]]
 ; CHECK-NEXT: }

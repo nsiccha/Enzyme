@@ -134,11 +134,13 @@ attributes #8 = { noreturn nounwind }
 ; SHARED-NEXT:   %iv.next_unwrap = add nuw nsw i64 %"iv'ac.0", 1
 ; SHARED-NEXT:   %conv_unwrap = sitofp i64 %iv.next_unwrap to double
 ; SHARED-NEXT:   %[[d0diffea2:.+]] = fdiv fast double %4, %conv_unwrap
+; SHARED-NEXT:   %[[isyzero:.+]] = fcmp fast oeq double %conv_unwrap, 0.000000e+00
 ; SHARED-NEXT:   %[[i7:.+]] = fsub fast double %conv_unwrap, 1.000000e+00
 ; SHARED-NEXT:   %[[i8:.+]] = call fast double @llvm.pow.f64(double %x, double %[[i7]])
 ; SHARED-NEXT:   %[[i9:.+]] = fmul fast double %conv_unwrap, %[[i8]]
 ; SHARED-NEXT:   %[[i10:.+]] = fmul fast double %[[d0diffea2]], %[[i9]]
-; SHARED-NEXT:   %[[i11]] = fadd fast double %"x'de.1", %[[i10]]
+; SHARED-NEXT:   %[[guarded:.+]] = select fast i1 %[[isyzero]], double 0.000000e+00, double %[[i10]]
+; SHARED-NEXT:   %[[i11]] = fadd fast double %"x'de.1", %[[guarded]]
 ; SHARED-NEXT:   %[[i12:.+]] = icmp eq i64 %"iv'ac.0", 0
 ; SHARED-NEXT:   %[[i13:.+]] = select{{( fast)?}} i1 %[[i12]], double 0.000000e+00, double %4
 ; SHARED-NEXT:   br i1 %[[i12]], label %invertentry, label %incinvertfor.body

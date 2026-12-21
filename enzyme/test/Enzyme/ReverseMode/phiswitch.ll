@@ -71,10 +71,12 @@ bb13:                                             ; preds = %bb12, %bb9, %bb8, %
 
 ; CHECK: invertbb9:                                        ; preds = %bb
 ; CHECK-NEXT:   %ti5_unwrap = uitofp i64 %i5 to double
+; CHECK-NEXT:   %[[isyzero:.+]] = fcmp fast oeq double %ti5_unwrap, 0.000000e+00
 ; CHECK-NEXT:   %[[i9:.+]] = fsub fast double %ti5_unwrap, 1.000000e+00
 ; CHECK-NEXT:   %[[i10:.+]] = call fast double @llvm.pow.f64(double %arg, double %[[i9]])
 ; CHECK-NEXT:   %[[i11:.+]] = fmul fast double %ti5_unwrap, %[[i10]]
 ; CHECK-NEXT:   %[[i12:.+]] = fmul fast double %4, %[[i11]]
-; CHECK-NEXT:   %[[i13]] = fadd fast double %3, %[[i12]]
+; CHECK-NEXT:   %[[sum:.+]] = fadd fast double %3, %[[i12]]
+; CHECK-NEXT:   %[[i13]] = select fast i1 %[[isyzero]], double %3, double %[[sum]]
 ; CHECK-NEXT:   br label %invertbb
 ; CHECK-NEXT: }

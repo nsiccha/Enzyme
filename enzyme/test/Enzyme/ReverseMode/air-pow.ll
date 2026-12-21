@@ -28,17 +28,19 @@ declare float @__enzyme_autodiff(float (float, float)*, ...)
 
 ; CHECK: define internal {{(dso_local )?}}{ float, float } @diffetester(float %x, float %y, float %differeturn)
 ; CHECK-NEXT: entry:
+; CHECK-NEXT:   %[[isyzero:.+]] = fcmp fast oeq float %y, 0.000000e+00
 ; CHECK-NEXT:   %[[ym1:.+]] = fsub fast float %y, 1.000000e+00
 ; CHECK-NEXT:   %[[newpow:.+]] = call fast float @air.pow.f32(float %x, float %[[ym1]])
 ; CHECK-NEXT:   %[[newpowdret:.+]] = fmul fast float %y, %[[newpow]]
 ; CHECK-NEXT:   %[[dx:.+]] = fmul fast float %differeturn, %[[newpowdret]]
+; CHECK-NEXT:   %[[guardeddx:.+]] = select fast i1 %[[isyzero]], float 0.000000e+00, float %[[dx]]
 ; CHECK-NEXT:   %[[isxzero:.+]] = fcmp fast oeq float %x, 0.000000e+00
 ; CHECK-NEXT:   %[[origpow:.+]] = call fast float @air.pow.f32(float %x, float %y)
 ; CHECK-NEXT:   %[[logy:.+]] = call fast float @llvm.log.f32(float %x)
 ; CHECK-NEXT:   %[[origpowdret:.+]] = fmul fast float %[[origpow]], %[[logy]]
 ; CHECK-NEXT:   %[[guardeddy:.+]] = select fast i1 %[[isxzero]], float 0.000000e+00, float %[[origpowdret]]
 ; CHECK-NEXT:   %[[dy:.+]] = fmul fast float %differeturn, %[[guardeddy]]
-; CHECK-NEXT:   %[[interres:.+]] = insertvalue { float, float } undef, float %[[dx:.+]], 0
+; CHECK-NEXT:   %[[interres:.+]] = insertvalue { float, float } undef, float %[[guardeddx]], 0
 ; CHECK-NEXT:   %[[finalres:.+]] = insertvalue { float, float } %[[interres]], float %[[dy:.+]], 1
 ; CHECK-NEXT:   ret { float, float } %[[finalres]]
 ; CHECK-NEXT: }

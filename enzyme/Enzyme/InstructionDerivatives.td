@@ -1269,7 +1269,13 @@ def : CallPattern<(Op (Op $x, $y):$z),
 def : IntrPattern<(Op $x, $y),
                   [["pow"]],
                   [
-                    (CheckedMul (DiffeRet), (FMul $y, (Call<(SameFunc)> $x, (FSub $y, (ConstantFP<"1"> $y))))),
+                    // x^0 == 1 for every x, so the base's partial is zero for a zero exponent.
+                    // y * x^(y - 1) would give 0 * Inf = NaN at x == 0 (and NaN at a NaN x).
+                    (Select
+                      (FCmpOEQ $y, (ConstantFP<"0"> $y)),
+                      (ConstantFP<"0"> $x),
+                      (CheckedMul (DiffeRet), (FMul $y, (Call<(SameFunc)> $x, (FSub $y, (ConstantFP<"1"> $y)))))
+                    ),
                     (CheckedMul (DiffeRet),
                       (Select
                         (FCmpOEQ $x, (ConstantFP<"0"> $x)),
