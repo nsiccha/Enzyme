@@ -28,6 +28,7 @@
 #define ENZYME_ADJOINT_GENERATOR_H
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -82,6 +83,10 @@ private:
       &unnecessaryInstructions;
   const llvm::SmallPtrSetImpl<const llvm::Instruction *> &unnecessaryStores;
   const llvm::SmallPtrSetImpl<llvm::BasicBlock *> &oldUnreachable;
+
+  // Cache unit-stride element types once per base, not once per unrolled lane.
+  llvm::DenseMap<llvm::Value *, llvm::SmallPtrSet<llvm::Type *, 2>>
+      unitStrideElements;
 
 public:
   AdjointGenerator(
@@ -4136,6 +4141,31 @@ public:
     return Result;
   }
 
+  /// After unrolling, a[i * N + k] may be indexed as (a + k)[i * N].
+  /// A constant displacement alone does not distinguish an array from an
+  /// unrelated field. Look for an independent walk of a by one element of
+  /// the same type, for example in the remainder loop.
+  bool hasUnitStrideIndex(llvm::Value *array, llvm::Type *element) {
+    using namespace llvm;
+    auto SE = gutils->OrigSE;
+    if (!SE)
+      return false;
+    auto entry = unitStrideElements.try_emplace(array);
+    if (entry.second) {
+      for (auto U : array->users()) {
+        auto G = dyn_cast<GetElementPtrInst>(U);
+        if (!G || G->getFunction() != gutils->oldFunc || !G->isInBounds() ||
+            G->getNumIndices() != 1 ||
+            !G->getOperand(1)->getType()->isIntegerTy())
+          continue;
+        auto AR = dyn_cast<SCEVAddRecExpr>(SE->getSCEV(G->getOperand(1)));
+        if (AR && AR->getStepRecurrence(*SE)->isOne())
+          entry.first->second.insert(G->getSourceElementType());
+      }
+    }
+    return entry.first->second.count(element);
+  }
+
   /// The types of the size bytes at ptr when ptr indexes an array at a
   /// run-time index, as type analysis knows them of the array's elements, or
   /// an empty tree. A record appended to an in-place array,
@@ -4153,7 +4183,7 @@ public:
   /// layout's types where it has them; it is refused when it starts or ends
   /// inside a value. The array is the pointer operand of the getelementptr
   /// nearest ptr with a run-time index; every getelementptr between them adds
-  /// a constant.
+  /// a constant. For an unrolled access, recover the original array below.
   TypeTree typeFromIndexedArray(llvm::Value *ptr, size_t size) {
     using namespace llvm;
     auto &DL = gutils->oldFunc->getParent()->getDataLayout();
@@ -4269,6 +4299,35 @@ public:
     if (!array || period == 0 || period > MaxPeriod)
       return TypeTree();
 
+    TypeTree arrayTT = TR.query(array).Data0();
+    bool unrolled = false;
+    if (!arrayTT.isKnownPastPointer()) {
+      // The shifted base has no layout of its own. Only move back within
+      // one stride, in whole elements, keeping any allocation header out
+      // of the array. Use the actual walk's element size as the period.
+      auto indexed = cast<GEPOperator>(base);
+      auto shift = dyn_cast<GEPOperator>(array);
+      if (indexed->getNumIndices() != 1 || !indexed->isInBounds() || !shift ||
+          !shift->isInBounds() || shift->getNumIndices() != 1)
+        return TypeTree();
+      Type *element = indexed->getSourceElementType();
+      auto allocSize = DL.getTypeAllocSize(element);
+      if (allocSize.isScalable())
+        return TypeTree();
+      uint64_t bytes = allocSize.getFixedValue();
+      APInt offset(BitWidth, 0);
+      if (!bytes || period % bytes || size > bytes ||
+          constOffset.ugt(bytes - size) ||
+          !shift->accumulateConstantOffset(DL, offset) || offset.isNegative() ||
+          offset.isZero() || offset.uge(period) ||
+          offset.getZExtValue() % bytes ||
+          !hasUnitStrideIndex(shift->getPointerOperand(), element))
+        return TypeTree();
+      arrayTT = TR.query(shift->getPointerOperand()).Data0();
+      period = bytes;
+      unrolled = true;
+    }
+
     auto width = [&](ConcreteType CT) -> uint64_t {
       if (auto FT = CT.isFloat())
         return DL.getTypeSizeInBits(FT) / 8;
@@ -4287,7 +4346,6 @@ public:
     SmallVector<ConcreteType, 32> Layout(period,
                                          ConcreteType(BaseType::Unknown));
     SmallVector<int64_t, 32> Start(period, -1);
-    TypeTree arrayTT = TR.query(array).Data0();
     for (const auto &pair : arrayTT.getMapping()) {
       // What a byte points to is not what the byte holds.
       if (pair.first.size() != 1)
@@ -4323,6 +4381,9 @@ public:
       // A byte type analysis knows of no element, as it would leave it
       // unknown in a tree of the call's own.
       if (Start[p] == -1) {
+        // Never extrapolate a partially known range to another lane.
+        if (unrolled)
+          return TypeTree();
         k++;
         continue;
       }
