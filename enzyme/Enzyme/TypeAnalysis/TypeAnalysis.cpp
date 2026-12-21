@@ -1224,10 +1224,21 @@ const TypeTree &TypeAnalyzer::getAnalysis(Value *Val) {
     return analysis[Val];
 
   // Unhandled/unknown Value
-  llvm::errs() << "Error Unknown Value: " << *Val << "\n";
-  assert(0 && "Error Unknown Value: ");
-  llvm_unreachable("Error Unknown Value: ");
-  // return TypeTree();
+  std::string str;
+  raw_string_ostream ss(str);
+  ss << "Error Unknown Value: " << *Val;
+  if (CustomErrorHandler) {
+    Value *ErrVal = (isa<Instruction>(Val) || isa<Argument>(Val) ||
+                     isa<Function>(Val) || isa<GlobalVariable>(Val))
+                        ? Val
+                        : static_cast<Value *>(fntypeinfo.Function);
+    CustomErrorHandler(str.c_str(), wrap(ErrVal), ErrorType::InternalError,
+                       nullptr, nullptr, nullptr);
+    return analysis[Val];
+  }
+  EmitFailure("UnknownValue", DiagnosticLocation(), fntypeinfo.Function,
+              ss.str());
+  return analysis[Val];
 }
 
 void TypeAnalyzer::addToWorkList(Value *Val) {
@@ -1597,6 +1608,11 @@ void TypeAnalyzer::considerTBAA() {
             updateAnalysis(Val, TT, &I);
           }
         }
+      } else if (isa<ExtractValueInst>(I)) {
+        if (auto MD = I.getMetadata("enzyme_truetype")) {
+          size_t Size = (DL.getTypeSizeInBits(I.getType()) + 7) / 8;
+          updateAnalysis(&I, TypeTree::fromTrueTypeMD(MD, Size, DL), &I);
+        }
       }
 
       if (CallBase *call = dyn_cast<CallBase>(&I)) {
@@ -1925,9 +1941,17 @@ void TypeAnalyzer::considerTBAA() {
             TypeTree(BaseType::Integer).Only(flagOffset, compareExchange);
         updateAnalysis(compareExchange, resultType, compareExchange);
       } else {
-        llvm::errs() << " inst: " << I << " vdptr: " << vdptr.str() << "\n";
-        assert(0 && "unknown tbaa instruction user");
-        llvm_unreachable("unknown tbaa instruction user");
+        std::string str;
+        raw_string_ostream ss(str);
+        ss << "unknown tbaa instruction user: inst: " << I
+           << " vdptr: " << vdptr.str();
+        if (CustomErrorHandler) {
+          CustomErrorHandler(str.c_str(), wrap(&I), ErrorType::InternalError,
+                             nullptr, nullptr, nullptr);
+          continue;
+        }
+        EmitFailure("UnknownTBAAUser", I.getDebugLoc(), &I, ss.str());
+        continue;
       }
     }
   }
@@ -2804,7 +2828,9 @@ static const SCEV *valueWhere(Value *V, const SCEVAddRecExpr *AR, const SCEV *C,
   if (S->getType() != AR->getType() || SE.isLoopInvariant(S, L))
     return S;
   auto *Distance = SE.getMinusSCEV(S, AR);
-  return SE.isLoopInvariant(Distance, L) ? SE.getAddExpr(C, Distance) : S;
+  if (SE.isLoopInvariant(Distance, L))
+    return SE.getAddExpr(C, Distance);
+  return S;
 }
 
 // Whether the condition `Cond` cannot be `Taken` in an iteration in which the
@@ -3474,9 +3500,18 @@ void TypeAnalyzer::visitPHINode(PHINode &phi) {
     if ((EnzymeStrictAliasing && !mayJoinDistinctJuliaBoxes(phi)) || seen) {
       auto L = LI.getLoopFor(phi.getParent());
       bool isHeader = L && L->getHeader() == phi.getParent();
+      TypeTree flatUp;
+      if (isHeader) {
+        for (const auto &pair : upVal.getMapping()) {
+          if (pair.first.size() == 1)
+            flatUp.insert(pair.first, pair.second);
+        }
+      }
       for (size_t i = 0, end = phi.getNumIncomingValues(); i < end; ++i) {
         if (!isHeader || !L->contains(phi.getIncomingBlock(i))) {
           updateAnalysis(phi.getIncomingValue(i), upVal, &phi);
+        } else {
+          updateAnalysis(phi.getIncomingValue(i), flatUp, &phi);
         }
       }
     } else {
@@ -4531,16 +4566,25 @@ void TypeAnalyzer::visitAtomicRMWInst(llvm::AtomicRMWInst &I) {
     bool Legal = true;
     LHS.checkedOrIn(Ret, /*PointerIntSame*/ false, Legal);
     if (!Legal) {
-      dump();
-      llvm::errs() << I << "\n";
-      llvm::errs() << "Illegal orIn: " << LHS.str() << " right: " << Ret.str()
-                   << "\n";
-      llvm::errs() << *I.getOperand(0) << " "
-                   << getAnalysis(I.getOperand(0)).str() << "\n";
-      llvm::errs() << *I.getOperand(1) << " "
-                   << getAnalysis(I.getOperand(1)).str() << "\n";
-      assert(0 && "Performed illegal visitAtomicRMWInst::orIn");
-      llvm_unreachable("Performed illegal visitAtomicRMWInst::orIn");
+      std::string str;
+      raw_string_ostream ss(str);
+      if (!CustomErrorHandler) {
+        dump(ss);
+      }
+      ss << I << "\n";
+      ss << "Illegal visitAtomicRMWInst::orIn: " << LHS.str()
+         << " right: " << Ret.str() << "\n";
+      ss << *I.getOperand(0) << " " << getAnalysis(I.getOperand(0)).str()
+         << "\n";
+      ss << *I.getOperand(1) << " " << getAnalysis(I.getOperand(1)).str();
+      if (CustomErrorHandler) {
+        CustomErrorHandler(str.c_str(), wrap(&I),
+                           ErrorType::IllegalTypeAnalysis, (void *)this,
+                           wrap(&I), nullptr);
+        return;
+      }
+      EmitFailure("IllegalUpdateAnalysis", I.getDebugLoc(), &I, ss.str());
+      return;
     }
     Ret = tmp;
     break;
@@ -4682,8 +4726,10 @@ static Type *packedFloatLanes(const DataLayout &dl, Type *T,
 /// two pointers, and -1 for an address with its sign reversed, as in
 /// `offset - src`. A term that is not known to be an address counts 0.
 static int countAddresses(const SCEV *S, TypeAnalyzer &TA) {
-  if (isa<SCEVPtrToIntExpr>(S))
-    return 1;
+  // Only the pointer-to-integer cast (PtrToAddr in LLVM 24) has a pointer
+  // operand. Integer extensions and truncations contribute no address.
+  if (auto *Cast = dyn_cast<SCEVCastExpr>(S))
+    return Cast->getOperand()->getType()->isPointerTy();
   if (auto U = dyn_cast<SCEVUnknown>(S))
     return isa<PtrToIntOperator>(U->getValue()) ||
            TA.getAnalysis(U->getValue()).Inner0() == BaseType::Pointer;
@@ -7902,18 +7948,66 @@ void TypeAnalyzer::visitCallBase(CallBase &call) {
                      TypeTree(BaseType::Integer).Only(-1, &call), &call);
       return;
     }
-    if (funcName == "strlen") {
+    if (funcName == "strlen" || funcName == "wcslen") {
       updateAnalysis(&call, TypeTree(BaseType::Integer).Only(-1, &call), &call);
-      updateAnalysis(call.getOperand(0),
-                     TypeTree(BaseType::Pointer).Only(-1, &call), &call);
+      if (call.arg_size() >= 1)
+        updateAnalysis(call.getArgOperand(0),
+                       TypeTree(BaseType::Pointer).Only(-1, &call), &call);
       return;
     }
-    if (funcName == "strcmp") {
+    if (funcName == "strnlen") {
       updateAnalysis(&call, TypeTree(BaseType::Integer).Only(-1, &call), &call);
-      updateAnalysis(call.getOperand(0),
-                     TypeTree(BaseType::Pointer).Only(-1, &call), &call);
-      updateAnalysis(call.getOperand(1),
-                     TypeTree(BaseType::Pointer).Only(-1, &call), &call);
+      if (call.arg_size() >= 1)
+        updateAnalysis(call.getArgOperand(0),
+                       TypeTree(BaseType::Pointer).Only(-1, &call), &call);
+      if (call.arg_size() >= 2)
+        updateAnalysis(call.getArgOperand(1),
+                       TypeTree(BaseType::Integer).Only(-1, &call), &call);
+      return;
+    }
+    if (funcName == "strcmp" || funcName == "strcoll" ||
+        funcName == "strcasecmp" || funcName == "strspn" ||
+        funcName == "strcspn") {
+      updateAnalysis(&call, TypeTree(BaseType::Integer).Only(-1, &call), &call);
+      if (call.arg_size() >= 1)
+        updateAnalysis(call.getArgOperand(0),
+                       TypeTree(BaseType::Pointer).Only(-1, &call), &call);
+      if (call.arg_size() >= 2)
+        updateAnalysis(call.getArgOperand(1),
+                       TypeTree(BaseType::Pointer).Only(-1, &call), &call);
+      return;
+    }
+    if (funcName == "strncmp" || funcName == "strncasecmp") {
+      updateAnalysis(&call, TypeTree(BaseType::Integer).Only(-1, &call), &call);
+      if (call.arg_size() >= 1)
+        updateAnalysis(call.getArgOperand(0),
+                       TypeTree(BaseType::Pointer).Only(-1, &call), &call);
+      if (call.arg_size() >= 2)
+        updateAnalysis(call.getArgOperand(1),
+                       TypeTree(BaseType::Pointer).Only(-1, &call), &call);
+      if (call.arg_size() >= 3)
+        updateAnalysis(call.getArgOperand(2),
+                       TypeTree(BaseType::Integer).Only(-1, &call), &call);
+      return;
+    }
+    if (funcName == "strchr" || funcName == "strrchr") {
+      updateAnalysis(&call, TypeTree(BaseType::Pointer).Only(-1, &call), &call);
+      if (call.arg_size() >= 1)
+        updateAnalysis(call.getArgOperand(0),
+                       TypeTree(BaseType::Pointer).Only(-1, &call), &call);
+      if (call.arg_size() >= 2)
+        updateAnalysis(call.getArgOperand(1),
+                       TypeTree(BaseType::Integer).Only(-1, &call), &call);
+      return;
+    }
+    if (funcName == "strstr" || funcName == "strpbrk") {
+      updateAnalysis(&call, TypeTree(BaseType::Pointer).Only(-1, &call), &call);
+      if (call.arg_size() >= 1)
+        updateAnalysis(call.getArgOperand(0),
+                       TypeTree(BaseType::Pointer).Only(-1, &call), &call);
+      if (call.arg_size() >= 2)
+        updateAnalysis(call.getArgOperand(1),
+                       TypeTree(BaseType::Pointer).Only(-1, &call), &call);
       return;
     }
     if (funcName == "bcmp") {
@@ -8112,8 +8206,17 @@ void TypeAnalyzer::visitCallBase(CallBase &call) {
             updateAnalysis(call.getArgOperand(i),
                            TypeTree(BaseType::Integer).Only(-1, &call), &call);
           } else {
-            llvm::errs() << *T << " - " << call << "\n";
-            llvm_unreachable("Unknown type for libm");
+            std::string str;
+            raw_string_ostream ss(str);
+            ss << "Unknown type for libm: " << *T << " - " << call;
+            if (CustomErrorHandler) {
+              CustomErrorHandler(str.c_str(), wrap(&call),
+                                 ErrorType::InternalError, nullptr, nullptr,
+                                 nullptr);
+              return;
+            }
+            EmitFailure("UnknownLibmType", call.getDebugLoc(), &call, ss.str());
+            return;
           }
         } else if (auto AT = dyn_cast<ArrayType>(T)) {
           assert(AT->getNumElements() >= 1);
@@ -8127,12 +8230,30 @@ void TypeAnalyzer::visitCallBase(CallBase &call) {
             updateAnalysis(call.getArgOperand(i),
                            TypeTree(BaseType::Integer).Only(-1, &call), &call);
           } else {
-            llvm::errs() << *T << " - " << call << "\n";
-            llvm_unreachable("Unknown type for libm");
+            std::string str;
+            raw_string_ostream ss(str);
+            ss << "Unknown type for libm: " << *T << " - " << call;
+            if (CustomErrorHandler) {
+              CustomErrorHandler(str.c_str(), wrap(&call),
+                                 ErrorType::InternalError, nullptr, nullptr,
+                                 nullptr);
+              return;
+            }
+            EmitFailure("UnknownLibmType", call.getDebugLoc(), &call, ss.str());
+            return;
           }
         } else {
-          llvm::errs() << *T << " - " << call << "\n";
-          llvm_unreachable("Unknown type for libm");
+          std::string str;
+          raw_string_ostream ss(str);
+          ss << "Unknown type for libm: " << *T << " - " << call;
+          if (CustomErrorHandler) {
+            CustomErrorHandler(str.c_str(), wrap(&call),
+                               ErrorType::InternalError, nullptr, nullptr,
+                               nullptr);
+            return;
+          }
+          EmitFailure("UnknownLibmType", call.getDebugLoc(), &call, ss.str());
+          return;
         }
       }
       Type *T = call.getType();
@@ -8185,12 +8306,29 @@ void TypeAnalyzer::visitCallBase(CallBase &call) {
                   .Only(-1, &call),
               &call);
         else {
-          llvm::errs() << *T << " - " << call << "\n";
-          llvm_unreachable("Unknown type for libm");
+          std::string str;
+          raw_string_ostream ss(str);
+          ss << "Unknown type for libm: " << *T << " - " << call;
+          if (CustomErrorHandler) {
+            CustomErrorHandler(str.c_str(), wrap(&call),
+                               ErrorType::InternalError, nullptr, nullptr,
+                               nullptr);
+            return;
+          }
+          EmitFailure("UnknownLibmType", call.getDebugLoc(), &call, ss.str());
+          return;
         }
       } else {
-        llvm::errs() << *T << " - " << call << "\n";
-        llvm_unreachable("Unknown type for libm");
+        std::string str;
+        raw_string_ostream ss(str);
+        ss << "Unknown type for libm: " << *T << " - " << call;
+        if (CustomErrorHandler) {
+          CustomErrorHandler(str.c_str(), wrap(&call), ErrorType::InternalError,
+                             nullptr, nullptr, nullptr);
+          return;
+        }
+        EmitFailure("UnknownLibmType", call.getDebugLoc(), &call, ss.str());
+        return;
       }
       return;
     }
@@ -8820,6 +8958,26 @@ const TypeTree &TypeResults::query(Value *val) const {
   return analyzer->getAnalysis(val);
 }
 
+// A tape can have thousands of entries. Read-only queries can borrow its
+// analyzed tree. Only an explicit type on the instruction needs local storage.
+static std::optional<TypeTree> readTrueType(const TypeResults &TR, Value *Val) {
+  auto *I = dyn_cast<Instruction>(Val);
+  if (!I)
+    return std::nullopt;
+  auto *MD = hasMetadata(I, "enzyme_truetype");
+  if (!MD || !Val->getType()->isSized())
+    return std::nullopt;
+  const auto &DL = TR.getFunction()->getParent()->getDataLayout();
+  size_t Size = (DL.getTypeSizeInBits(Val->getType()) + 7) / 8;
+  return TypeTree::fromTrueTypeMD(MD, Size, DL);
+}
+
+TypeTree TypeResults::queryOrTrueType(Value *val) const {
+  if (auto MetadataType = readTrueType(*this, val))
+    return std::move(*MetadataType);
+  return query(val);
+}
+
 // Returns last non-padding/alignment location of the corresponding subtype T.
 size_t skippedBytes(SmallSet<size_t, 8> &offs, Type *T, const DataLayout &DL,
                     size_t offset = 0) {
@@ -8843,12 +9001,13 @@ size_t skippedBytes(SmallSet<size_t, 8> &offs, Type *T, const DataLayout &DL,
 bool TypeResults::allFloat(Value *val) const {
   assert(val);
   assert(val->getType());
-  const auto &q = query(val);
+  auto MetadataType = readTrueType(*this, val);
+  const TypeTree &q = MetadataType ? *MetadataType : query(val);
   auto dt = q[{-1}];
   if (dt != BaseType::Anything && dt != BaseType::Unknown)
     return dt.isFloat();
 
-  if (val->getType()->isTokenTy() || val->getType()->isVoidTy())
+  if (!val->getType()->isSized())
     return false;
   auto &dl = analyzer->fntypeinfo.Function->getParent()->getDataLayout();
   SmallSet<size_t, 8> offs;
@@ -8872,14 +9031,15 @@ bool TypeResults::allFloat(Value *val) const {
 bool TypeResults::anyFloat(Value *val, bool anythingIsFloat) const {
   assert(val);
   assert(val->getType());
-  const auto &q = query(val);
+  auto MetadataType = readTrueType(*this, val);
+  const TypeTree &q = MetadataType ? *MetadataType : query(val);
   auto dt = q[{-1}];
   if (!anythingIsFloat && dt == BaseType::Anything)
     return false;
   if (dt != BaseType::Anything && dt != BaseType::Unknown)
     return dt.isFloat();
 
-  if (val->getType()->isTokenTy() || val->getType()->isVoidTy())
+  if (!val->getType()->isSized())
     return false;
   auto &dl = analyzer->fntypeinfo.Function->getParent()->getDataLayout();
   SmallSet<size_t, 8> offs;
@@ -8908,14 +9068,27 @@ bool TypeResults::anyFloat(Value *val, bool anythingIsFloat) const {
   return false;
 }
 
+bool TypeResults::anyFloat(StoreInst *SI, bool anythingIsFloat) const {
+  assert(SI && "StoreInst must not be null");
+  auto *sval = SI->getValueOperand();
+  if (auto *MD = hasMetadata(SI, "enzyme_truetype")) {
+    auto &dl = analyzer->fntypeinfo.Function->getParent()->getDataLayout();
+    size_t size = (dl.getTypeSizeInBits(sval->getType()) + 7) / 8;
+    return TypeTree::fromTrueTypeMD(MD, size, dl)
+        .anyFloat(sval, dl, anythingIsFloat);
+  }
+  return anyFloat(sval, anythingIsFloat);
+}
+
 bool TypeResults::anyPointer(Value *val) const {
   assert(val);
   assert(val->getType());
-  const auto &q = query(val);
+  auto MetadataType = readTrueType(*this, val);
+  const TypeTree &q = MetadataType ? *MetadataType : query(val);
   auto dt = q[{-1}];
   if (dt != BaseType::Anything && dt != BaseType::Unknown)
     return dt == BaseType::Pointer;
-  if (val->getType()->isTokenTy() || val->getType()->isVoidTy())
+  if (!val->getType()->isSized())
     return false;
 
   auto &dl = analyzer->fntypeinfo.Function->getParent()->getDataLayout();
@@ -8949,7 +9122,8 @@ ConcreteType TypeResults::intType(size_t num, Value *val, llvm::Instruction *I,
                                   bool pointerIntSame) const {
   assert(val);
   assert(val->getType());
-  const auto &q = query(val);
+  auto MetadataType = readTrueType(*this, val);
+  const TypeTree &q = MetadataType ? *MetadataType : query(val);
   auto dt = q[{0}];
   /*
   size_t ObjSize = 1;
@@ -8976,7 +9150,8 @@ ConcreteType TypeResults::intType(size_t num, Value *val, llvm::Instruction *I,
 Type *TypeResults::addingType(size_t num, Value *val, size_t start) const {
   assert(val);
   assert(val->getType());
-  const auto &q = query(val);
+  auto MetadataType = readTrueType(*this, val);
+  const TypeTree &q = MetadataType ? *MetadataType : query(val);
   Type *ty = q[{-1}].isFloat();
   for (size_t i = start; i < num; ++i) {
     auto ty2 = q[{(int)i}].isFloat();
@@ -9092,10 +9267,19 @@ TypeTree defaultTypeTreeForLLVM(llvm::Type *ET, llvm::Instruction *I,
     return Out;
   }
   // Unhandled/unknown Type
-  llvm::errs() << "Error Unknown Type: " << *ET << "\n";
-  assert(0 && "Error Unknown Type: ");
-  llvm_unreachable("Error Unknown Type: ");
-  // return TypeTree();
+  std::string str;
+  raw_string_ostream ss(str);
+  ss << "Error Unknown Type: " << *ET;
+  if (CustomErrorHandler) {
+    CustomErrorHandler(str.c_str(), wrap(I), ErrorType::InternalError, nullptr,
+                       nullptr, nullptr);
+    return TypeTree();
+  }
+  if (I) {
+    EmitFailure("UnknownType", I->getDebugLoc(), I, ss.str());
+    return TypeTree();
+  }
+  llvm::report_fatal_error(llvm::StringRef(str), /*gen_crash_diag=*/false);
 }
 
 Function *TypeResults::getFunction() const {

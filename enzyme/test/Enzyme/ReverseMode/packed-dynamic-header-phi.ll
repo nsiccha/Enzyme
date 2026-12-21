@@ -23,7 +23,18 @@
 ; CHECK: Ragged cache k: i64, 2 chunks, packed
 ; CHECK: Ragged cache t: double, 2 chunks, packed
 ; CHECK-LABEL: define internal void @differows(
+; The integer buffer must start at null. A separate allocation from a
+; previous call's size can be inactive when differentiating this reverse
+; pass, while the loop-carried pointer needs a shadow. Use that size for
+; the reservation only. Record the actual usage at the end of the nest.
+; CHECK: %[[HINT:.+]] = load atomic i64, ptr @k_groupsizehint0 monotonic
+; CHECK: row:
+; CHECK: %k_groupcapacity.0 = phi i64 [ 0,
+; CHECK: %k_groupbuffer.0 = phi ptr [ null,
 ; CHECK: cell:
+; CHECK: %[[USED:.+]] = add nuw i64 %k_groupused.0,
+; CHECK: %[[NEED:.+]] = call i64 @llvm.umax.i64(i64 %[[USED]], i64 %[[HINT]])
+; CHECK: icmp ugt i64 %[[NEED]], %k_groupcapacity.1
 ; CHECK-NOT: store double %t,
 ; CHECK: __enzyme_reserve_ragged_cache_double.exit:
 ; The state is the second value of the record at the row's start plus the
@@ -34,6 +45,7 @@
 ; CHECK-NEXT: %[[field:.+]] = add nuw i64 %[[record]], 1
 ; CHECK-NEXT: %[[slot:.+]] = getelementptr inbounds double, ptr %{{.+}}, i64 %[[field]]
 ; CHECK-NEXT: store double %t, ptr %[[slot]], align 8
+; CHECK: store atomic i64 %[[USED]], ptr @k_groupsizehint0 monotonic
 
 declare void @__enzyme_autodiff(...)
 
@@ -103,7 +115,7 @@ define void @test(ptr %x, ptr %dx, ptr %y, ptr %dy, ptr %ks, ptr %lengths, i64 %
 ;   d/dy[1] = 16, d/dy[2] = 0
 ; Row 0 runs past the sixteen elements the buffers start with, so the state is
 ; also stored in an iteration that grows its buffer.
-define i32 @main() {
+define i32 @check() {
   call void @test(ptr @x, ptr @dx, ptr @y, ptr @dy, ptr @ks, ptr @lengths, i64 2, double 100.0)
   %px1 = getelementptr double, ptr @dx, i64 1
   %px2 = getelementptr double, ptr @dx, i64 2
@@ -132,5 +144,17 @@ define i32 @main() {
   %all = and i1 %a5, %ok6
   %wrong = xor i1 %all, true
   %status = zext i1 %wrong to i32
+  ret i32 %status
+}
+
+; Repeat with the learned sizes. All multipliers are one, so x and y
+; already have their initial values.
+define i32 @main() {
+  %cold = call i32 @check()
+  store [20 x i64] zeroinitializer, ptr @ks
+  store [20 x double] zeroinitializer, ptr @dx
+  store [4 x double] zeroinitializer, ptr @dy
+  %warm = call i32 @check()
+  %status = or i32 %cold, %warm
   ret i32 %status
 }

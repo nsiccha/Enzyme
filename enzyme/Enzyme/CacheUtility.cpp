@@ -2123,7 +2123,25 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
           before = previousInstruction(init);
           init.CreateStore(Constant::getNullValue(rawPtr), current);
           recordCacheInstructions(owner, init, before);
-          startFromHint(current);
+          // A dynamic integer cache can have an inactive initial allocation
+          // but still need a shadow for the loop-carried buffer when taking
+          // another derivative. Start that phi at null, as on a cold call.
+          // Use the hint as a lower bound on reservations, never on the
+          // number of elements stored or the offsets used for replay.
+          Value *reserveHint = nullptr;
+          if (sizeHint && level == 0 && element->isIntegerTy()) {
+            before = previousInstruction(init);
+            reserveHint = loadPackedSizeHint(init, sizeHint->hint);
+            recordCacheInstructions(owner, init, before);
+          } else {
+            startFromHint(current);
+          }
+          auto reserveCount = [&](Value *required) -> Value * {
+            if (!reserveHint)
+              return required;
+            return B.CreateBinaryIntrinsic(Intrinsic::umax, required,
+                                           reserveHint);
+          };
           // Where the loop's exits with a computable bound limit its
           // iterations, reserve room for them where it is entered, so that it
           // does not grow the buffer while it runs. At most
@@ -2149,7 +2167,7 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
             auto reserved = B.CreateCall(
                 getRaggedCacheReserver(*newFunc->getParent(), rawPtr, element,
                                        EnzymeZeroCache),
-                {headerSlot, current, capacity, required, stride},
+                {headerSlot, current, capacity, reserveCount(required), stride},
                 name + (shared ? "_groupentrycache" : "_entrycache"));
             group->allocations.push_back(reserved);
             // The reservation can ask for more than the loop then uses, when
@@ -2180,7 +2198,7 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
           auto reserved = B.CreateCall(
               getRaggedCacheReserver(*newFunc->getParent(), rawPtr, element,
                                      EnzymeZeroCache),
-              {headerSlot, current, capacity, required, stride},
+              {headerSlot, current, capacity, reserveCount(required), stride},
               name + (shared ? "_groupreservecache" : "_reservecache"));
           group->allocations.push_back(reserved);
           B.CreateStore(required, used);

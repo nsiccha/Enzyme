@@ -54,9 +54,9 @@ entry:
 ; CHECK-NEXT:   %mallocsize = mul nuw nsw i32 %0, 8
 ; CHECK-NEXT:   %malloccall = tail call noalias nonnull i8* @malloc(i32 %mallocsize), !enzyme_cache_alloc ![[alloc1:[0-9]+]]
 ; CHECK-NEXT:   %cache.A = bitcast i8* %malloccall to double*
-; CHECK-NEXT:   %[[empty1:.+]] = icmp slt i32 %N, 1
-; CHECK-NEXT:   %[[ld2:.+]] = select i1 %[[empty1]], i32 1, i32 %N
-; CHECK-NEXT:   call void @cblas_dlacpy(i32 101, i8 0, i32 %N, i32 %N, double* %K, i32 %N, double* %cache.A, i32 %[[ld2]])
+; CHECK-NEXT:   %[[short1:.+]] = icmp slt i32 %N, 1
+; CHECK-NEXT:   %[[cacheLD1:.+]] = select i1 %[[short1]], i32 1, i32 %N
+; CHECK-NEXT:   call void @cblas_dlacpy(i32 101, i8 0, i32 %N, i32 %N, double* %K, i32 %N, double* %cache.A, i32 %[[cacheLD1]])
 ; CHECK-NEXT:   %mallocsize1 = mul nuw nsw i32 %N, 8
 ; CHECK-NEXT:   %malloccall2 = tail call noalias nonnull i8* @malloc(i32 %mallocsize1), !enzyme_cache_alloc ![[alloc2:[0-9]+]]
 ; CHECK-NEXT:   %[[i2:.+]] = load i8**, i8*** %malloccall2_cache, align 8, !dereferenceable ![[deref1:[0-9]+]], !invariant.group !2
@@ -71,7 +71,7 @@ entry:
 ; CHECK-NEXT:   %exitcond.not = icmp eq i64 %iv.next, 5000
 ; CHECK-NEXT:   br i1 %exitcond.not, label %for.cond.cleanup, label %for.body
 
-; CHECK: invertentry:                                      ; preds = %invertfor.body
+; CHECK: invertentry:                                      ; preds = %__enzyme_vec_scal_cblas_d_i32_f64_p0_i32.exit
 ; CHECK-NEXT:   %[[i8:.+]] = load i64, i64* %"iv'ac", align 4
 ; CHECK-NEXT:   %forfree = load i8**, i8*** %malloccall2_cache, align 8, !dereferenceable ![[deref1]], !invariant.group !2
 ; CHECK-NEXT:   %[[i9:.+]] = bitcast i8** %forfree to i8*
@@ -108,16 +108,19 @@ entry:
 ; CHECK-DAG:   %[[r20:.+]] = select i1 true, double* %"v0'", double* %cache.x_unwrap
 ; CHECK-DAG:   %[[r21:.+]] = select i1 true, double* %cache.x_unwrap, double* %"v0'"
 ; CHECK-NEXT:   call void @cblas_dger(i32 101, i32 %N, i32 %N, double 1.000000e-03, double* %[[r20]], i32 1, double* %[[r21]], i32 1, double* %"K'", i32 %N)
-; CHECK-NEXT:   %[[empty3:.+]] = icmp slt i32 %N, 1
-; CHECK-NEXT:   %[[ld4:.+]] = select i1 %[[empty3]], i32 1, i32 %N
-; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A_unwrap, i32 %[[ld4]], double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
-; CHECK-NEXT:   %[[isz1:.+]] = icmp eq i32 %N, 0
-; CHECK-NEXT:   %[[isz2:.+]] = icmp eq i32 %N, 0
+; CHECK-NEXT:   %[[short2:.+]] = icmp slt i32 %N, 1
+; CHECK-NEXT:   %[[cacheLD2:.+]] = select i1 %[[short2]], i32 1, i32 %N
+; CHECK-NEXT:   call void @cblas_dgemv(i32 101, i32 112, i32 %N, i32 %N, double 1.000000e-03, double* %cache.A_unwrap, i32 %[[cacheLD2]], double* %"v0'", i32 1, double 1.000000e+00, double* %"x0'", i32 1)
+; CHECK-NEXT:   %[[noM1:.+]] = icmp eq i32 %N, 0
+; CHECK-NEXT:   %[[noN1:.+]] = icmp eq i32 %N, 0
 ; CHECK-NEXT:   %[[i23:.+]] = select i1 true, i32 %N, i32 %N
-; CHECK-NEXT:   %[[ld3:.+]] = select i1 %[[isz2]], i32 0, i32 %[[i23]]
-; CHECK-NEXT:   %[[ld5:.+]] = select i1 %[[isz1]], i32 0, i32 %[[ld3]]
-; CHECK-NEXT:   %[[soz1:.+]] = icmp sle i32 %[[ld5]], 0
-; CHECK-NEXT:   %[[i24:.+]] = bitcast double* %cache.A_unwrap to i8*
+; CHECK-NEXT:   %[[nonemptyN1:.+]] = select i1 %[[noN1]], i32 0, i32 %[[i23]]
+; CHECK-NEXT:   %[[length1:.+]] = select i1 %[[noM1]], i32 0, i32 %[[nonemptyN1]]
+; CHECK-NOT: cblas_dscal
+; CHECK:   %[[skip1:.+]] = icmp sle i32 %[[length1]], 0
+; CHECK-NEXT:   br i1 %[[skip1]], label %__enzyme_vec_scal_cblas_d_i32_f64_p0_i32.exit
+; CHECK-NOT: cblas_dscal
+; CHECK:   %[[i24:.+]] = bitcast double* %cache.A_unwrap to i8*
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %[[i24]])
 ; CHECK-NEXT:   %[[i25:.+]] = bitcast double* %cache.x_unwrap to i8*
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %[[i25]])
@@ -126,7 +129,7 @@ entry:
 ; CHECK-NEXT:   %[[i28:.+]] = xor i1 %[[i27]], true
 ; CHECK-NEXT:   br i1 %[[i27]], label %invertentry, label %incinvertfor.body
 
-; CHECK: incinvertfor.body:                                ; preds = %invertfor.body
+; CHECK: incinvertfor.body:                                ; preds = %__enzyme_vec_scal_cblas_d_i32_f64_p0_i32.exit
 ; CHECK-NEXT:   %[[i29:.+]] = load i64, i64* %"iv'ac", align 4
 ; CHECK-NEXT:   %[[i30:.+]] = add nsw i64 %[[i29]], -1
 ; CHECK-NEXT:   store i64 %[[i30]], i64* %"iv'ac", align 4
