@@ -1,10 +1,8 @@
 ;RUN: if [ %llvmver -lt 16 ]; then %opt < %s %loadEnzyme -enzyme -enzyme-blas-copy=1 -enzyme-lapack-copy=1 -enzyme-detect-readthrow=0 -S | FileCheck %s; fi
 ;RUN: %opt < %s %newLoadEnzyme -passes="enzyme" -enzyme-blas-copy=1 -enzyme-lapack-copy=1 -enzyme-detect-readthrow=0 -S | FileCheck %s
 
-; Only the output y is active. Its tangent must follow BLAS semantics for beta:
-; beta == 0 overwrites y, so dy must be overwritten as well (not scaled by 0,
-; which keeps NaN or Inf). The rule therefore calls gemv with alpha = 0 rather
-; than scal(beta, dy).
+; With only y active, beta zero must clear dy, including strided elements
+; and uninitialized NaNs. General nonzero beta still uses SCAL.
 
 ;                       trans,                  M,                       N,                     alpha,                  A,    lda,                    x,  , incx,                  beta,                    y,  incy
 declare void @dgemv_64_(i8* nocapture readonly, i8* nocapture readonly, i8* nocapture readonly, i8* nocapture readonly, i8* , i8* nocapture readonly, i8*, i8* nocapture readonly, i8* nocapture readonly, i8* , i8* nocapture readonly, i64)
@@ -40,33 +38,24 @@ entry:
   ret void
 }
 
-; CHECK: define internal void @fwddiffef(i8* noalias %y, i8* %"y'", i8* noalias %A, i8* noalias %x, i8* noalias %alpha, i8* noalias %beta)
-; CHECK-NEXT: entry:
-; CHECK-NEXT:   %byref.int.one = alloca i64, align 8
-; CHECK-NEXT:   %byref.constant.fp.0.0 = alloca double, align 8
-; CHECK-NEXT:   %byref.constant.char.N = alloca i8, align 1
-; CHECK-NEXT:   %transa = alloca i8, align 1
-; CHECK-NEXT:   %m = alloca i64, align 16
-; CHECK-NEXT:   %m_p = bitcast i64* %m to i8*
-; CHECK-NEXT:   %n = alloca i64, align 16
-; CHECK-NEXT:   %n_p = bitcast i64* %n to i8*
-; CHECK-NEXT:   %lda = alloca i64, align 16
-; CHECK-NEXT:   %lda_p = bitcast i64* %lda to i8*
-; CHECK-NEXT:   %incx = alloca i64, align 16
-; CHECK-NEXT:   %incx_p = bitcast i64* %incx to i8*
-; CHECK-NEXT:   %incy = alloca i64, align 16
-; CHECK-NEXT:   %incy_p = bitcast i64* %incy to i8*
-; CHECK-NEXT:   store i8 78, i8* %transa, align 1
-; CHECK-NEXT:   store i64 4, i64* %m, align 16
-; CHECK-NEXT:   store i64 4, i64* %n, align 16
-; CHECK-NEXT:   store i64 4, i64* %lda, align 16
-; CHECK-NEXT:   store i64 2, i64* %incx, align 16
-; CHECK-NEXT:   store i64 1, i64* %incy, align 16
-; CHECK-NEXT:   store i64 1, i64* %byref.int.one, align 4
-; CHECK-NEXT:   store double 0.000000e+00, double* %byref.constant.fp.0.0, align 8
-; CHECK-NEXT:   %fpcast.constant.fp.0.0 = bitcast double* %byref.constant.fp.0.0 to i8*
-; CHECK-NEXT:   store i8 78, i8* %byref.constant.char.N, align 1
-; CHECK-NEXT:   call void @dgemv_64_(i8* %transa, i8* %m_p, i8* %n_p, i8* %fpcast.constant.fp.0.0, i8* %A, i8* %lda_p, i8* %x, i8* %incx_p, i8* %beta, i8* %"y'", i8* %incy_p, i64 1)
-; CHECK-NEXT:   call void @dgemv_64_(i8* %transa, i8* %m_p, i8* %n_p, i8* %alpha, i8* %A, i8* %lda_p, i8* %x, i8* %incx_p, i8* %beta, i8* %y, i8* %incy_p, i64 1)
-; CHECK-NEXT:   ret void
-; CHECK-NEXT: }
+; CHECK-LABEL: define internal void @fwddiffef(i8* noalias %y, i8* %"y'",
+; CHECK: %[[SRC:.+]] = bitcast i8* %beta to double*
+; CHECK: %[[B:.+]] = load double, double* %[[SRC]]
+; CHECK-NEXT: %[[ISZERO:.+]] = fcmp oeq double %[[B]], 0.000000e+00
+; CHECK-NEXT: br i1 %[[ISZERO]], label %beta.zero.i, label %beta.nonzero.i
+; CHECK: beta.zero.i:
+; CHECK-NEXT: %[[UNIT:.+]] = icmp eq i64 %abs.inc.i, 1
+; CHECK-NEXT: br i1 %[[UNIT]], label %zero.memset.i, label %zero.strided.i
+; CHECK: beta.gen.i:
+; CHECK: call void @dscal_64_({{.*}}i8* %"y'",
+; CHECK: zero.memset.i:
+; CHECK-NEXT: %[[BYTES:.+]] = mul i64 %{{[0-9]+}}, 8
+; CHECK-NEXT: call void @llvm.memset.p0i8.i64(i8* %"y'", i8 0, i64 %[[BYTES]], i1 false)
+; CHECK: zero.strided.i:
+; CHECK-NEXT: %[[BASE:.+]] = bitcast i8* %"y'" to double*
+; CHECK: zero.i:
+; CHECK: %[[INDEX:.+]] = mul i64 %zero.j.i, %abs.inc.i
+; CHECK-NEXT: %[[DST:.+]] = getelementptr inbounds double, double* %[[BASE]], i64 %[[INDEX]]
+; CHECK-NEXT: store double 0.000000e+00, double* %[[DST]],
+; CHECK: call void @dgemv_64_({{.*}}i8* %beta, i8* %y, i8* %incy_p,
+; CHECK-NEXT: ret void

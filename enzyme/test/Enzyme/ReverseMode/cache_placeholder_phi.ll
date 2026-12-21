@@ -61,6 +61,7 @@ entry:
 ; CHECK-NEXT:   phi i32
 ; CHECK-NEXT:   %prev = phi i32
 ; CHECK-NEXT:   store i64 %iv, ptr %[[ALLOC]]
-; CHECK: store i32 %prev, ptr
+; CHECK: %prev.lcssa = phi i32 [ %prev, %loop ]
+; CHECK: store i32 %prev.lcssa, ptr
 ; CHECK-NOT: = alloca 
 ; CHECK: ret

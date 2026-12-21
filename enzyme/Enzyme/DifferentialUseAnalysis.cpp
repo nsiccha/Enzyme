@@ -87,7 +87,7 @@ bool DifferentialUseAnalysis::is_use_directly_needed_in_reverse(
 
   // Floating point numbers cannot be used as a shadow pointer/etc
   if (qtype == QueryType::ShadowByConstPrimal)
-    if (TR.query(const_cast<Value *>(val))[{-1}].isFloat())
+    if (TR.queryOrTrueType(const_cast<Value *>(val))[{-1}].isFloat())
       return false;
 
   if (!user) {
@@ -195,8 +195,7 @@ bool DifferentialUseAnalysis::is_use_directly_needed_in_reverse(
         // Likewise, if not rematerializing in reverse pass, you
         // don't need to keep the pointer operand for known pointers
 
-        auto ct = TR.query(const_cast<Value *>(SI->getValueOperand()))[{-1}];
-        if (ct == BaseType::Pointer || ct == BaseType::Integer) {
+        if (!TR.anyFloat(const_cast<StoreInst *>(SI))) {
 
           if (!((mode == DerivativeMode::ReverseModePrimal && forwardsShadow) ||
                 (mode == DerivativeMode::ReverseModeGradient &&
@@ -225,7 +224,7 @@ bool DifferentialUseAnalysis::is_use_directly_needed_in_reverse(
   if (!shadow)
     if (auto LI = dyn_cast<LoadInst>(user)) {
       if (gutils->runtimeActivity) {
-        auto vd = TR.query(const_cast<llvm::Instruction *>(user));
+        auto vd = TR.queryOrTrueType(const_cast<llvm::Instruction *>(user));
         if (!vd.isKnown()) {
           auto ET = LI->getType();
           // It verbatim needs to replicate the same behavior as
@@ -1128,6 +1127,13 @@ void DifferentialUseAnalysis::minCut(const DataLayout &DL, LoopInfo &OrigLI,
         if (auto G = dyn_cast<GetElementPtrInst>((*mp.begin()).V)) {
           if (G->getType()->getPointerAddressSpace() == 13)
             continue;
+          // A GEP into a Julia object that stays in addrspace(10) is a
+          // derived (interior) pointer. Caching it would put a non-object
+          // pointer in a GC-tracked tape slot, which the GC then marks as if
+          // it were an object. Cache the base object instead.
+          if (G->getType()->getPointerAddressSpace() == 10 &&
+              !G->hasAllZeroIndices())
+            continue;
         }
         if (hasNoCache((*mp.begin()).V)) {
           continue;
@@ -1441,9 +1447,15 @@ static bool holdsFloatingPoint(Type *T) {
 // Whether Enzyme may have a rule for functions of this name, which then takes
 // the place of the derivative of the body, if the module defines one.
 static bool mayHaveRuleByName(StringRef name, const TargetLibraryInfo &TLI) {
+  if (customCallHandlers.count(name) || customDiffUseHandlers.count(name))
+    return true;
+#if LLVM_VERSION_MAJOR >= 24
+  bool IsLibFunc = TLI.getLibFunc(name) != NotLibFunc;
+#else
   LibFunc libfunc;
-  if (customCallHandlers.count(name) || customDiffUseHandlers.count(name) ||
-      TLI.getLibFunc(name, libfunc) || isMemFreeLibMFunction(name) ||
+  bool IsLibFunc = TLI.getLibFunc(name, libfunc);
+#endif
+  if (IsLibFunc || isMemFreeLibMFunction(name) ||
       extractBLAS(name) || !canonicalizeMPIName(name).empty() ||
       isAllocationFunction(name, TLI) || isDeallocationFunction(name, TLI))
     return true;
