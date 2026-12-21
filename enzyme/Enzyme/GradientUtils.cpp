@@ -26,6 +26,7 @@
 //===----------------------------------------------------------------------===//
 
 #include <algorithm>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <map>
@@ -33,6 +34,7 @@
 #include <set>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "GradientUtils.h"
 #include "MustExitScalarEvolution.h"
@@ -13433,6 +13435,168 @@ public:
   }
 };
 
+// Once repeated searches pay for another pass, try small separators even
+// when adjacent branches share successors and cannot be reduced in series
+// or parallel. Undirected BFS puts the endpoints of every CFG edge in equal
+// or adjacent layers. Preserve the direction of every edge in the index.
+//
+// A balanced interval [lo, hi) summarizes paths whose internal vertices
+// lie in those layers. The only possible boundaries are layers lo-1 and hi.
+// A query adds a source, adds a target at the sink (normal returns are
+// always targets), and deletes its use blocks. Only ancestors of changed
+// layers need new summaries, including for starts inside loops.
+class BypassLayers {
+  using Row = uint64_t;
+  static Row bit(unsigned i) { return Row(1) << i; }
+
+  struct Position {
+    unsigned level, lane;
+  };
+  DenseMap<BasicBlock *, Position> positions;
+  struct Layer {
+    Row blocked = 0;
+    bool dirty = false;
+  };
+  std::vector<Layer> layers;
+  unsigned width = 0;
+  std::vector<Row> gaps, base, scratch;
+
+  void enqueue(BasicBlock *bb, SmallVectorImpl<BasicBlock *> &next) {
+    Position pos{unsigned(layers.size()), unsigned(next.size())};
+    if (positions.try_emplace(bb, pos).second)
+      next.push_back(bb);
+  }
+
+  // Each summary has two boundary layers and one extra slot. Its row is
+  // the source and its column is success. These endpoints are never used
+  // as intermediate vertices.
+  Row *matrix(std::vector<Row> &storage, unsigned index) {
+    return storage.data() + size_t(index) * (2 * width + 1);
+  }
+
+  const Row *summarize(unsigned lo, unsigned hi, Position source, Position sink,
+                       bool build) {
+    if (lo == hi)
+      return matrix(gaps, lo);
+    unsigned mid = lo + (hi - lo) / 2;
+    auto &layer = layers[mid];
+    if (!build && !layer.dirty)
+      return matrix(base, mid);
+    auto *left = summarize(lo, mid, source, sink, build);
+    auto *right = summarize(mid + 1, hi, source, sink, build);
+
+    // Combine the two relations on [left, middle, right, endpoints].
+    // The right child's middle layer coincides with the left child's.
+    Row rows[64] = {};
+    unsigned end = 2 * width;
+    for (unsigned i = 0; i <= end; ++i) {
+      Row targets = left[i] & bit(end);
+      rows[i == end ? 3 * width : i] |= (left[i] ^ targets) | (targets << width);
+      rows[i + width] |= right[i] << width;
+    }
+    if (source.level == mid)
+      rows[3 * width] |= bit(width + source.lane);
+    if (sink.level == mid)
+      rows[width + sink.lane] |= bit(3 * width);
+
+    // Eliminate the middle layer by transitive closure. Every vertex
+    // becomes an intermediate exactly here. Skipping a blocked pivot and
+    // discarding its row and column deletes it from all possible paths.
+    for (unsigned i = 0; i < width; ++i) {
+      unsigned pivot = width + i;
+      if ((layer.blocked & bit(i)) || !rows[pivot])
+        continue;
+      for (unsigned j = 0; j <= 3 * width; ++j)
+        if (rows[j] & bit(pivot))
+          rows[j] |= rows[pivot];
+    }
+    auto *out = matrix(build ? base : scratch, mid);
+    Row low = bit(width) - 1;
+    for (unsigned i = 0; i <= end; ++i) {
+      Row row = rows[i < width ? i : i + width];
+      out[i] = (row & low) | ((row >> width) & ~low);
+    }
+    layer = {};
+    return out;
+  }
+
+  Position mark(BasicBlock *bb) {
+    auto pos = positions.find(bb)->second;
+    unsigned lo = 0, hi = layers.size();
+    while (true) {
+      unsigned mid = lo + (hi - lo) / 2;
+      layers[mid].dirty = true;
+      if (mid == pos.level)
+        return pos;
+      if (pos.level < mid)
+        hi = mid;
+      else
+        lo = mid + 1;
+    }
+  }
+
+public:
+  explicit BypassLayers(Function &f) {
+    SmallVector<BasicBlock *, 32> work, next;
+    for (auto &bb : f) {
+      enqueue(&bb, next);
+      while (!next.empty()) {
+        // Three layers plus the endpoints must fit in one word. If
+        // they do not, leave the original exact search in place.
+        if (next.size() > 63 / 3)
+          return;
+        width = std::max(width, unsigned(next.size()));
+        layers.emplace_back();
+        work.swap(next);
+        for (auto *b : work) {
+          for (auto *succ : successors(b))
+            enqueue(succ, next);
+          for (auto *pred : predecessors(b))
+            enqueue(pred, next);
+        }
+        work.clear();
+      }
+    }
+
+    // Empty intervals (gaps) contain only direct edges. Store each
+    // edge once, at the larger of its two layer numbers.
+    size_t stride = 2 * width + 1;
+    gaps.resize((layers.size() + 1) * stride);
+    base.resize(layers.size() * stride);
+    scratch.resize(base.size());
+    for (auto &bb : f) {
+      auto a = positions.find(&bb)->second;
+      if (isa<ReturnInst>(bb.getTerminator()))
+        matrix(gaps, a.level)[width + a.lane] |= bit(2 * width);
+      for (auto *succ : successors(&bb)) {
+        auto b = positions.find(succ)->second;
+        unsigned gap = std::max(a.level, b.level);
+        unsigned from = a.lane + (a.level == gap ? width : 0);
+        unsigned to = b.lane + (b.level == gap ? width : 0);
+        matrix(gaps, gap)[from] |= bit(to);
+      }
+    }
+    Position none{unsigned(layers.size()), 0};
+    summarize(0, layers.size(), none, none, true);
+  }
+
+  bool available() const { return !base.empty(); }
+
+  // For layer width w, setup takes O(V + E + V w^2) time and O(V w)
+  // space. Each use block or endpoint costs O(w^2 log(V+1)) per query.
+  bool bypass(BasicBlock *start, BasicBlock *stop,
+              const SmallPtrSetImpl<BasicBlock *> &blocked) {
+    for (auto *bb : blocked) {
+      auto pos = mark(bb);
+      layers[pos.level].blocked |= bit(pos.lane);
+    }
+    auto source = mark(start);
+    auto sink = stop ? mark(stop) : Position{unsigned(layers.size()), 0};
+    auto *root = summarize(0, layers.size(), source, sink, false);
+    return root[2 * width] & bit(2 * width);
+  }
+};
+
 // Reduce the CFG once to a graph of paths in series and in parallel. Each
 // block is a leaf of exactly one expression. A use closes its leaf, closing
 // a series if any part closes and a parallel choice only if both arms close.
@@ -13455,6 +13619,8 @@ class BypassGraph {
     bool exit = false;
   };
   DenseMap<BasicBlock *, Vertex> graph;
+  size_t residual = 0;
+  std::optional<BypassLayers> layers;
 
   Path *join(Path::Kind kind, Path *l, Path *r) {
     if (kind == Path::Series && (!l || !r))
@@ -13569,7 +13735,15 @@ public:
   }
 
   bool bypass(BasicBlock *start, BasicBlock *sink, PostDominatorTree &pdt,
-              const SmallPtrSetImpl<BasicBlock *> &blocked) const {
+              const SmallPtrSetImpl<BasicBlock *> &blocked) {
+    // When the reduced graph is still expensive, index the original CFG.
+    // Charge at most one final search past the threshold. Fully reduced
+    // paths have no residual edges and never need this second index.
+    if (!layers && residual >= graph.size())
+      layers.emplace(*start->getParent());
+    if (layers && layers->available())
+      return layers->bypass(start, sink, blocked);
+
     auto *source = graph.find(start)->second.leaf;
     SmallPtrSet<Path *, 16> closed, oneArm;
     for (auto *bb : blocked) {
@@ -13613,6 +13787,7 @@ public:
       // return counts (the cached PDT can also have infinite-loop roots).
       if (sink && (v.exit || pdt.dominates(bb, sink)))
         return true;
+      residual += v.out.size();
       for (const auto &edge : v.out)
         if (!edge.second || !closed.count(edge.second))
           work.push_back(edge.first);
