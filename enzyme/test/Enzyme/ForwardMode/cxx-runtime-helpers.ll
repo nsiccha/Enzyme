@@ -106,10 +106,13 @@ entry:
   ret double %d
 }
 
-; CHECK-LABEL: define internal i1 @fwddiffe_ZNKSt9type_infoeqERKS_(
+; CHECK-LABEL: define zeroext i1 @_ZNKSt9type_infoeqERKS_(
 ; CHECK: %order = call i32 @strcmp(ptr %name, ptr %othername)
 ; CHECK-NEXT: %same = icmp eq i32 %order, 0
 ; CHECK-NEXT: ret i1 %same
+; CHECK-LABEL: define internal ptr @fwddiffeget_deleter(
+; CHECK: %same = call zeroext i1 @_ZNKSt9type_infoeqERKS_(ptr %type, ptr @type)
+; CHECK: select i1 %same, ptr %"this'", ptr null
 
 ; CHECK-LABEL: define internal double @fwddifferegister(
 ; CHECK-NEXT: entry:

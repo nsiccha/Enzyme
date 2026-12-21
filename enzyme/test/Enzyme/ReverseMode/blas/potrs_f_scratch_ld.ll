@@ -1,9 +1,7 @@
 ;RUN: %opt < %s %newLoadEnzyme -passes="enzyme" -S -enzyme-detect-readthrow=0 | FileCheck %s
 
-; The reverse rule of potrs works on an n x n scratch matrix of its own and on
-; the dense copy of B from before the call (n rows). BLAS refuses a leading
-; dimension below 1 even for an empty matrix, so the calls on those buffers
-; pass max(1, n) as their leading dimension, not n.
+; The Cholesky solve adjoint uses n as the stride of its scratch matrix.
+; Only positive n and nrhs may reach the symmetric update and multiply.
 
 declare void @dpotrs_64_(i8* nocapture readonly, i64* nocapture readonly, i64* nocapture readonly, i8* nocapture readonly, i64* nocapture readonly, i8* nocapture, i64* nocapture readonly, i8* nocapture, i64)
 
@@ -25,21 +23,16 @@ entry:
   ret void
 }
 
-; CHECK: define internal void @diffef(
-; CHECK:        %[[e0:.+]] = icmp slt i64 %{{.+}}, 1
-; CHECK-NEXT:   %[[ld0:.+]] = select i1 %[[e0]], i64* %byref.int.one, i64* %n
-; CHECK:        %[[e1:.+]] = icmp slt i64 %{{.+}}, 1
-; CHECK-NEXT:   %[[ld1:.+]] = select i1 %[[e1]], i64* %byref.int.one, i64* %n
-; CHECK-NEXT:   call void @dsyr2k_64_({{.*}}, i64* %n, i64* %nrhs, double* %{{.+}}, i8* %{{.+}}, i64* %[[ld0]], i8* %"B'", i64* %ldb, double* %{{.+}}, i8* %[[tri:.+]], i64* %[[ld1]], i64 1, i64 1)
-
-; CHECK:        %[[e2:.+]] = icmp slt i64 %{{.+}}, 1
-; CHECK-NEXT:   %[[ld2:.+]] = select i1 %[[e2]], i64* %byref.int.one, i64* %n
-; CHECK-NEXT:   call void @dtrsm_64_({{.*}}, i8* %A, i64* %lda, i8* %[[tri]], i64* %[[ld2]], i64 1, i64 1, i64 1, i64 1)
-
-; CHECK:        %[[e3:.+]] = icmp slt i64 %{{.+}}, 1
-; CHECK-NEXT:   %[[ld3:.+]] = select i1 %[[e3]], i64* %byref.int.one, i64* %n
-; CHECK-NEXT:   call void @dtrsm_64_({{.*}}, i8* %A, i64* %lda, i8* %[[tri]], i64* %[[ld3]], i64 1, i64 1, i64 1, i64 1)
-
-; CHECK:        %[[e4:.+]] = icmp slt i64 %{{.+}}, 1
-; CHECK-NEXT:   %[[ld4:.+]] = select i1 %[[e4]], i64* %byref.int.one, i64* %n
-; CHECK-NEXT:   call void @dtrsm_64_({{.*}}, i8* %A, i64* %lda, i8* %[[tri]], i64* %[[ld4]], i64 1, i64 1, i64 1, i64 1)
+; CHECK-LABEL: define internal void @diffef(
+; CHECK: invertentry:
+; CHECK: %[[N:.+]] = load i64, i64* %n,
+; CHECK-NEXT: %[[R:.+]] = load i64, i64* %nrhs,
+; CHECK-NEXT: %[[NO_ROWS:.+]] = icmp sle i64 %[[N]], 0
+; CHECK-NEXT: %[[NO_COLS:.+]] = icmp sle i64 %[[R]], 0
+; CHECK-NEXT: %[[EMPTY:.+]] = or i1 %[[NO_ROWS]], %[[NO_COLS]]
+; CHECK-NEXT: br i1 %[[EMPTY]], label %[[EXIT:__enzyme_potrs_rev_.*[.]exit]], label %work.i
+; CHECK: work.i:
+; CHECK: call void @dsyr2k_64_({{.*}}i64* %n, i64* %nrhs, {{.*}}i8* %[[BUF:[a-zA-Z0-9.]+]], i64* %n, i64 1, i64 1)
+; CHECK: call void @dtrmm_64_({{.*}}i8* %A, i64* %lda, i8* %[[BUF]], i64* %n, i64 1, i64 1, i64 1, i64 1)
+; CHECK: [[EXIT]]:
+; CHECK: ret void

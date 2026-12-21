@@ -46,7 +46,7 @@ declare double @__enzyme_autodiff(...)
 ; CHECK: define internal void @diffef(ptr {{.*}}%x, ptr {{.*}}%"x'", i32 %n, double %differeturn)
 ; CHECK: call void @diffef.{{[0-9]+}}(ptr %x, ptr %"x'", i32 %{{.+}}, double %{{.+}}, ptr %{{.+}})
 
-; CHECK: define internal void @diffef.{{[0-9]+}}(ptr {{.*}}%x, ptr {{.*}}%"x'", i32 %n, double %differeturn, ptr %tapeArg)
+; CHECK: define internal void @diffef.{{[0-9]+}}(ptr {{.*}}%x, ptr {{.*}}%"x'", i32 %n, double %differeturn, ptr noalias {{(nocapture )?}}dereferenceable(40){{( captures\(none\))?}} %tapeArg)
 ; CHECK-NEXT: entry:
 ; CHECK-NEXT:   %truetape = load { ptr, double, double, double, double }, ptr %tapeArg
 ; CHECK-NEXT:   {{(tail )?}}call void @free(ptr nonnull %tapeArg)

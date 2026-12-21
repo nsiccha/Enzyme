@@ -74,6 +74,9 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/GenericDomTreeConstruction.h"
 #include "llvm/Support/TimeProfiler.h"
+#if __has_include("llvm/Transforms/Utils/MetadataUtils.h")
+#include "llvm/Transforms/Utils/MetadataUtils.h"
+#endif
 
 #if LLVM_VERSION_MAJOR >= 14
 #define addAttribute addAttributeAtIndex
@@ -4958,26 +4961,28 @@ BasicBlock *GradientUtils::prepRematerializedLoopEntry(LoopContext &lc) {
         }
       } else if (auto SI = dyn_cast<SwitchInst>(TI)) {
         BasicBlock *newDest = nullptr;
+        SmallVector<std::pair<ConstantInt *, BasicBlock *>, 4> cases;
         if (!notForAnalysis.count(SI->getDefaultDest()))
           newDest = remap(SI->getDefaultDest());
-        else {
-          for (auto cas : SI->cases()) {
-            if (!notForAnalysis.count(cas.getCaseSuccessor())) {
-              newDest = remap(cas.getCaseSuccessor());
-              break;
-            }
+        for (auto cas : SI->cases()) {
+          if (notForAnalysis.count(cas.getCaseSuccessor()))
+            continue;
+          if (!newDest) {
+            newDest = remap(cas.getCaseSuccessor());
+            continue;
           }
+          cases.emplace_back(cas.getCaseValue(), remap(cas.getCaseSuccessor()));
         }
         if (!newDest) {
           NB.CreateUnreachable();
+        } else if (cases.empty()) {
+          NB.CreateBr(newDest);
         } else {
-          auto NSI = NB.CreateSwitch(
-              lookupM(getNewFromOriginal(SI->getCondition()), NB, available),
-              newDest);
-          for (auto cas : SI->cases()) {
-            if (!notForAnalysis.count(cas.getCaseSuccessor()))
-              NSI->addCase(cas.getCaseValue(), remap(cas.getCaseSuccessor()));
-          }
+          Value *cond =
+              lookupM(getNewFromOriginal(SI->getCondition()), NB, available);
+          auto NSI = NB.CreateSwitch(cond, newDest, cases.size());
+          for (auto &cas : cases)
+            NSI->addCase(cas.first, cas.second);
         }
       } else {
         assert(isa<UnreachableInst>(TI));
@@ -7255,10 +7260,18 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
   // could contain a float (e.g. should not be applied to pointers).
   if (shouldNullShadow) {
     size_t size = (DL.getTypeSizeInBits(oval->getType()) + 7) / 8;
-    if (TT.anyFloat(oval, DL)) {
-      if (TT.allFloat(oval, DL, /*anythingIsFloat*/ true))
+    TypeTree NullTT = TT;
+    if (auto *OI = dyn_cast<Instruction>(oval))
+      if (auto MD = hasMetadata(OI, "enzyme_truetype"))
+        NullTT = TypeTree::fromTrueTypeMD(MD, size, DL);
+    if (NullTT.anyFloat(oval, DL)) {
+      if (NullTT.allFloat(oval, DL, /*anythingIsFloat*/ true))
         return Constant::getNullValue(getShadowType(oval->getType()));
       else {
+        if (auto ifound = invertedPointers.find(oval);
+            ifound != invertedPointers.end()) {
+          return &*ifound->second;
+        }
         IRBuilder<> bb(inversionAllocs);
         // The scratch slot lives with the other allocas, so a value defined in
         // a loop does not grow the stack on every iteration.
@@ -7280,7 +7293,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
         size_t i = 0;
         assert(size > 0);
         for (; i < size;) {
-          auto CT2 = TT[{(int)i}];
+          auto CT2 = NullTT[{(int)i}];
           if (CT2 == BaseType::Pointer) {
             i += DL.getPointerSize(0);
             continue;
@@ -7300,7 +7313,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
         }
         auto res = bb.CreateLoad(oval->getType(), alloc);
         auto rule = [&res]() { return res; };
-        auto res2 = applyChainRule(oval->getType(), BuilderM, rule);
+        auto res2 = applyChainRule(oval->getType(), bb, rule);
         invertedPointers.insert(
             std::make_pair((const Value *)oval, InvertedPointerVH(this, res2)));
         return res2;
@@ -7776,6 +7789,9 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
         (unsigned)getAggregateElementOffset(DL, AggTy, arg->getIndices());
     auto ObjSize = (DL.getTypeSizeInBits(arg->getType()) + 7) / 8;
     auto AggSize = (DL.getTypeSizeInBits(AggTy) + 7) / 8;
+
+    if (auto MD = hasMetadata(arg, "enzyme_truetype"))
+      TT = TypeTree::fromTrueTypeMD(MD, ObjSize, DL);
 
     TypeTree agg_look = TR.query(arg->getAggregateOperand());
     if (TT.isKnown()) {
@@ -11222,6 +11238,7 @@ void GradientUtils::computeMinCache() {
 
             if (oneneed || shadowOneNeed) {
               knownRecomputeHeuristic[&I] = false;
+              verifiedNoCacheWholeAllocation.clear();
 
               CountTrackedPointers T(I.getType());
               assert(!T.derived);
@@ -11368,6 +11385,7 @@ void GradientUtils::computeMinCache() {
 
     for (auto V : Intermediates) {
       knownRecomputeHeuristic[V] = !MinReq.count(V);
+      verifiedNoCacheWholeAllocation.clear();
       if (!MinReq.count(V) && NeedGraph.count(V)) {
         if (auto CI = dyn_cast<CallInst>(V))
           if (getFuncNameFromCall(CI) == "julia.call")
@@ -11614,11 +11632,31 @@ void GradientUtils::forceAugmentedReturns() {
         continue;
       }
 
+      // Handle llvm.julia.gc_preserve_begin before the pointer check: it
+      // returns an unsized token (for which TR.anyPointer is false), but
+      // reverse-mode lowering still needs a placeholder in invertedPointers.
+      if (mode == DerivativeMode::ReverseModeGradient ||
+          mode == DerivativeMode::ReverseModeCombined) {
+        if (auto *op = dyn_cast<CallInst>(inst)) {
+          Function *called = op->getCalledFunction();
+          if (called && called->getName() == "llvm.julia.gc_preserve_begin") {
+            IRBuilder<> BuilderZ(inst);
+            getForwardBuilder(BuilderZ);
+            auto anti = BuilderZ.CreateCall(called, ArrayRef<Value *>(),
+                                            op->getName() + "'ip");
+            anti->setDebugLoc(getNewFromOriginal(op->getDebugLoc()));
+            invertedPointers.insert(std::make_pair(
+                (const Value *)inst, InvertedPointerVH(this, anti)));
+            continue;
+          }
+        }
+      }
+
       if (inst->getType()->isFPOrFPVectorTy())
         continue; //! op->getType()->isPointerTy() &&
                   //! !op->getType()->isIntegerTy()) {
 
-      if (!TR.query(inst)[{-1}].isPossiblePointer())
+      if (!TR.anyPointer(inst))
         continue;
 
       if (isa<LoadInst>(inst)) {
@@ -11637,27 +11675,9 @@ void GradientUtils::forceAugmentedReturns() {
         continue;
       }
 
-      if (auto *op = dyn_cast<CallInst>(inst)) {
-        Function *called = op->getCalledFunction();
-
-        if ((mode == DerivativeMode::ReverseModeGradient ||
-             mode == DerivativeMode::ReverseModeCombined) &&
-            called && called->getName() == "llvm.julia.gc_preserve_begin") {
-          IRBuilder<> BuilderZ(inst);
-          getForwardBuilder(BuilderZ);
-          auto anti = BuilderZ.CreateCall(called, ArrayRef<Value *>(),
-                                          op->getName() + "'ip");
-          anti->setDebugLoc(getNewFromOriginal(op->getDebugLoc()));
-          invertedPointers.insert(std::make_pair(
-              (const Value *)inst, InvertedPointerVH(this, anti)));
-          continue;
-        }
-
-        if (isa<IntrinsicInst>(inst)) {
-          continue;
-        }
-      } else if (!isa<AtomicCmpXchgInst, AtomicRMWInst, VAArgInst,
-                      LandingPadInst>(inst)) {
+      if (isa<IntrinsicInst>(inst) ||
+          !isa<CallInst, AtomicCmpXchgInst, AtomicRMWInst, VAArgInst,
+               LandingPadInst>(inst)) {
         continue;
       }
 
@@ -12046,7 +12066,7 @@ void GradientUtils::computeForwardingProperties(
 
       // If loaded value is an int or pointer, may need
       // to preserve initialization within the primal.
-      auto TT = TR.query(load)[{-1}];
+      auto TT = TR.queryOrTrueType(load)[{-1}];
       if (!TT.isFloat()) {
         shadowPointerLoads.push_back(cur);
       }
@@ -12654,8 +12674,12 @@ void GradientUtils::computeGuaranteedFrees() {
           if (isAllocationFunction(sfuncName, TLI)) {
 
             bool hasPDFree = false;
-            if (dc->getParent() == CI->getParent() ||
-                OrigPDT->dominates(CI->getParent(), dc->getParent())) {
+            // A free outside of the loop of the allocation only frees the
+            // allocation of its last iteration.
+            Loop *allocLoop = OrigLI->getLoopFor(dc->getParent());
+            if ((!allocLoop || allocLoop->contains(CI->getParent())) &&
+                (dc->getParent() == CI->getParent() ||
+                 OrigPDT->dominates(CI->getParent(), dc->getParent()))) {
               hasPDFree = true;
             }
 
@@ -12810,21 +12834,7 @@ llvm::CallInst *freeKnownAllocation(llvm::IRBuilder<> &builder,
       builder.Insert(freecall);
     return freecall;
   }
-  if (allocationfn == "julia.gc_alloc_obj" ||
-      allocationfn == "jl_gc_alloc_typed" ||
-      allocationfn == "ijl_gc_alloc_typed" ||
-      allocationfn == "jl_alloc_array_1d" ||
-      allocationfn == "ijl_alloc_array_1d" ||
-      allocationfn == "jl_alloc_array_2d" ||
-      allocationfn == "ijl_alloc_array_2d" ||
-      allocationfn == "jl_alloc_array_3d" ||
-      allocationfn == "ijl_alloc_array_3d" || allocationfn == "jl_new_array" ||
-      allocationfn == "ijl_new_array" ||
-      allocationfn == "jl_alloc_genericmemory" ||
-      allocationfn == "ijl_alloc_genericmemory" ||
-      allocationfn == "jl_alloc_genericmemory_unchecked" ||
-      allocationfn == "ijl_alloc_genericmemory_unchecked" ||
-      allocationfn == "julia.gc_alloc_memory")
+  if (isGCAllocationFunction(allocationfn))
     return nullptr;
 
   if (allocationfn == "enzyme_allocator") {
@@ -12996,6 +13006,10 @@ bool GradientUtils::needsCacheWholeAllocation(
     return false;
   if (!found->second)
     return true;
+  // The rest only checks that the heuristic is consistent for this allocation,
+  // which need not be repeated until the heuristic changes.
+  if (!verifiedNoCacheWholeAllocation.insert(origInst).second)
+    return false;
   // User, operand of input, whehter the input is the original allocation
   SmallVector<std::tuple<const Instruction *, size_t, bool>, 1> todo;
   for (auto &use : origInst->uses())
