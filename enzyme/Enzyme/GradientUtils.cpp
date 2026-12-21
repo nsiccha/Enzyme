@@ -2248,6 +2248,22 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
     }
     assert(phi->getNumIncomingValues() != 0);
 
+    // As in lookupM, a merge outside all loops that dominates every return
+    // is already available in the combined reverse pass. Rebuilding both a
+    // branch condition and its incoming values can expand the same prefix
+    // repeatedly under different predecessor scopes (e.g. a loop bound).
+    // Keep explicit substitutions and register reduction on the usual path.
+    if (unwrapMode == UnwrapMode::AttemptFullUnwrapWithLookup &&
+        mode == DerivativeMode::ReverseModeCombined && available.empty() &&
+        !EnzymeRegisterReduce && !isOriginalBlock(*BuilderM.GetInsertBlock()) &&
+        BuilderM.GetInsertBlock() != inversionAllocs) {
+      if (auto *orig = isOriginal(phi)) {
+        auto *def = orig->getParent();
+        if (!OrigLI->getLoopFor(def) && BlocksDominatingAllReturns.count(def))
+          return phi;
+      }
+    }
+
     // If requesting loop bound and are requesting the total size.
     // Rather than generating a new lcssa variable, use the existing loop exact
     // bound var
