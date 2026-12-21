@@ -30,6 +30,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -13435,16 +13436,24 @@ public:
   }
 };
 
-// Once repeated searches pay for another pass, try small separators even
-// when adjacent branches share successors and cannot be reduced in series
-// or parallel. Undirected BFS puts the endpoints of every CFG edge in equal
-// or adjacent layers. Preserve the direction of every edge in the index.
+// An articulation has one port in its enclosing region and a separate
+// entry port in each child region. Never rescan its other incident edges.
+struct BypassPort {
+  std::vector<BypassPort *> in, out;
+  unsigned returns = 0;
+  unsigned level = ~0u, lane = 0;
+};
+
+// Within a region, try small separators even when adjacent branches share
+// successors and cannot be reduced in series or parallel. Undirected
+// BFS puts the endpoints of every CFG edge in equal or adjacent layers.
+// Preserve the direction of every edge in the index.
 //
 // A balanced interval [lo, hi) summarizes paths whose internal vertices
 // lie in those layers. The only possible boundaries are layers lo-1 and hi.
-// A query adds a source, adds a target at the sink (normal returns are
-// always targets), and deletes its use blocks. Only ancestors of changed
-// layers need new summaries, including for starts inside loops.
+// A query adds a source, adjusts which ports can reach a target and
+// deletes its use blocks. Only ancestors of changed layers need new
+// summaries, including for starts inside loops.
 class BypassLayers {
   using Row = uint64_t;
   static Row bit(unsigned i) { return Row(1) << i; }
@@ -13452,19 +13461,20 @@ class BypassLayers {
   struct Position {
     unsigned level, lane;
   };
-  DenseMap<BasicBlock *, Position> positions;
   struct Layer {
-    Row blocked = 0;
+    Row blocked = 0, exits = 0, disabled = 0, extra = 0;
     bool dirty = false;
   };
   std::vector<Layer> layers;
   unsigned width = 0;
   std::vector<Row> gaps, base, scratch;
 
-  void enqueue(BasicBlock *bb, SmallVectorImpl<BasicBlock *> &next) {
-    Position pos{unsigned(layers.size()), unsigned(next.size())};
-    if (positions.try_emplace(bb, pos).second)
-      next.push_back(bb);
+  void enqueue(BypassPort *v, SmallVectorImpl<BypassPort *> &next) {
+    if (v->level == ~0u) {
+      v->level = layers.size();
+      v->lane = next.size();
+      next.push_back(v);
+    }
   }
 
   // Each summary has two boundary layers and one extra slot. Its row is
@@ -13474,16 +13484,15 @@ class BypassLayers {
     return storage.data() + size_t(index) * (2 * width + 1);
   }
 
-  const Row *summarize(unsigned lo, unsigned hi, Position source, Position sink,
-                       bool build) {
+  const Row *summarize(unsigned lo, unsigned hi, Position source, bool build) {
     if (lo == hi)
       return matrix(gaps, lo);
     unsigned mid = lo + (hi - lo) / 2;
     auto &layer = layers[mid];
     if (!build && !layer.dirty)
       return matrix(base, mid);
-    auto *left = summarize(lo, mid, source, sink, build);
-    auto *right = summarize(mid + 1, hi, source, sink, build);
+    auto *left = summarize(lo, mid, source, build);
+    auto *right = summarize(mid + 1, hi, source, build);
 
     // Combine the two relations on [left, middle, right, endpoints].
     // The right child's middle layer coincides with the left child's.
@@ -13494,10 +13503,11 @@ class BypassLayers {
       rows[i == end ? 3 * width : i] |= (left[i] ^ targets) | (targets << width);
       rows[i + width] |= right[i] << width;
     }
+    for (unsigned i = 0; i < width; ++i)
+      if (((layer.exits & ~layer.disabled) | layer.extra) & bit(i))
+        rows[width + i] |= bit(3 * width);
     if (source.level == mid)
       rows[3 * width] |= bit(width + source.lane);
-    if (sink.level == mid)
-      rows[width + sink.lane] |= bit(3 * width);
 
     // Eliminate the middle layer by transitive closure. Every vertex
     // becomes an intermediate exactly here. Skipping a blocked pivot and
@@ -13516,12 +13526,13 @@ class BypassLayers {
       Row row = rows[i < width ? i : i + width];
       out[i] = (row & low) | ((row >> width) & ~low);
     }
-    layer = {};
+    layer.dirty = false;
+    layer.blocked = layer.disabled = layer.extra = 0;
     return out;
   }
 
-  Position mark(BasicBlock *bb) {
-    auto pos = positions.find(bb)->second;
+  Position mark(BypassPort *v) {
+    Position pos{v->level, v->lane};
     unsigned lo = 0, hi = layers.size();
     while (true) {
       unsigned mid = lo + (hi - lo) / 2;
@@ -13536,26 +13547,24 @@ class BypassLayers {
   }
 
 public:
-  explicit BypassLayers(Function &f) {
-    SmallVector<BasicBlock *, 32> work, next;
-    for (auto &bb : f) {
-      enqueue(&bb, next);
-      while (!next.empty()) {
-        // Three layers plus the endpoints must fit in one word. If
-        // they do not, leave the original exact search in place.
-        if (next.size() > 63 / 3)
-          return;
-        width = std::max(width, unsigned(next.size()));
-        layers.emplace_back();
-        work.swap(next);
-        for (auto *b : work) {
-          for (auto *succ : successors(b))
-            enqueue(succ, next);
-          for (auto *pred : predecessors(b))
-            enqueue(pred, next);
-        }
-        work.clear();
+  explicit BypassLayers(BypassPort &entry) {
+    SmallVector<BypassPort *, 32> work, next, order;
+    enqueue(&entry, next);
+    while (!next.empty()) {
+      // Three layers plus the endpoints must fit in one word.
+      if (next.size() > 63 / 3)
+        return;
+      width = std::max(width, unsigned(next.size()));
+      layers.emplace_back();
+      work.swap(next);
+      for (auto *v : work) {
+        order.push_back(v);
+        for (auto *succ : v->out)
+          enqueue(succ, next);
+        for (auto *pred : v->in)
+          enqueue(pred, next);
       }
+      work.clear();
     }
 
     // Empty intervals (gaps) contain only direct edges. Store each
@@ -13564,36 +13573,319 @@ public:
     gaps.resize((layers.size() + 1) * stride);
     base.resize(layers.size() * stride);
     scratch.resize(base.size());
-    for (auto &bb : f) {
-      auto a = positions.find(&bb)->second;
-      if (isa<ReturnInst>(bb.getTerminator()))
-        matrix(gaps, a.level)[width + a.lane] |= bit(2 * width);
-      for (auto *succ : successors(&bb)) {
-        auto b = positions.find(succ)->second;
-        unsigned gap = std::max(a.level, b.level);
-        unsigned from = a.lane + (a.level == gap ? width : 0);
-        unsigned to = b.lane + (b.level == gap ? width : 0);
+    for (auto *v : order) {
+      if (v->returns)
+        layers[v->level].exits |= bit(v->lane);
+      for (auto *succ : v->out) {
+        unsigned gap = std::max(v->level, succ->level);
+        unsigned from = v->lane + (v->level == gap ? width : 0);
+        unsigned to = succ->lane + (succ->level == gap ? width : 0);
         matrix(gaps, gap)[from] |= bit(to);
       }
     }
     Position none{unsigned(layers.size()), 0};
-    summarize(0, layers.size(), none, none, true);
+    summarize(0, layers.size(), none, true);
   }
 
   bool available() const { return !base.empty(); }
 
   // For layer width w, setup takes O(V + E + V w^2) time and O(V w)
   // space. Each use block or endpoint costs O(w^2 log(V+1)) per query.
-  bool bypass(BasicBlock *start, BasicBlock *stop,
-              const SmallPtrSetImpl<BasicBlock *> &blocked) {
-    for (auto *bb : blocked) {
-      auto pos = mark(bb);
+  bool bypass(BypassPort *start, BypassPort *stop, BypassPort *escape,
+              ArrayRef<BypassPort *> blocked,
+              const DenseMap<BypassPort *, unsigned> &lost) {
+    for (auto *v : blocked) {
+      auto pos = mark(v);
       layers[pos.level].blocked |= bit(pos.lane);
     }
+    for (auto &item : lost)
+      if (item.first->returns == item.second) {
+        auto pos = mark(item.first);
+        layers[pos.level].disabled |= bit(pos.lane);
+      }
+    for (auto *target : {stop, escape})
+      if (target) {
+        auto pos = mark(target);
+        layers[pos.level].extra |= bit(pos.lane);
+      }
     auto source = mark(start);
-    auto sink = stop ? mark(stop) : Position{unsigned(layers.size()), 0};
-    auto *root = summarize(0, layers.size(), source, sink, false);
+    auto *root = summarize(0, layers.size(), source, false);
     return root[2 * width] & bit(2 * width);
+  }
+};
+
+// Split the reachable CFG at articulation points of its undirected graph.
+// Every path from entry into a child region visits its attachment. Hence
+// that attachment can reach *every* member along directed edges within the
+// region: take a simple entry path and discard the prefix. In particular
+// we can skip arbitrarily many unmodified regions, even wide ones.
+class BypassRegions {
+  struct Region;
+  struct Vertex {
+    BypassPort port;
+    Region *owner = nullptr;
+    std::vector<Region *> children;
+    std::vector<Vertex *> adjacent;
+    unsigned first = 0, last = 0;
+    bool outside = false;
+
+    bool contains(unsigned i) const { return first <= i && i < last; }
+  };
+
+  struct Region {
+    Vertex *parent;
+    BypassPort entry;
+    std::vector<Vertex *> members;
+    std::unique_ptr<BypassLayers> index;
+    unsigned returns = 0;
+    bool outside = false;
+
+    unsigned first() const { return members.front()->first; }
+    bool contains(unsigned i) const {
+      return first() <= i && i < members.back()->last;
+    }
+
+    // Which local vertex leads to this descendant?
+    BypassPort *via(unsigned i) const {
+      auto it = std::lower_bound(members.begin(), members.end(), i,
+                                 [](Vertex *v, unsigned n) {
+                                   return v->last <= n;
+                                 });
+      return &(*it)->port;
+    }
+
+    // A start inside this region may also leave through the parent.
+    // Label each port by up to two distinct ports through which it can
+    // reach a normal return. This suffices to exclude its own subtree,
+    // even on cycles. Each edge transmits at most two labels.
+    void findExits() {
+      outside = parent->outside || parent->port.returns > returns;
+      using Label = std::pair<BypassPort *, BypassPort *>;
+      DenseMap<BypassPort *, Label> labels;
+      SmallVector<Label, 16> work;
+      if (outside)
+        work.emplace_back(&entry, &entry);
+      for (auto *v : members)
+        if (v->port.returns)
+          work.emplace_back(&v->port, &v->port);
+      while (!work.empty()) {
+        auto item = work.pop_back_val();
+        auto &pair = labels[item.first];
+        if (pair.second || pair.first == item.second)
+          continue;
+        if (pair.first)
+          pair.second = item.second;
+        else
+          pair.first = item.second;
+        for (auto *pred : item.first->in)
+          work.emplace_back(pred, item.second);
+      }
+      for (auto *v : members) {
+        auto pair = labels.lookup(&v->port);
+        v->outside = pair.second || (pair.first && pair.first != &v->port);
+      }
+    }
+
+    bool search(BypassPort *start, BypassPort *stop, bool escape,
+                ArrayRef<BypassPort *> blocked,
+                const DenseMap<BypassPort *, unsigned> &lost) {
+      if (!index)
+        index = std::make_unique<BypassLayers>(entry);
+      if (index->available())
+        return index->bypass(start, stop, escape ? &entry : nullptr, blocked,
+                             lost);
+
+      // A wide region still admits an exact local search.
+      SmallPtrSet<BypassPort *, 16> seen(blocked.begin(), blocked.end());
+      SmallVector<BypassPort *, 16> work = {start};
+      while (!work.empty()) {
+        auto *v = work.pop_back_val();
+        if (!seen.insert(v).second)
+          continue;
+        if (v == stop || (escape && v == &entry) || v->returns > lost.lookup(v))
+          return true;
+        work.append(v->out.begin(), v->out.end());
+      }
+      return false;
+    }
+  };
+
+  DenseMap<BasicBlock *, Vertex> vertices;
+  std::deque<Region> regions;
+
+  // Iterative low-link DFS. Until the second traversal, first is the
+  // discovery number and last is the lowest number reachable by a back
+  // edge from this subtree. Including the edge to the parent is harmless
+  // because equality also separates a region (including a bridge).
+  void split(Vertex *root) {
+    unsigned next = 1;
+    root->first = root->last = next++;
+    SmallVector<Vertex *, 32> work = {root}, pending;
+    while (!work.empty()) {
+      auto *v = work.back();
+      if (!v->adjacent.empty()) {
+        auto *w = v->adjacent.back();
+        v->adjacent.pop_back();
+        if (w->first) {
+          v->last = std::min(v->last, w->first);
+        } else {
+          w->first = w->last = next++;
+          pending.push_back(w);
+          work.push_back(w);
+        }
+        continue;
+      }
+      work.pop_back();
+      if (work.empty())
+        break;
+      auto *parent = work.back();
+      parent->last = std::min(parent->last, v->last);
+      if (v->last < parent->first)
+        continue;
+      regions.emplace_back();
+      auto &r = regions.back();
+      r.parent = parent;
+      parent->children.push_back(&r);
+      do {
+        auto *member = pending.pop_back_val();
+        member->owner = &r;
+        r.members.push_back(member);
+        r.returns += member->port.returns;
+      } while (r.members.back() != v);
+      parent->port.returns += r.returns;
+    }
+
+    // Number the block-cut tree in preorder. Each region and each
+    // member's downstream regions now occupy contiguous intervals.
+    next = 0;
+    work.push_back(root);
+    while (!work.empty()) {
+      auto *v = work.back();
+      if (!v->last) {
+        v->last = next;
+        work.pop_back();
+        continue;
+      }
+      v->first = next++;
+      v->last = 0;
+      for (auto *child : v->children)
+        for (auto *member : reverse(child->members))
+          work.push_back(member);
+    }
+  }
+
+public:
+  explicit BypassRegions(Function &f) {
+    auto *entry = &f.getEntryBlock();
+    for (auto *bb : depth_first(entry))
+      vertices[bb].port.returns = isa<ReturnInst>(bb->getTerminator());
+    for (auto &item : vertices)
+      for (auto *succ : successors(item.first)) {
+        auto &dest = vertices.find(succ)->second;
+        item.second.adjacent.push_back(&dest);
+        dest.adjacent.push_back(&item.second);
+      }
+    split(&vertices.find(entry)->second);
+
+    // Every non-loop edge belongs to exactly one region. One endpoint
+    // may be the region's attachment, owned by a different region.
+    for (auto &item : vertices) {
+      auto &v = item.second;
+      for (auto *succ : successors(item.first)) {
+        auto &w = vertices.find(succ)->second;
+        if (&v == &w)
+          continue;
+        auto *a = &v.port;
+        auto *b = &w.port;
+        if (v.owner != w.owner) {
+          if (w.owner && w.owner->parent == &v)
+            a = &w.owner->entry;
+          else
+            b = &v.owner->entry;
+        }
+        a->out.push_back(b);
+        b->in.push_back(a);
+      }
+    }
+    for (auto &r : reverse(regions))
+      r.findExits();
+  }
+
+  // For k use blocks, sort once and charge each failed interval to
+  // its single removal. With bounded local width the total query work
+  // is O((k+1) log(V+1)). Add one walk per touched wide region. Setup
+  // and space are linear in V+E for the fixed word size.
+  std::optional<bool> bypass(BasicBlock *start, BasicBlock *stop,
+                             const SmallPtrSetImpl<BasicBlock *> &blocked) {
+    auto it = vertices.find(start);
+    if (it == vertices.end() || (stop && !vertices.count(stop)))
+      return std::nullopt;
+    auto &source = it->second;
+    unsigned sink = stop ? vertices.find(stop)->second.first : ~0u;
+
+    // The start dominates all uses. A use outside its own subtree must
+    // therefore be below another member of the start's region. If all
+    // uses are downstream of the start itself, skip even that region.
+    Region *top = nullptr;
+    SmallVector<Vertex *, 8> uses;
+    for (auto *bb : blocked) {
+      auto pos = vertices.find(bb);
+      if (pos == vertices.end())
+        continue;
+      auto &v = pos->second;
+      if (!source.contains(v.first)) {
+        top = source.owner;
+        if (!top || !top->contains(v.first))
+          return std::nullopt;
+      }
+      uses.push_back(&v);
+    }
+    if (top)
+      uses.push_back(&source);
+    llvm::sort(uses, [](Vertex *a, Vertex *b) {
+      return a->owner->first() < b->owner->first();
+    });
+
+    // Process only regions containing uses, children before parents.
+    // A failed region removes all its targets. A successful one needs
+    // no adjustment: its attachment can still reach at least one.
+    SmallVector<Region *, 8> failed;
+    while (!uses.empty()) {
+      auto *r = uses.back()->owner;
+      SmallVector<BypassPort *, 8> closed;
+      do {
+        auto *v = uses.pop_back_val();
+        if (v != &source)
+          closed.push_back(&v->port);
+      } while (!uses.empty() && uses.back()->owner == r);
+
+      DenseMap<BypassPort *, unsigned> lost;
+      auto *target = r->contains(sink) ? r->via(sink) : nullptr;
+      while (!failed.empty() && r->contains(failed.back()->first())) {
+        auto *child = failed.pop_back_val();
+        if (child->returns)
+          lost[r->via(child->first())] += child->returns;
+        if (child->contains(sink))
+          target = nullptr;
+      }
+      // A real stop postdominates start and is reachable from it. If
+      // outside the top region it is reachable through its attachment,
+      // with no further use blocks. Only the top may leave this way.
+      if (r == top)
+        return r->search(&source.port, target,
+                         r->outside || (stop && !r->contains(sink)), closed,
+                         lost);
+      if (!r->search(&r->entry, target, false, closed, lost))
+        failed.push_back(r);
+    }
+
+    unsigned remaining = source.port.returns;
+    for (auto *r : failed) {
+      remaining -= r->returns;
+      if (r->contains(sink))
+        stop = nullptr;
+    }
+    return remaining || source.outside || stop;
   }
 };
 
@@ -13620,7 +13912,7 @@ class BypassGraph {
   };
   DenseMap<BasicBlock *, Vertex> graph;
   size_t residual = 0;
-  std::optional<BypassLayers> layers;
+  std::optional<BypassRegions> regions;
 
   Path *join(Path::Kind kind, Path *l, Path *r) {
     if (kind == Path::Series && (!l || !r))
@@ -13739,10 +14031,12 @@ public:
     // When the reduced graph is still expensive, index the original CFG.
     // Charge at most one final search past the threshold. Fully reduced
     // paths have no residual edges and never need this second index.
-    if (!layers && residual >= graph.size())
-      layers.emplace(*start->getParent());
-    if (layers && layers->available())
-      return layers->bypass(start, sink, blocked);
+    if (!regions && residual >= graph.size())
+      regions.emplace(*start->getParent());
+    if (regions) {
+      if (auto result = regions->bypass(start, sink, blocked))
+        return *result;
+    }
 
     auto *source = graph.find(start)->second.leaf;
     SmallPtrSet<Path *, 16> closed, oneArm;
