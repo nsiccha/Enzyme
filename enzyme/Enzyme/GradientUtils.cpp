@@ -13441,7 +13441,13 @@ public:
 struct BypassPort {
   std::vector<BypassPort *> in, out;
   unsigned returns = 0;
+  // Retained undirected layers before this port, and its slot if retained.
   unsigned level = ~0u, lane = 0;
+  // Directed distance from the region entry for cuts at one or more depths.
+  unsigned depth = ~0u;
+  bool live = false, crosses = false;
+  bool wide = false, blocked = false, disabled = false, extra = false;
+  uint64_t targets = 0;
 };
 
 // Within a region, try small separators even when adjacent branches share
@@ -13449,8 +13455,9 @@ struct BypassPort {
 // BFS puts the endpoints of every CFG edge in equal or adjacent layers.
 // Preserve the direction of every edge in the index.
 //
-// A balanced interval [lo, hi) summarizes paths whose internal vertices
-// lie in those layers. The only possible boundaries are layers lo-1 and hi.
+// Retain the layers that fit in a word. An interval [lo, hi) summarizes
+// paths through those layers and their intervening gaps, with boundaries
+// lo-1 and hi. Even an empty interval can contain a wide gap.
 // A query adds a source, adjusts which ports can reach a target and
 // deletes its use blocks. Only ancestors of changed layers need new
 // summaries, including for starts inside loops.
@@ -13458,9 +13465,6 @@ class BypassLayers {
   using Row = uint64_t;
   static Row bit(unsigned i) { return Row(1) << i; }
 
-  struct Position {
-    unsigned level, lane;
-  };
   struct Layer {
     Row blocked = 0, exits = 0, disabled = 0, extra = 0;
     bool dirty = false;
@@ -13468,6 +13472,165 @@ class BypassLayers {
   std::vector<Layer> layers;
   unsigned width = 0;
   std::vector<Row> gaps, base, scratch;
+
+  // Distances too wide for a word are internal to the gap between the
+  // nearest retained layers. Store only paths between those two layers
+  // and to the target, never a relation on the interior vertices.
+  struct Gap {
+    std::vector<BypassPort *> ports;
+    std::vector<Row> direct, scratch;
+    bool dirty = false;
+  };
+  std::vector<std::unique_ptr<Gap>> wide;
+
+  // Propagate destination bits backwards inside the gap. A boundary is
+  // an endpoint only, including for paths back to the same side. Each
+  // internal vertex acquires at most 2 * width + 1 bits, even on cycles.
+  void transfer(unsigned g, Row *out, const BypassPort *source) {
+    auto &gap = *wide[g];
+    unsigned end = 2 * width;
+    SmallVector<BypassPort *, 32> work;
+    for (auto *v : gap.ports) {
+      v->targets = 0;
+      if (v->blocked)
+        continue;
+      if ((v->returns && !v->disabled) || v->extra)
+        v->targets = bit(end);
+      for (auto *succ : v->out)
+        if (!succ->wide)
+          v->targets |= bit(boundary(succ, g));
+      if (v->targets)
+        work.push_back(v);
+    }
+    while (!work.empty()) {
+      auto *v = work.pop_back_val();
+      if (v == source)
+        out[end] |= v->targets;
+      for (auto *pred : v->in) {
+        if (!pred->wide)
+          out[boundary(pred, g)] |= v->targets;
+        else if (!pred->blocked && (v->targets & ~pred->targets)) {
+          pred->targets |= v->targets;
+          work.push_back(pred);
+        }
+      }
+    }
+    for (auto *v : gap.ports)
+      v->blocked = v->disabled = v->extra = false;
+    gap.dirty = false;
+  }
+
+  unsigned boundary(const BypassPort *v, unsigned g) const {
+    return v->lane + (v->level == g ? width : 0);
+  }
+
+  // Even when every layer is wide we can answer a cut at a single
+  // directed distance from entry without traversing the region again.
+  // A shortest path reaches each surviving vertex at that distance.
+  // From the last such vertex on a successful path, the suffix is
+  // strictly deeper (unless a return was reachable before the cut).
+  struct Cut {
+    size_t begin;
+    unsigned crossings = 0;
+  };
+  std::vector<BypassPort *> byDepth;
+  std::vector<Cut> cuts;
+  unsigned firstExit = ~0u;
+
+  void countCrossings(BypassPort *entry) {
+    SmallVector<BypassPort *, 32> work;
+    byDepth.push_back(entry);
+    entry->depth = 0;
+    for (size_t i = 0; i < byDepth.size(); ++i) {
+      auto *v = byDepth[i];
+      if (v->returns)
+        firstExit = std::min(firstExit, v->depth);
+      for (auto *succ : v->out)
+        if (succ->depth == ~0u) {
+          succ->depth = v->depth + 1;
+          byDepth.push_back(succ);
+        }
+    }
+
+    // Before activating depth d, live means that a return is reachable
+    // using only vertices strictly deeper than d. Count the last possible
+    // crossings before flooding, so peers at depth d cannot help each
+    // other. Each vertex becomes live at most once.
+    cuts.resize(byDepth.back()->depth + 1);
+    size_t i = byDepth.size();
+    while (i) {
+      unsigned d = byDepth[i - 1]->depth;
+      do {
+        auto *v = byDepth[--i];
+        v->crosses = v->returns != 0;
+        for (auto *succ : v->out)
+          if (succ->depth > d && succ->live)
+            v->crosses = true;
+        if (v->crosses) {
+          ++cuts[d].crossings;
+          v->live = true;
+          work.push_back(v);
+        }
+      } while (i && byDepth[i - 1]->depth == d);
+      cuts[d].begin = i;
+      while (!work.empty()) {
+        auto *v = work.pop_back_val();
+        for (auto *pred : v->in)
+          if (pred->depth >= d && !pred->live) {
+            pred->live = true;
+            work.push_back(pred);
+          }
+      }
+    }
+  }
+
+  // For cuts at several depths, start at all surviving vertices at
+  // the first depth. Every such vertex has a clear shortest prefix.
+  // Once past the last cut a known crossing supplies a clear suffix.
+  // A vertex without one may still succeed via a backedge, so continue
+  // searching. Charge this attempt to a gap we would otherwise rebuild.
+  std::optional<bool> fromEntry(BypassPort *entry,
+                                ArrayRef<BypassPort *> blocked) {
+    if (cuts.empty())
+      countCrossings(entry);
+    unsigned first = ~0u, last = 0, removed = 0;
+    size_t budget = 0;
+    for (auto *v : blocked) {
+      first = std::min(first, v->depth);
+      last = std::max(last, v->depth);
+      removed += v->crosses;
+      if (v->wide)
+        budget = std::max(budget, wide[v->level]->ports.size());
+    }
+    if (firstExit < first)
+      return true;
+    if (first == last)
+      return cuts[first].crossings > removed;
+    if (!budget)
+      return std::nullopt;
+
+    SmallPtrSet<BypassPort *, 16> seen(blocked.begin(), blocked.end());
+    SmallVector<BypassPort *, 16> work;
+    for (size_t i = cuts[first].begin; i < cuts[first + 1].begin; ++i) {
+      if (!budget)
+        return std::nullopt;
+      --budget;
+      if (seen.insert(byDepth[i]).second)
+        work.push_back(byDepth[i]);
+    }
+    while (!work.empty()) {
+      auto *v = work.pop_back_val();
+      if (v->returns || (v->depth >= last && v->crosses))
+        return true;
+      if (v->out.size() > budget)
+        return std::nullopt;
+      budget -= v->out.size();
+      for (auto *succ : v->out)
+        if (succ->depth >= first && seen.insert(succ).second)
+          work.push_back(succ);
+    }
+    return false;
+  }
 
   void enqueue(BypassPort *v, SmallVectorImpl<BypassPort *> &next) {
     if (v->level == ~0u) {
@@ -13484,9 +13647,16 @@ class BypassLayers {
     return storage.data() + size_t(index) * (2 * width + 1);
   }
 
-  const Row *summarize(unsigned lo, unsigned hi, Position source, bool build) {
-    if (lo == hi)
-      return matrix(gaps, lo);
+  const Row *summarize(unsigned lo, unsigned hi, const BypassPort *source,
+                       bool build) {
+    if (lo == hi) {
+      if (lo >= wide.size() || !wide[lo] || !wide[lo]->dirty)
+        return matrix(gaps, lo);
+      auto &gap = *wide[lo];
+      gap.scratch = gap.direct;
+      transfer(lo, gap.scratch.data(), source);
+      return gap.scratch.data();
+    }
     unsigned mid = lo + (hi - lo) / 2;
     auto &layer = layers[mid];
     if (!build && !layer.dirty)
@@ -13506,8 +13676,8 @@ class BypassLayers {
     for (unsigned i = 0; i < width; ++i)
       if (((layer.exits & ~layer.disabled) | layer.extra) & bit(i))
         rows[width + i] |= bit(3 * width);
-    if (source.level == mid)
-      rows[3 * width] |= bit(width + source.lane);
+    if (source && !source->wide && source->level == mid)
+      rows[3 * width] |= bit(width + source->lane);
 
     // Eliminate the middle layer by transitive closure. Every vertex
     // becomes an intermediate exactly here. Skipping a blocked pivot and
@@ -13531,19 +13701,19 @@ class BypassLayers {
     return out;
   }
 
-  Position mark(BypassPort *v) {
-    Position pos{v->level, v->lane};
+  void mark(BypassPort *v) {
     unsigned lo = 0, hi = layers.size();
-    while (true) {
+    while (lo < hi) {
       unsigned mid = lo + (hi - lo) / 2;
       layers[mid].dirty = true;
-      if (mid == pos.level)
-        return pos;
-      if (pos.level < mid)
+      if (!v->wide && mid == v->level)
+        return;
+      if (v->level <= mid)
         hi = mid;
       else
         lo = mid + 1;
     }
+    wide[lo]->dirty = true;
   }
 
 public:
@@ -13552,13 +13722,26 @@ public:
     enqueue(&entry, next);
     while (!next.empty()) {
       // Three layers plus the endpoints must fit in one word.
-      if (next.size() > 63 / 3)
-        return;
-      width = std::max(width, unsigned(next.size()));
-      layers.emplace_back();
+      if (next.size() > 63 / 3) {
+        // Consecutive wide layers share one gap. Each port already
+        // records the number of retained layers preceding it.
+        unsigned g = layers.size();
+        if (wide.size() <= g) {
+          wide.resize(g + 1);
+          wide[g] = std::make_unique<Gap>();
+        }
+        for (auto *v : next) {
+          v->wide = true;
+          wide[g]->ports.push_back(v);
+        }
+      } else {
+        width = std::max(width, unsigned(next.size()));
+        layers.emplace_back();
+      }
       work.swap(next);
       for (auto *v : work) {
-        order.push_back(v);
+        if (!v->wide)
+          order.push_back(v);
         for (auto *succ : v->out)
           enqueue(succ, next);
         for (auto *pred : v->in)
@@ -13567,8 +13750,9 @@ public:
       work.clear();
     }
 
-    // Empty intervals (gaps) contain only direct edges. Store each
-    // edge once, at the larger of its two layer numbers.
+    // Direct edges between retained vertices belong to the gap at
+    // the larger of the two layer numbers. Add paths through interiors
+    // separately so changes can rebuild them from just the direct edges.
     size_t stride = 2 * width + 1;
     gaps.resize((layers.size() + 1) * stride);
     base.resize(layers.size() * stride);
@@ -13577,39 +13761,61 @@ public:
       if (v->returns)
         layers[v->level].exits |= bit(v->lane);
       for (auto *succ : v->out) {
+        if (succ->wide)
+          continue;
         unsigned gap = std::max(v->level, succ->level);
-        unsigned from = v->lane + (v->level == gap ? width : 0);
-        unsigned to = succ->lane + (succ->level == gap ? width : 0);
-        matrix(gaps, gap)[from] |= bit(to);
+        matrix(gaps, gap)[boundary(v, gap)] |= bit(boundary(succ, gap));
       }
     }
-    Position none{unsigned(layers.size()), 0};
-    summarize(0, layers.size(), none, true);
+    for (unsigned g = 0; g < wide.size(); ++g)
+      if (wide[g]) {
+        auto *out = matrix(gaps, g);
+        wide[g]->direct.assign(out, out + stride);
+        transfer(g, out, nullptr);
+      }
+    summarize(0, layers.size(), nullptr, true);
   }
 
-  bool available() const { return !base.empty(); }
-
-  // For layer width w, setup takes O(V + E + V w^2) time and O(V w)
-  // space. Each use block or endpoint costs O(w^2 log(V+1)) per query.
+  // With fixed word width, setup and space are linear. Charge one
+  // logarithmic update per changed port, plus the sizes of the wide
+  // gaps containing changes. Unchanged gaps cost nothing per query.
   bool bypass(BypassPort *start, BypassPort *stop, BypassPort *escape,
               ArrayRef<BypassPort *> blocked,
               const DenseMap<BypassPort *, unsigned> &lost) {
+    // The entry is alone at level zero. Its directed paths cover the
+    // region. A stop already counted as a return adds no new paths.
+    if (!wide.empty() && start->level == 0 && !start->wide && !escape &&
+        (!stop || stop->returns) && lost.empty() && !blocked.empty()) {
+      if (auto result = fromEntry(start, blocked))
+        return *result;
+    }
+
     for (auto *v : blocked) {
-      auto pos = mark(v);
-      layers[pos.level].blocked |= bit(pos.lane);
+      mark(v);
+      if (v->wide)
+        v->blocked = true;
+      else
+        layers[v->level].blocked |= bit(v->lane);
     }
     for (auto &item : lost)
       if (item.first->returns == item.second) {
-        auto pos = mark(item.first);
-        layers[pos.level].disabled |= bit(pos.lane);
+        auto *v = item.first;
+        mark(v);
+        if (v->wide)
+          v->disabled = true;
+        else
+          layers[v->level].disabled |= bit(v->lane);
       }
-    for (auto *target : {stop, escape})
-      if (target) {
-        auto pos = mark(target);
-        layers[pos.level].extra |= bit(pos.lane);
+    for (auto *v : {stop, escape})
+      if (v) {
+        mark(v);
+        if (v->wide)
+          v->extra = true;
+        else
+          layers[v->level].extra |= bit(v->lane);
       }
-    auto source = mark(start);
-    auto *root = summarize(0, layers.size(), source, false);
+    mark(start);
+    auto *root = summarize(0, layers.size(), start, false);
     return root[2 * width] & bit(2 * width);
   }
 };
@@ -13691,22 +13897,7 @@ class BypassRegions {
                 const DenseMap<BypassPort *, unsigned> &lost) {
       if (!index)
         index = std::make_unique<BypassLayers>(entry);
-      if (index->available())
-        return index->bypass(start, stop, escape ? &entry : nullptr, blocked,
-                             lost);
-
-      // A wide region still admits an exact local search.
-      SmallPtrSet<BypassPort *, 16> seen(blocked.begin(), blocked.end());
-      SmallVector<BypassPort *, 16> work = {start};
-      while (!work.empty()) {
-        auto *v = work.pop_back_val();
-        if (!seen.insert(v).second)
-          continue;
-        if (v == stop || (escape && v == &entry) || v->returns > lost.lookup(v))
-          return true;
-        work.append(v->out.begin(), v->out.end());
-      }
-      return false;
+      return index->bypass(start, stop, escape ? &entry : nullptr, blocked, lost);
     }
   };
 
@@ -13812,9 +14003,9 @@ public:
   }
 
   // For k use blocks, sort once and charge each failed interval to
-  // its single removal. With bounded local width the total query work
-  // is O((k+1) log(V+1)). Add one walk per touched wide region. Setup
-  // and space are linear in V+E for the fixed word size.
+  // its single removal. Total query work is O((k+1) log(V+1)) plus
+  // the sizes of wide gaps rebuilt for this query. Setup and space are
+  // linear in V+E for the fixed word size.
   std::optional<bool> bypass(BasicBlock *start, BasicBlock *stop,
                              const SmallPtrSetImpl<BasicBlock *> &blocked) {
     auto it = vertices.find(start);
