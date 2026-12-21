@@ -1853,11 +1853,19 @@ public:
         EmitFailure("PrimalRetOfVoid", CI->getDebugLoc(), CI,
                     "Requested primal result of void-returning function type ",
                     *fn->getFunctionType(), " ", fnname, " ", *CI);
-      } else
-        newFunc = CreateUnsplitDerivative(context, fn, mode, constants, TA,
-                                          type_args, options);
+        return false;
+      }
+      newFunc = CreateUnsplitDerivative(context, fn, mode, constants, TA,
+                                        type_args, options);
       break;
     case DerivativeMode::ForwardModeSplit: {
+      if (primalReturn && fn->getReturnType()->isVoidTy()) {
+        auto fnname = fn->getName();
+        EmitFailure("PrimalRetOfVoid", CI->getDebugLoc(), CI,
+                    "Requested primal result of void-returning function type ",
+                    *fn->getFunctionType(), " ", fnname, " ", *CI);
+        return false;
+      }
       bool forceAnonymousTape = !sizeOnly && allocatedTapeSize == -1;
       aug = &Logic.CreateAugmentedPrimal(
           context, fn, retType, constants, TA,
@@ -1908,6 +1916,13 @@ public:
     }
     case DerivativeMode::ReverseModeCombined:
       assert(freeMemory);
+      if (primalReturn && fn->getReturnType()->isVoidTy()) {
+        auto fnname = fn->getName();
+        EmitFailure("PrimalRetOfVoid", CI->getDebugLoc(), CI,
+                    "Requested primal result of void-returning function type ",
+                    *fn->getFunctionType(), " ", fnname, " ", *CI);
+        return false;
+      }
       newFunc = CreateUnsplitDerivative(context, fn, mode, constants, TA,
                                         type_args, options);
       break;
@@ -2183,12 +2198,13 @@ public:
     // from a copy in which constant data kept in memory is marked. The two
     // halves of a split request each see only part of the derivative, and
     // would have to agree on the copy, so they are left as they are.
-    bool Unsplit =
-        mode == DerivativeMode::ReverseModeCombined ||
-        ((mode == DerivativeMode::ForwardMode ||
-          mode == DerivativeMode::ForwardModeError) &&
-         !(options->primalReturn && fn->getReturnType()->isVoidTy()));
+    bool Unsplit = mode == DerivativeMode::ReverseModeCombined ||
+                   mode == DerivativeMode::ForwardMode ||
+                   mode == DerivativeMode::ForwardModeError;
+    // Leave invalid requests to HandleAutoDiff's PrimalRetOfVoid diagnostic.
+    // The speculative derivative also assumes a non-void primal result.
     if ((EnzymeConstantPlaces || EnzymeMixedActivityError) && Unsplit &&
+        !(options->primalReturn && fn->getReturnType()->isVoidTy()) &&
         !sizeOnly && !options->runtimeActivity)
       fn = constantPlaceRoot(CI, fn, mode, constants, *options);
 
@@ -2627,8 +2643,10 @@ public:
 #endif
         }
         if (getFuncName(Fn) == "strcmp") {
-          Fn->addParamAttr(0, Attribute::ReadOnly);
-          Fn->addParamAttr(1, Attribute::ReadOnly);
+          auto *FT = Fn->getFunctionType();
+          for (unsigned i = 0; i < 2 && i < FT->getNumParams(); ++i)
+            if (FT->getParamType(i)->isPointerTy())
+              Fn->addParamAttr(i, Attribute::ReadOnly);
 #if LLVM_VERSION_MAJOR >= 16
           Fn->setOnlyReadsMemory();
           CI->setOnlyReadsMemory();
@@ -2636,6 +2654,8 @@ public:
           Fn->addFnAttr(Attribute::ReadOnly);
           CI->addAttribute(AttributeList::FunctionIndex, Attribute::ReadOnly);
 #endif
+          Fn->addFnAttr(Attribute::NoFree);
+          CI->addAttribute(AttributeList::FunctionIndex, Attribute::NoFree);
         }
         if (Fn->getName() == "f90io_fmtw_end" ||
             Fn->getName() == "f90io_unf_end") {

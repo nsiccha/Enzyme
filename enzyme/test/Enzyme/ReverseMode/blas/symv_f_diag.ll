@@ -58,7 +58,7 @@ entry:
 ; CHECK-NEXT:   store i64 %[[diag1]], i64* %byref.Add, align 4
 ; CHECK-NEXT:   store i64 1, i64* %byref.constant.int.11, align 4
 ; CHECK-NEXT:   call void @dcopy_64_(i8* %n_p, i8* %"A'", i64* %byref.Add, i8* %[[tmp]], i64* %byref.constant.int.11)
-; CHECK-NEXT:   call void {{.*}}@dsyr2_64_{{.*}}(i8* %uplo, i8* %n_p, i8* %alpha, i8* %x, i8* %incx_p, i8* %"y'", i8* %incy_p, i8* %"A'", i8* %lda_p)
+; CHECK-NEXT:   call void {{.*}}@dsyr2_64_{{.*}}(i8* %uplo, i8* %n_p, i8* %alpha, i8* %x, i8* %incx_p, i8* %"y'", i8* %incy_p, i8* %"A'", i8* %lda_p, i64 1)
 ; CHECK-NEXT:   store double -1.000000e+00, double* %byref.constant.fp.-1, align 8
 ; CHECK-NEXT:   %fpcast.constant.fp.-1 = bitcast double* %byref.constant.fp.-1 to i8*
 ; CHECK-NEXT:   store i64 1, i64* %byref.constant.int.12, align 4
@@ -82,5 +82,5 @@ entry:
 ; CHECK-NEXT:   %[[free:.+]] = bitcast double* %[[tmpd]] to i8*
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %[[free]])
 ; CHECK-NOT:    call void @dcopy_64_
-; CHECK:      __enzyme_scale_or_zero_double_64.exit:
-; CHECK-NEXT:   ret void
+; CHECK:      __enzyme_vec_scal_d_64__{{.*}}.exit:
+; CHECK:        ret void

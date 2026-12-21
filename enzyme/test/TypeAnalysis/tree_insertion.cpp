@@ -17,7 +17,13 @@
   } while (false)
 
 // Exercise the shared LLVM/MLIR tree without a compiler or global options.
-template <> struct TypeTreeTraits<int> {
+struct TestErrorHandler {
+  static void reportInternalError(llvm::StringRef Message) {
+    llvm::report_fatal_error(Message, /*gen_crash_diag=*/false);
+  }
+};
+
+template <> struct TypeTreeTraits<int> : TestErrorHandler {
   using Origin = llvm::Instruction *;
   static unsigned maxDepth() { return 16; }
   static int maxOffset() { return std::numeric_limits<int>::max(); }
@@ -26,7 +32,7 @@ template <> struct TypeTreeTraits<int> {
     std::abort();
   }
 };
-template <> struct ConcreteTypeTraits<int> {
+template <> struct ConcreteTypeTraits<int> : TestErrorHandler {
   static bool isFloatingPoint(int T) { return T != 0; }
   static void print(llvm::raw_ostream &OS, int T) { OS << T; }
   static std::string floatName(int T) { return std::to_string(T); }
