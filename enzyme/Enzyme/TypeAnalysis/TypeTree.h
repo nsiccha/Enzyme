@@ -89,6 +89,16 @@ template <> struct TypeTreeTraits<llvm::Type *> {
                    << "\n";
     }
   }
+
+  static void reportInternalError(llvm::StringRef Msg) {
+    if (CustomErrorHandler) {
+      std::string Str = Msg.str();
+      CustomErrorHandler(Str.c_str(), nullptr, ErrorType::InternalError,
+                         nullptr, nullptr, nullptr);
+      return;
+    }
+    llvm::report_fatal_error(Msg, /*gen_crash_diag=*/false);
+  }
 };
 
 template <typename SubTypeT> class GenericTypeTree;
@@ -208,23 +218,37 @@ public:
   template <typename ContextT>
   static GenericTypeTree parse(llvm::StringRef str, ContextT &ctx) {
     using namespace llvm;
-    assert(str[0] == '{');
+    StringRef origStr = str;
+    GenericTypeTree Result;
+    auto failParse = [&](StringRef detail) {
+      std::string Msg;
+      raw_string_ostream SS(Msg);
+      SS << "Malformed TypeTree string (" << detail << "): " << origStr;
+      Traits::reportInternalError(SS.str());
+      return Result;
+    };
+    if (str.empty() || str[0] != '{')
+      return failParse("expected '{'");
     str = str.substr(1);
 
-    GenericTypeTree Result;
     while (true) {
-      while (str[0] == ' ')
+      while (!str.empty() && str[0] == ' ')
         str = str.substr(1);
+      if (str.empty())
+        return failParse("unexpected end of string");
       if (str[0] == '}')
         break;
 
-      assert(str[0] == '[');
+      if (str[0] != '[')
+        return failParse("expected '['");
       str = str.substr(1);
 
       std::vector<int> idxs;
       while (true) {
-        while (str[0] == ' ')
+        while (!str.empty() && str[0] == ' ')
           str = str.substr(1);
+        if (str.empty())
+          return failParse("unexpected end of index list");
         if (str[0] == ']') {
           str = str.substr(1);
           break;
@@ -232,25 +256,26 @@ public:
 
         int idx;
         bool failed = str.consumeInteger(10, idx);
-        (void)failed;
-        assert(!failed);
+        if (failed)
+          return failParse("expected integer offset");
         idxs.push_back(idx);
 
-        while (str[0] == ' ')
+        while (!str.empty() && str[0] == ' ')
           str = str.substr(1);
 
-        if (str[0] == ',') {
+        if (!str.empty() && str[0] == ',') {
           str = str.substr(1);
         }
       }
 
-      while (str[0] == ' ')
+      while (!str.empty() && str[0] == ' ')
         str = str.substr(1);
 
-      assert(str[0] == ':');
+      if (str.empty() || str[0] != ':')
+        return failParse("expected ':'");
       str = str.substr(1);
 
-      while (str[0] == ' ')
+      while (!str.empty() && str[0] == ' ')
         str = str.substr(1);
 
       auto endval = str.find(',');
@@ -263,30 +288,33 @@ public:
       if (endval3 != StringRef::npos &&
           (endval == StringRef::npos || endval3 < endval))
         endval = endval3;
-      assert(endval != StringRef::npos);
+      if (endval == StringRef::npos)
+        return failParse("unterminated concrete type");
 
       auto tystr = str.substr(0, endval);
       str = str.substr(endval);
 
       ConcreteType CT(tystr, ctx);
-      for (int idx : idxs)
-        Result.ensureKnownOffset(idx);
-      Result.mapping.emplace(idxs, CT);
-      if (Result.minIndices.size() < idxs.size()) {
-        for (size_t i = Result.minIndices.size(), end = idxs.size(); i < end;
-             ++i) {
-          Result.minIndices.push_back(idxs[i]);
+      if (CT.isKnown()) {
+        for (int idx : idxs)
+          Result.ensureKnownOffset(idx);
+        Result.mapping.emplace(idxs, CT);
+        if (Result.minIndices.size() < idxs.size()) {
+          for (size_t i = Result.minIndices.size(), end = idxs.size(); i < end;
+               ++i) {
+            Result.minIndices.push_back(idxs[i]);
+          }
+        }
+        for (size_t i = 0, end = idxs.size(); i < end; ++i) {
+          if (idxs[i] < Result.minIndices[i])
+            Result.minIndices[i] = idxs[i];
         }
       }
-      for (size_t i = 0, end = idxs.size(); i < end; ++i) {
-        if (idxs[i] < Result.minIndices[i])
-          Result.minIndices[i] = idxs[i];
-      }
 
-      while (str[0] == ' ')
+      while (!str.empty() && str[0] == ' ')
         str = str.substr(1);
 
-      if (str[0] == ',') {
+      if (!str.empty() && str[0] == ',') {
         str = str.substr(1);
       }
     }
@@ -382,11 +410,13 @@ public:
           if (found->second == BaseType::Anything)
             return false;
           if (found->second != BaseType::Pointer) {
-            llvm::errs() << "FAILED CT: " << str()
-                         << " adding Seq: " << to_string(Seq) << ": "
-                         << CT.str() << "\n";
+            std::string S;
+            llvm::raw_string_ostream SS(S);
+            SS << "Illegal TypeTree::insert: non-pointer prefix in " << str()
+               << " adding Seq: " << to_string(Seq) << ": " << CT.str();
+            Traits::reportInternalError(SS.str());
+            return false;
           }
-          assert(found->second == BaseType::Pointer);
         }
       }
     }
@@ -445,9 +475,12 @@ public:
 
             // Otherwise, inserting a non-equivalent pair into a more general
             // slot. This is invalid.
-            llvm::errs() << "inserting into : " << str() << " with "
-                         << to_string(Seq) << " of " << CT.str() << "\n";
-            llvm_unreachable("illegal insertion");
+            std::string S;
+            llvm::raw_string_ostream SS(S);
+            SS << "Illegal TypeTree::insert: inserting into " << str()
+               << " with " << to_string(Seq) << " of " << CT.str();
+            Traits::reportInternalError(SS.str());
+            return changed;
           } else if (newMoreGeneralThanOld) {
             // This new is strictly more general than the old. If they were
             // equivalent, the case above would have been hit.
@@ -480,9 +513,12 @@ public:
 
             // Otherwise, inserting a more general non-equivalent pair. This is
             // invalid.
-            llvm::errs() << "inserting into : " << str() << " with "
-                         << to_string(Seq) << " of " << CT.str() << "\n";
-            llvm_unreachable("illegal insertion");
+            std::string S;
+            llvm::raw_string_ostream SS(S);
+            SS << "Illegal TypeTree::insert: inserting into " << str()
+               << " with " << to_string(Seq) << " of " << CT.str();
+            Traits::reportInternalError(SS.str());
+            return changed;
           }
         }
       }
@@ -694,9 +730,12 @@ public:
 
     for (const auto &pair : mapping) {
       if (pair.first.size() == 0) {
-        llvm::errs() << str() << "\n";
+        std::string S;
+        llvm::raw_string_ostream SS(S);
+        SS << "Illegal TypeTree::Data0: empty offset sequence in " << str();
+        Traits::reportInternalError(SS.str());
+        continue;
       }
-      assert(pair.first.size() != 0);
 
       if (pair.first[0] == -1) {
         std::vector<int> next(pair.first.begin() + 1, pair.first.end());
@@ -711,6 +750,8 @@ public:
       }
     }
     for (const auto &pair : mapping) {
+      if (pair.first.size() == 0)
+        continue;
       if (pair.first[0] == 0) {
         std::vector<int> next(pair.first.begin() + 1, pair.first.end());
         // We do insertion like this to force an error
@@ -726,7 +767,16 @@ public:
   /// Optimized version of Data0()[{}]
   ConcreteType Inner0() const {
     ConcreteType CT = operator[]({-1});
-    CT |= operator[]({0});
+    ConcreteType CT0 = operator[]({0});
+    bool Legal = true;
+    CT.checkedOrIn(CT0, /*PointerIntSame*/ false, Legal);
+    if (!Legal) {
+      std::string S;
+      llvm::raw_string_ostream SS(S);
+      SS << "Illegal TypeTree::Inner0: conflicting types " << CT.str()
+         << " and " << CT0.str() << " in " << str();
+      Traits::reportInternalError(SS.str());
+    }
     return CT;
   }
 
@@ -740,7 +790,13 @@ public:
     // merge. The insert operation does not error.
 
     for (const auto &pair : mapping) {
-      assert(pair.first.size() != 0);
+      if (pair.first.size() == 0) {
+        std::string S;
+        llvm::raw_string_ostream SS(S);
+        SS << "Illegal TypeTree::Clear: empty offset sequence in " << str();
+        Traits::reportInternalError(SS.str());
+        continue;
+      }
 
       if (pair.first[0] == -1) {
         // For "all index" calculations, explicitly
@@ -776,6 +832,12 @@ public:
     // Map of indices[1:] => ( End => possible Index[0] )
     std::map<std::vector<int>, std::map<ConcreteType, std::set<int>>> staging;
 
+    if (mapping.count({})) {
+      std::string S;
+      llvm::raw_string_ostream SS(S);
+      SS << "Illegal TypeTree::Lookup: empty offset sequence in " << str();
+      Traits::reportInternalError(SS.str());
+    }
     // Pointer is at offset 0 from this object
     for (int base : {-1, 0}) {
       // Entries are sorted, so those past len end the search.
@@ -783,8 +845,15 @@ public:
            It != mapping.end() && It->first[0] == base; ++It) {
         const auto &pair = *It;
         if (pair.first.size() == 1) {
-          assert(pair.second == ConcreteType(BaseType::Pointer) ||
-                 pair.second == ConcreteType(BaseType::Anything));
+          if (pair.second != ConcreteType(BaseType::Pointer) &&
+              pair.second != ConcreteType(BaseType::Anything)) {
+            std::string S;
+            llvm::raw_string_ostream SS(S);
+            SS << "Illegal TypeTree::Lookup: expected Pointer or Anything at "
+               << to_string(pair.first) << ", found " << pair.second.str()
+               << " in " << str();
+            Traits::reportInternalError(SS.str());
+          }
           continue;
         }
 
@@ -861,7 +930,14 @@ public:
   void CanonicalizeInPlace(size_t len, const llvm::DataLayout &dl) {
     bool canonicalized = true;
     for (const auto &pair : mapping) {
-      assert(pair.first.size() != 0);
+      if (pair.first.size() == 0) {
+        std::string S;
+        llvm::raw_string_ostream SS(S);
+        SS << "Illegal TypeTree::CanonicalizeInPlace: empty offset sequence in "
+           << str();
+        Traits::reportInternalError(SS.str());
+        return;
+      }
       if (pair.first[0] != -1) {
         canonicalized = false;
         break;
@@ -879,9 +955,12 @@ public:
       std::vector<int> next(pair.first.begin() + 1, pair.first.end());
       if (pair.first[0] != -1) {
         if ((size_t)pair.first[0] >= len) {
-          llvm::errs() << str() << "\n";
-          llvm::errs() << " canonicalizing " << len << "\n";
-          llvm::report_fatal_error("Canonicalization failed");
+          std::string S;
+          llvm::raw_string_ostream SS(S);
+          SS << "Illegal TypeTree::CanonicalizeInPlace: offset "
+             << pair.first[0] << " >= len " << len << " in " << str();
+          Traits::reportInternalError(SS.str());
+          return;
         }
       }
       staging[next][pair.second].insert(pair.first[0]);
@@ -971,8 +1050,14 @@ public:
     GenericTypeTree dat = emptyWithOffsetLimit();
 
     for (const auto &pair : mapping) {
-
-      assert(pair.first.size() != 0);
+      if (pair.first.size() == 0) {
+        std::string S;
+        llvm::raw_string_ostream SS(S);
+        SS << "Illegal TypeTree::KeepMinusOne: empty offset sequence in "
+           << str();
+        Traits::reportInternalError(SS.str());
+        continue;
+      }
 
       // Pointer is at offset 0 from this object
       if (pair.first[0] != 0 && pair.first[0] != -1)
@@ -1047,8 +1132,11 @@ public:
     }
     return flt;
   }
-  bool anyFloat(llvm::Value *val, const llvm::DataLayout &dl) const {
+  bool anyFloat(llvm::Value *val, const llvm::DataLayout &dl,
+                bool anythingIsFloat = true) const {
     auto dt = operator[]({-1});
+    if (!anythingIsFloat && dt == BaseType::Anything)
+      return false;
     if (dt != BaseType::Anything && dt != BaseType::Unknown)
       return dt.isFloat();
 
@@ -1058,7 +1146,8 @@ public:
     size_t ObjSize = (dl.getTypeSizeInBits(val->getType()) + 7) / 8;
     for (size_t i = 0; i < ObjSize;) {
       dt = operator[]({(int)i});
-      if (dt == BaseType::Integer) {
+      if (dt == BaseType::Integer ||
+          (!anythingIsFloat && dt == BaseType::Anything)) {
         i++;
         continue;
       }
@@ -1164,9 +1253,13 @@ public:
           continue;
         }
 
-        llvm::errs() << "could not unmerge " << str() << "\n";
-        assert(0 && "ShiftIndices called on a nonpointer/anything");
-        llvm_unreachable("ShiftIndices called on a nonpointer/anything");
+        std::string S;
+        llvm::raw_string_ostream SS(S);
+        SS << "Illegal TypeTree::ShiftIndices: called on a "
+              "non-pointer/anything "
+           << pair.second.str() << " in " << str();
+        Traits::reportInternalError(SS.str());
+        continue;
       }
 
       int next0 = pair.first[0];
@@ -1304,8 +1397,18 @@ public:
           if (found != Result.mapping.end()) {
             // orIn returns if changed, update the value in the map if so
             // with the new value.
-            if (prev.orIn(found->second, /*pointerIntSame*/ false))
+            bool Legal = true;
+            if (prev.checkedOrIn(found->second, /*PointerIntSame*/ false,
+                                 Legal))
               found->second = prev;
+            if (!Legal) {
+              std::string S;
+              llvm::raw_string_ostream SS(S);
+              SS << "Illegal TypeTree::ShiftIndices: conflicting types "
+                 << prev.str() << " and " << found->second.str() << " at "
+                 << to_string(next) << " in " << str();
+              Traits::reportInternalError(SS.str());
+            }
           } else {
             Result.mapping.emplace(next, pair.second);
           }
@@ -1542,11 +1645,21 @@ public:
     return insert(Seq, CT);
   }
 
-  bool orIn(const std::vector<int> &Seq, ConcreteType RHS,
+  /// Set this to the logical or of itself and {Seq: CT}, returning whether
+  /// this value changed. Setting `PointerIntSame` considers pointers and
+  /// integers as equivalent. This function will error if doing an illegal
+  /// operation.
+  bool orIn(const std::vector<int> &Seq, ConcreteType CT,
             bool PointerIntSame = false) {
-    bool LegalOr = true;
-    bool Result = checkedOrIn(Seq, RHS, PointerIntSame, LegalOr);
-    assert(LegalOr);
+    bool Legal = true;
+    bool Result = checkedOrIn(Seq, CT, PointerIntSame, Legal);
+    if (!Legal) {
+      std::string S;
+      llvm::raw_string_ostream SS(S);
+      SS << "Illegal TypeTree::orIn: " << str() << " right: " << to_string(Seq)
+         << " CT: " << CT.str() << " PointerIntSame=" << PointerIntSame;
+      Traits::reportInternalError(SS.str());
+    }
     return Result;
   }
 
@@ -1585,26 +1698,11 @@ public:
     bool Legal = true;
     bool Result = checkedOrIn(RHS, PointerIntSame, Legal);
     if (!Legal) {
-      llvm::errs() << "Illegal orIn: " << str() << " right: " << RHS.str()
-                   << " PointerIntSame=" << PointerIntSame << "\n";
-      assert(0 && "Performed illegal ConcreteType::orIn");
-      llvm_unreachable("Performed illegal ConcreteType::orIn");
-    }
-    return Result;
-  }
-
-  /// Set this to the logical or of itself and RHS, returning whether this value
-  /// changed Setting `PointerIntSame` considers pointers and integers as
-  /// equivalent This function will error if doing an illegal Operation
-  bool orIn(const std::vector<int> Seq, ConcreteType CT, bool PointerIntSame) {
-    bool Legal = true;
-    bool Result = checkedOrIn(Seq, CT, PointerIntSame, Legal);
-    if (!Legal) {
-      llvm::errs() << "Illegal orIn: " << str() << " right: " << to_string(Seq)
-                   << " CT: " << CT.str()
-                   << " PointerIntSame=" << PointerIntSame << "\n";
-      assert(0 && "Performed illegal ConcreteType::orIn");
-      llvm_unreachable("Performed illegal ConcreteType::orIn");
+      std::string S;
+      llvm::raw_string_ostream SS(S);
+      SS << "Illegal TypeTree::orIn: " << str() << " right: " << RHS.str()
+         << " PointerIntSame=" << PointerIntSame;
+      Traits::reportInternalError(SS.str());
     }
     return Result;
   }
@@ -1802,8 +1900,15 @@ public:
               llvm::cast<llvm::ConstantAsMetadata>(md->getOperand(i + 1))
                   ->getValue())
               ->getZExtValue();
-      assert((Slice || Off < Start + Size) &&
-             "enzyme_truetype entry past the end of the value");
+      if (!Slice && Off >= Start + Size) {
+        std::string S;
+        llvm::raw_string_ostream SS(S);
+        SS << "Illegal TypeTree::fromTrueTypeMD: enzyme_truetype entry at "
+              "offset "
+           << Off << " past end " << (Start + Size);
+        Traits::reportInternalError(SS.str());
+        continue;
+      }
       size_t End = Start + Size;
       if (i + 3 < md->getNumOperands())
         End = std::min<size_t>(

@@ -25,10 +25,13 @@ entry:
   ret void
 }
 
-; CHECK: define internal void @diffef(
+; CHECK-LABEL: define internal void @diffef(
 ; CHECK: invertentry:
-; CHECK:        %[[cnt:.+]] = sub i64 %{{.+}}, %{{.+}}
-; CHECK-NEXT:   store i64 %[[cnt]], i64* %byref.Sub
-; CHECK:        %[[lim:.+]] = load i64, i64* %{{.+}}
-; CHECK-NEXT:   %[[skip:.+]] = icmp sle i64 %[[lim]], 0
-; CHECK-NEXT:   br i1 %[[skip]], label %invertentry_end, label %invertentry_loop
+; CHECK: %[[N:.+]] = load i64, i64* %n,
+; CHECK: %diag.shift.i = select i1 %{{.+}}, i64 0, i64 1
+; CHECK-NEXT: %n.eff.i = sub i64 %[[N]], %diag.shift.i
+; CHECK-NEXT: %[[SKIP:.+]] = icmp sle i64 %n.eff.i, 0
+; CHECK-NEXT: br i1 %[[SKIP]], label %[[EXIT:__enzyme_tri_rank1_update_.*[.]exit]], label %work.i
+; CHECK: call void @daxpy_64_(
+; CHECK: [[EXIT]]:
+; CHECK: call void @dtrmv_64_({{.*}}i8* %"x'", i64* %incx,

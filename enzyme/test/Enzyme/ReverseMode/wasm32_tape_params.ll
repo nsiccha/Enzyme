@@ -99,7 +99,7 @@ declare void @__enzyme_autodiff(...)
 ; CHECK-NEXT: %[[mem:.+]] = {{(tail )?}}call {{.*}}ptr @malloc(i32 16384)
 ; CHECK: ret ptr %[[mem]]
 
-; CHECK: define internal void @diffebig(ptr {{.*}}%x, ptr {{.*}}%"x'", ptr %tapeArg)
+; CHECK: define internal void @diffebig(ptr {{.*}}%x, ptr {{.*}}%"x'", ptr noalias {{(nocapture )?}}dereferenceable(16384){{( captures\(none\))?}} %tapeArg)
 ; CHECK-NEXT: entry:
 ; CHECK-NEXT: %truetape = load { <640 x double>, <640 x double> }, ptr %tapeArg
 ; CHECK-NEXT: {{(tail )?}}call void @free(ptr nonnull %tapeArg)
@@ -111,9 +111,9 @@ declare void @__enzyme_autodiff(...)
 ; EDGE: define internal <4 x double> @augmented_small(
 ; EDGE: define internal void @diffesmall(ptr {{.*}}%y, ptr {{.*}}%"y'", <4 x double> %{{.+}})
 ; EDGE: define internal ptr @augmented_edge(ptr {{.*}}%z, ptr {{.*}}%"z'")
-; EDGE: define internal void @diffeedge(ptr {{.*}}%z, ptr {{.*}}%"z'", ptr %tapeArg)
+; EDGE: define internal void @diffeedge(ptr {{.*}}%z, ptr {{.*}}%"z'", ptr noalias {{(nocapture )?}}dereferenceable(8192){{( captures\(none\))?}} %tapeArg)
 ; EDGE: define internal ptr @augmented_big(
-; EDGE: define internal void @diffebig(ptr {{.*}}%x, ptr {{.*}}%"x'", ptr %tapeArg)
+; EDGE: define internal void @diffebig(ptr {{.*}}%x, ptr {{.*}}%"x'", ptr noalias {{(nocapture )?}}dereferenceable(16384){{( captures\(none\))?}} %tapeArg)
 
 ; BYVAL: define internal void @diffecaller(
 ; BYVAL: call {{.*}}{ <640 x double>, <640 x double> } @augmented_big(ptr %x, ptr %"x'")

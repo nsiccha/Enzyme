@@ -1,10 +1,8 @@
 ;RUN: if [ %llvmver -lt 16 ]; then %opt < %s %loadEnzyme -enzyme -S -enzyme-detect-readthrow=0 | FileCheck %s; fi
 ;RUN: %opt < %s %newLoadEnzyme -passes="enzyme" -S -enzyme-detect-readthrow=0 | FileCheck %s
 
-; Only the output C is active. Its tangent must follow BLAS semantics for beta:
-; beta == 0 overwrites C, so dC must be overwritten as well (not scaled by 0,
-; which keeps NaN or Inf). The rule therefore calls gemm with alpha = 0 rather
-; than lascl(beta, dC).
+; Only C is active. When beta is zero, clear each column of dC without
+; reading uninitialized values. SCAL handles the general nonzero case.
 
 declare void @dgemm_64_(i8* nocapture readonly, i8* nocapture readonly, i8* nocapture readonly, i8* nocapture readonly, i8* nocapture readonly, i8* nocapture readonly, i8*, i8* nocapture readonly, i8*, i8* nocapture readonly, i8* nocapture readonly, i8*, i8* nocapture readonly, i64, i64)
 
@@ -44,36 +42,22 @@ entry:
   ret void
 }
 
-; CHECK: define internal void @fwddiffef(i8* noalias %C, i8* %"C'", i8* noalias %A, i8* noalias %B, i8* noalias %alpha, i8* noalias %beta)
-; CHECK-NEXT: entry:
-; CHECK-NEXT:   %byref.int.one = alloca i64, align 8
-; CHECK-NEXT:   %byref.constant.fp.0.0 = alloca double, align 8
-; CHECK-NEXT:   %transa = alloca i8, align 1
-; CHECK-NEXT:   %transb = alloca i8, align 1
-; CHECK-NEXT:   %m = alloca i64, align 16
-; CHECK-NEXT:   %m_p = bitcast i64* %m to i8*
-; CHECK-NEXT:   %n = alloca i64, align 16
-; CHECK-NEXT:   %n_p = bitcast i64* %n to i8*
-; CHECK-NEXT:   %k = alloca i64, align 16
-; CHECK-NEXT:   %k_p = bitcast i64* %k to i8*
-; CHECK-NEXT:   %lda = alloca i64, align 16
-; CHECK-NEXT:   %lda_p = bitcast i64* %lda to i8*
-; CHECK-NEXT:   %ldb = alloca i64, align 16
-; CHECK-NEXT:   %ldb_p = bitcast i64* %ldb to i8*
-; CHECK-NEXT:   %ldc = alloca i64, align 16
-; CHECK-NEXT:   %ldc_p = bitcast i64* %ldc to i8*
-; CHECK-NEXT:   store i8 78, i8* %transa, align 1
-; CHECK-NEXT:   store i8 78, i8* %transb, align 1
-; CHECK-NEXT:   store i64 4, i64* %m, align 16
-; CHECK-NEXT:   store i64 4, i64* %n, align 16
-; CHECK-NEXT:   store i64 8, i64* %k, align 16
-; CHECK-NEXT:   store i64 4, i64* %lda, align 16
-; CHECK-NEXT:   store i64 8, i64* %ldb, align 16
-; CHECK-NEXT:   store i64 4, i64* %ldc, align 16
-; CHECK-NEXT:   store i64 1, i64* %byref.int.one, align 4
-; CHECK-NEXT:   store double 0.000000e+00, double* %byref.constant.fp.0.0, align 8
-; CHECK-NEXT:   %fpcast.constant.fp.0.0 = bitcast double* %byref.constant.fp.0.0 to i8*
-; CHECK-NEXT:   call void @dgemm_64_(i8* %transa, i8* %transb, i8* %m_p, i8* %n_p, i8* %k_p, i8* %fpcast.constant.fp.0.0, i8* %A, i8* %lda_p, i8* %B, i8* %ldb_p, i8* %beta, i8* %"C'", i8* %ldc_p, i64 1, i64 1)
-; CHECK-NEXT:   call void @dgemm_64_(i8* %transa, i8* %transb, i8* %m_p, i8* %n_p, i8* %k_p, i8* %alpha, i8* %A, i8* %lda_p, i8* %B, i8* %ldb_p, i8* %beta, i8* %C, i8* %ldc_p, i64 1, i64 1)
-; CHECK-NEXT:   ret void
-; CHECK-NEXT: }
+; CHECK-LABEL: define internal void @fwddiffef(i8* noalias %C, i8* %"C'",
+; CHECK-NOT: @puts(
+; CHECK: %[[SRC:.+]] = bitcast i8* %beta to double*
+; CHECK-NEXT: %[[B:.+]] = load double, double* %[[SRC]]
+; CHECK-NEXT: %[[ISZERO:.+]] = fcmp oeq double %[[B]], 0.000000e+00
+; CHECK-NEXT: br i1 %[[ISZERO]], label %beta.zero.i, label %beta.nonzero.i
+; CHECK: beta.zero.i:
+; CHECK-NEXT: %[[BYTES:.+]] = mul i64 %eff.inner.y.i, 8
+; CHECK: zero.i:
+; CHECK: %[[IDX:.+]] = mul i64 %zero.j.i,
+; CHECK-NEXT: %[[BASE:.+]] = bitcast i8* %"C'" to double*
+; CHECK-NEXT: %[[COL:.+]] = getelementptr double, double* %[[BASE]], i64 %[[IDX]]
+; CHECK-NEXT: %[[DST:.+]] = bitcast double* %[[COL]] to i8*
+; CHECK-NEXT: call void @llvm.memset.p0i8.i64(i8* %[[DST]], i8 0, i64 %[[BYTES]], i1 false)
+; CHECK: loop.i:
+; CHECK: call void @dscal_64_({{.*}}i8* %beta,
+; CHECK-NOT: @puts(
+; CHECK: call void @dgemm_64_({{.*}}i8* %beta, i8* %C, i8* %ldc_p,
+; CHECK-NEXT: ret void
