@@ -6288,6 +6288,9 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
     // ArgTypes.push_back(tapeType);
   }
 
+  // gutils numbers tape values, the passes reading the tape its slots, which
+  // coalesceTapeSlots may have renumbered. The caches noted here are pointers,
+  // so none of them shares its slot.
   auto &augmentation = AugmentedCachedFunctions.find(tup)->second;
   auto &ownedSlots = augmentation.callerOwnedSlots;
   SmallPtrSet<CallInst *, 4> borrowedAllocations;
@@ -6296,7 +6299,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
       auto *alloc = dyn_cast_or_null<CallInst>((Value *)candidate.second);
       Value *field = gutils->getTapeValues()[candidate.first];
       if (alloc && field->stripPointerCasts() == alloc) {
-        ownedSlots.insert(candidate.first);
+        ownedSlots.insert(tapeSlots[candidate.first]);
         borrowedAllocations.insert(alloc);
       }
     }
@@ -6305,7 +6308,8 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
       !ownedSlots.empty() || gutils->callerTapeArena;
   augmentation.programTape = forceAnonymousTape;
   if (!noTape)
-    augmentation.packedTapeFields = gutils->packedTapeLayout();
+    for (const auto &field : gutils->packedTapeLayout())
+      augmentation.packedTapeFields[tapeSlots[field.first]] = field.second;
   if (augmentation.usesCallerTapeArena)
     ArgTypes.push_back(getUnqual(getCallerTapeArenaType(nf->getContext())));
 
