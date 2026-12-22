@@ -172,6 +172,24 @@ private:
   enzyme_detail::ActivityReEvaluationMap<llvm::Value, llvm::Instruction>
       ReEvaluateInstIfInactiveValue;
 
+  /// The one fact that a conclusion of activity rests on: either this
+  /// instruction or this value is active. The two are not interchangeable. A
+  /// load of a pointer is an inactive instruction whose value may be active.
+  /// What waits for such an instruction to become inactive is due from the
+  /// start, and is evaluated again, for nothing, after every new fact.
+  struct ActivityCause {
+    llvm::Instruction *Inst = nullptr;
+    llvm::Value *Val = nullptr;
+    static ActivityCause instruction(llvm::Instruction *I) {
+      return ActivityCause{I, nullptr};
+    }
+    static ActivityCause value(llvm::Value *V) {
+      return ActivityCause{nullptr, V};
+    }
+  };
+  /// Evaluates V again once Cause is shown to be inactive.
+  void reEvaluateValueIfInactive(ActivityCause Cause, llvm::Value *V);
+
   /// The instructions that a search of memory has to consider. Which ones those
   /// are depends only on the function, so an analyzer and its hypotheses share
   /// one list, built the first time a search runs.

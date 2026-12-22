@@ -2475,6 +2475,10 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
     Instruction *potentialStore = nullptr;
     Instruction *potentiallyActiveLoad = nullptr;
     Instruction *loadedPtrActiveReturn = nullptr;
+    // What made the load and the store above active. Val is evaluated again
+    // once either is shown inactive.
+    ActivityCause activeLoadCause;
+    ActivityCause activeStoreCause;
 
     // Assume the value (not instruction) is itself active
     // In spite of that can we show that there are either no active stores
@@ -2607,6 +2611,7 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
           // active
           if (!Hypothesis->isConstantValue(TR, I)) {
             potentiallyActiveLoad = I;
+            activeLoadCause = ActivityCause::value(I);
             // returns whether seen
             std::function<bool(Value * V, SmallPtrSetImpl<Value *> &)>
                 loadCheck = [&](Value *V, SmallPtrSetImpl<Value *> &Seen) {
@@ -2637,6 +2642,7 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
                                          << *I << " of " << *Val << " via "
                                          << *U << "\n";
                           potentiallyActiveStore = U;
+                          activeStoreCause = ActivityCause::instruction(U);
                           return true;
                         }
                       }
@@ -2655,12 +2661,14 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
         } else if (auto MTI = dyn_cast<MemTransferInst>(I)) {
           if (!Hypothesis->isConstantValue(TR, MTI->getArgOperand(0))) {
             potentiallyActiveLoad = MTI;
+            activeLoadCause = ActivityCause::value(MTI->getArgOperand(0));
             if (TR.query(Val)[{-1, -1}].isPossiblePointer()) {
               if (EnzymePrintActivity)
                 llvm::errs()
                     << "potential active store via pointer in memcpy: " << *I
                     << " of " << *Val << "\n";
               potentiallyActiveStore = MTI;
+              activeStoreCause = activeLoadCause;
             }
           }
         } else {
@@ -2671,9 +2679,11 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
           // Notably need both to check the result and instruction since
           // A load that has as result an active pointer is not an active
           // instruction, but does have an active value
-          if (!Hypothesis->isConstantInstruction(TR, I) ||
-              (I != Val && !Hypothesis->isConstantValue(TR, I))) {
+          bool activeInst = !Hypothesis->isConstantInstruction(TR, I);
+          if (activeInst || (I != Val && !Hypothesis->isConstantValue(TR, I))) {
             potentiallyActiveLoad = I;
+            activeLoadCause = activeInst ? ActivityCause::instruction(I)
+                                         : ActivityCause::value(I);
             // If this a potential pointer of pointer AND
             //     double** Val;
             //
@@ -2691,8 +2701,9 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
               //        double* I = *Val;
               //        I[0] = active;
               //
-              if ((I->mayWriteToMemory() &&
-                   !Hypothesis->isConstantInstruction(TR, I)) ||
+              bool activeWrite = I->mayWriteToMemory() &&
+                                 !Hypothesis->isConstantInstruction(TR, I);
+              if (activeWrite ||
                   (!Hypothesis->DeducingPointers.count(I) &&
                    !Hypothesis->isConstantValue(TR, I) && TR.anyPointer(I))) {
                 if (EnzymePrintActivity)
@@ -2700,6 +2711,8 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
                                   "unknown inst: "
                                << *I << " of " << *Val << "\n";
                 potentiallyActiveStore = I;
+                activeStoreCause = activeWrite ? ActivityCause::instruction(I)
+                                               : ActivityCause::value(I);
               }
             }
           }
@@ -2718,13 +2731,17 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
                          << " - " << *SI << " of "
                          << " Val=" << *Val << "\n";
           potentialStore = I;
-          if (cop) // && cop2)
+          if (cop) { // && cop2)
             potentiallyActiveStore = SI;
+            activeStoreCause = ActivityCause::value(SI->getValueOperand());
+          }
         } else if (auto MTI = dyn_cast<MemTransferInst>(I)) {
           bool cop = !Hypothesis->isConstantValue(TR, MTI->getArgOperand(1));
           potentialStore = I;
-          if (cop)
+          if (cop) {
             potentiallyActiveStore = MTI;
+            activeStoreCause = ActivityCause::value(MTI->getArgOperand(1));
+          }
         } else if (isa<MemSetInst>(I)) {
           potentialStore = I;
         } else if (auto CI = dyn_cast<CallInst>(I)) {
@@ -2749,8 +2766,10 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
                          << " - " << *CI << " of "
                          << " Val=" << *Val << "\n";
           potentialStore = CI;
-          if (cop)
+          if (cop) {
             potentiallyActiveStore = CI;
+            activeStoreCause = ActivityCause::instruction(CI);
+          }
         } else {
           // Otherwise fallback and check if the instruction is active
           // TODO: note that this can be optimized (especially for function
@@ -2761,8 +2780,10 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
                          << " - " << *I << " of "
                          << " Val=" << *Val << "\n";
           potentialStore = I;
-          if (cop)
+          if (cop) {
             potentiallyActiveStore = I;
+            activeStoreCause = ActivityCause::instruction(I);
+          }
         }
       }
       if (potentiallyActiveStore && potentiallyActiveLoad)
@@ -2823,16 +2844,16 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
     }
     if (potentiallyActiveLoad && potentiallyActiveStore) {
       if (EnzymeEnableRecursiveHypotheses) {
-        ReEvaluateValueIfInactiveInst[potentiallyActiveLoad].insert(Val);
-        ReEvaluateValueIfInactiveInst[potentiallyActiveStore].insert(Val);
+        reEvaluateValueIfInactive(activeLoadCause, Val);
+        reEvaluateValueIfInactive(activeStoreCause, Val);
       }
       insertAllFrom(TR, *Hypothesis, Val, TmpOrig);
       if (ConstantValues.count(Val))
         return true;
       if (TmpOrig != Val && EnzymeEnableRecursiveHypotheses) {
         ReEvaluateValueIfInactiveValue[TmpOrig].insert(Val);
-        ReEvaluateValueIfInactiveInst[potentiallyActiveLoad].insert(TmpOrig);
-        ReEvaluateValueIfInactiveInst[potentiallyActiveStore].insert(TmpOrig);
+        reEvaluateValueIfInactive(activeLoadCause, TmpOrig);
+        reEvaluateValueIfInactive(activeStoreCause, TmpOrig);
       }
       return false;
     } else {
@@ -4374,6 +4395,14 @@ void ActivityAnalyzer::runDeferredReEvaluations(TypeResults const &TR,
     else
       ReEvaluateInstIfInactiveValue.keepForRecheck(V);
   }
+}
+
+void ActivityAnalyzer::reEvaluateValueIfInactive(ActivityCause Cause,
+                                                 Value *V) {
+  if (Cause.Inst)
+    ReEvaluateValueIfInactiveInst[Cause.Inst].insert(V);
+  if (Cause.Val)
+    ReEvaluateValueIfInactiveValue[Cause.Val].insert(V);
 }
 
 void ActivityAnalyzer::InsertConstantInstruction(TypeResults const &TR,
