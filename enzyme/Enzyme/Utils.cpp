@@ -5578,6 +5578,45 @@ void callPotrfRev(IRBuilder<> &B, BlasInfo blas, StringRef calledName,
         B, lookup_with_layout(B, fpType, layout, base, ld, r, c), fpType);
   };
 
+  // A factorization that failed leaves a factor with a pivot that is not
+  // positive, or with entries that are not finite. Its status can make the
+  // program discard the factor, whose adjoint is then zero, and the adjoint of
+  // A is too, where the recurrence below would compute 0 * inf or 0 * NaN.
+  // Leave the adjoint alone in that case only: for a factor that can be
+  // differentiated, a zero adjoint may have a nonzero derivative, which
+  // forward mode over this helper takes from the recurrence.
+  BasicBlock *run = BasicBlock::Create(Ctx, "run", F);
+  auto forStored = [&](const Twine &name,
+                       function_ref<void(Value *, Value *)> body) {
+    emitBlasFor(WB, zero, nVal, 1, name + ".j", [&](Value *j) {
+      Value *iStart = WB.CreateSelect(lower, j, zero);
+      Value *iEnd = WB.CreateSelect(lower, nVal, WB.CreateAdd(j, one));
+      emitBlasFor(WB, iStart, iEnd, 1, name + ".i",
+                  [&](Value *i) { body(i, j); });
+    });
+  };
+  forStored("seed", [&](Value *i, Value *j) {
+    Value *seed = WB.CreateLoad(fpType, elemPtr(WB, dA, lddaVal, i, j));
+    BasicBlock *next = BasicBlock::Create(Ctx, "seed.zero", F);
+    WB.CreateCondBr(WB.CreateFCmpUNE(seed, zeroFP), run, next);
+    WB.SetInsertPoint(next);
+  });
+  forStored("factor", [&](Value *i, Value *j) {
+    Value *entry = WB.CreateLoad(fpType, elemPtr(WB, A, ldaVal, i, j));
+    Value *finite =
+        WB.CreateFCmpOLT(WB.CreateUnaryIntrinsic(Intrinsic::fabs, entry),
+                         ConstantFP::getInfinity(fpType));
+    Value *offDiagonal = WB.CreateICmpNE(i, j);
+    Value *positive = WB.CreateFCmpOGT(entry, zeroFP);
+    Value *usable =
+        WB.CreateAnd(finite, WB.CreateOr(offDiagonal, positive), "usable");
+    BasicBlock *next = BasicBlock::Create(Ctx, "factor.usable", F);
+    WB.CreateCondBr(usable, next, exit);
+    WB.SetInsertPoint(next);
+  });
+  WB.CreateBr(run);
+  WB.SetInsertPoint(run);
+
   // Blocked reverse-mode Cholesky (Murray 2016) under triangle-only storage,
   // stepping k = ((n - 1) / kNB) * kNB down to 0.
   Value *nMinus1 = WB.CreateSub(nVal, one);

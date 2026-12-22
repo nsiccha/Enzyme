@@ -492,6 +492,29 @@ static void test_float(void) {
   }
 }
 
+// The program discards a factor whose factorization failed, so that its adjoint
+// is zero. The adjoint of A is zero too, not 0 * inf or 0 * NaN.
+static void call_d_failed(int u, int n, double *A, int lda) {
+  char cu = (char)u;
+  int info = 0;
+  dpotrf_(&cu, &n, A, &lda, &info, 1);
+  assert(info == n / 2 + 1);
+}
+
+static void test_failed(int n, char uplo, double pivot) {
+  int lda = n + 3;
+  double *A = calloc((size_t)(lda * n), sizeof(double));
+  double *dA = calloc((size_t)(lda * n), sizeof(double));
+  for (int j = 0; j < n; j++)
+    A[j + j * lda] = (j == n / 2) ? pivot : 4.0;
+  __enzyme_autodiff((void *)call_d_failed, enzyme_const, uplo, enzyme_const, n,
+                    enzyme_dup, A, dA, enzyme_const, lda);
+  for (int i = 0; i < lda * n; i++)
+    assert(dA[i] == 0.0);
+  free(A);
+  free(dA);
+}
+
 int main(void) {
   int sizes[] = {0, 1, 2, 5, 32, 33, 64, 65};
   for (int s = 0; s < 8; s++) {
@@ -505,6 +528,13 @@ int main(void) {
   test_case(0, 1, 67, 'U', 0);
   test_case(1, 1, 67, 'L', 0);
   test_float();
+  int failed[] = {1, 2, 5, 67, 130};
+  for (int s = 0; s < 5; s++)
+    for (int iu = 0; iu < 2; iu++) {
+      test_failed(failed[s], iu ? 'U' : 'L', 0.0);
+      test_failed(failed[s], iu ? 'U' : 'L', -1.0);
+      test_failed(failed[s], iu ? 'U' : 'L', NAN);
+    }
   printf("ALL PASSED\n");
   return 0;
 }
