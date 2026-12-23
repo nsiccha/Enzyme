@@ -1,4 +1,5 @@
-; RUN: %opt < %s %newLoadEnzyme -passes="enzyme-promote-slots" -S | FileCheck %s
+; RUN: if [ %llvmver -lt 17 ]; then %opt < %s %newLoadEnzyme -opaque-pointers -passes="enzyme-promote-slots" -S | FileCheck %s; fi
+; RUN: if [ %llvmver -ge 17 ]; then %opt < %s %newLoadEnzyme -passes="enzyme-promote-slots" -S | FileCheck %s; fi
 
 ; A slot that is read before anything was stored to it reads undef, on the way
 ; that stores nothing and in the entry block.

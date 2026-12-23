@@ -1,4 +1,5 @@
-; RUN: %opt < %s %newLoadEnzyme -passes="enzyme-promote-slots" -S | FileCheck %s
+; RUN: if [ %llvmver -lt 17 ]; then %opt < %s %newLoadEnzyme -opaque-pointers -passes="enzyme-promote-slots" -S | FileCheck %s; fi
+; RUN: if [ %llvmver -ge 17 ]; then %opt < %s %newLoadEnzyme -passes="enzyme-promote-slots" -S | FileCheck %s; fi
 
 ; A value that is loaded from a slot and stored back to it is followed to the
 ; value it stands for, also through blocks that nothing reaches and that only
