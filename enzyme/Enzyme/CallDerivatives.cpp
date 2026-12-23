@@ -2586,10 +2586,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
         } else if (opKind == AtomicRMWInst::Xchg && !constptr) {
           if (!gutils->runtimeActivity && vd == BaseType::Pointer &&
               !isa<UndefValue>(valOp) && !isa<ConstantPointerNull>(valOp)) {
-            std::string str;
-            raw_string_ostream ss(str);
-            ss << "Mismatched activity for: " << call
-               << " const val: " << *valOp;
+            std::string str = gutils->mismatchedActivityMessage(call, *valOp);
             if (CustomErrorHandler) {
               LLVMBuilderRef BR = startCallbackBuilder(BuilderZ);
               dval = unwrap(CustomErrorHandler(str.c_str(), wrap(&call),
@@ -2597,7 +2594,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
                                                gutils, wrap(valOp), BR));
               finishCallbackBuilder(BR, BuilderZ);
             } else
-              gutils->mixedActivity(call, valOp, ss.str());
+              gutils->mixedActivity(call, valOp, str);
           }
           if (!dval)
             dval = gutils->invertPointerM(valOp, BuilderZ,

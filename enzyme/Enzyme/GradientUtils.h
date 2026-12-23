@@ -30,6 +30,7 @@
 
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 
 #include <llvm/Config/llvm-config.h>
@@ -55,6 +56,7 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/ModuleSlotTracker.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Value.h"
 
@@ -488,6 +490,9 @@ public:
                       llvm::IRBuilder<> *BuilderM, bool reverse = false,
                       bool legalRecomputeCache = true) const;
 
+  /// The numbers of the unnamed values of oldFunc, for printing several of them
+  std::unique_ptr<llvm::ModuleSlotTracker> oldFuncSlots;
+
   std::map<const llvm::Value *, bool> knownRecomputeHeuristic;
   /// Allocations which needsCacheWholeAllocation has already checked against
   /// the current contents of knownRecomputeHeuristic.
@@ -664,6 +669,11 @@ public:
   /// data that was kept in memory (ConstantPlaces.h).
   bool constantArgumentsOf(llvm::Value *V,
                            llvm::SmallVectorImpl<unsigned> &Formals);
+
+  /// "Mismatched activity for: <user> const val: <constant>", the start of the
+  /// message about an inactive value used where an active one may be required.
+  std::string mismatchedActivityMessage(const llvm::Instruction &user,
+                                        const llvm::Value &constant);
 
   /// The constant \p V is used by \p I where static activity analysis needs
   /// a derivative pointer for it, and no frontend handles the case itself.

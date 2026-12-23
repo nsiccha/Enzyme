@@ -1824,10 +1824,7 @@ public:
         if (anyPointer && vd[{-1, -1}] != BaseType::Integer) {
           if (!isa<UndefValue>(orig_val) &&
               !isa<ConstantPointerNull>(orig_val)) {
-            std::string str;
-            raw_string_ostream ss(str);
-            ss << "Mismatched activity for: " << I
-               << " const val: " << *orig_val;
+            std::string str = gutils->mismatchedActivityMessage(I, *orig_val);
             if (CustomErrorHandler) {
               LLVMBuilderRef BR = startCallbackBuilder(BuilderZ);
               diff = unwrap(CustomErrorHandler(str.c_str(), wrap(&I),
@@ -1837,7 +1834,7 @@ public:
               if (diff)
                 needs_writebarrier = true;
             } else
-              gutils->mixedActivity(I, orig_val, ss.str());
+              gutils->mixedActivity(I, orig_val, str);
           }
         }
       }
@@ -2080,10 +2077,8 @@ public:
               if (dt.isPossiblePointer() && vd[{-1, -1}] != BaseType::Integer) {
                 if (!isa<UndefValue>(orig_val) &&
                     !isa<ConstantPointerNull>(orig_val)) {
-                  std::string str;
-                  raw_string_ostream ss(str);
-                  ss << "Mismatched activity for: " << I
-                     << " const val: " << *orig_val;
+                  std::string str =
+                      gutils->mismatchedActivityMessage(I, *orig_val);
                   if (CustomErrorHandler) {
                     LLVMBuilderRef BR = startCallbackBuilder(BuilderZ);
                     valueop = unwrap(CustomErrorHandler(
@@ -2093,7 +2088,7 @@ public:
                     if (valueop)
                       needs_writebarrier = true;
                   } else
-                    gutils->mixedActivity(I, orig_val, ss.str());
+                    gutils->mixedActivity(I, orig_val, str);
                 }
               }
             }
@@ -5331,11 +5326,8 @@ public:
         if (copiesPointer)
           gutils->constantArgumentsOf(orig_src, Formals);
         if (!Formals.empty()) {
-          std::string str;
-          raw_string_ostream ss(str);
-          ss << "Mismatched activity for: " << MTI
-             << " const val: " << *orig_src;
-          gutils->mixedActivity(MTI, orig_src, ss.str());
+          std::string str = gutils->mismatchedActivityMessage(MTI, *orig_src);
+          gutils->mixedActivity(MTI, orig_src, str);
         }
       }
       if (MTI.getMetadata(ConstantPlaceStoreMD) &&

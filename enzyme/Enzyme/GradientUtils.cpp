@@ -769,6 +769,32 @@ bool GradientUtils::constantArgumentsOf(Value *V,
   return Recovered;
 }
 
+std::string GradientUtils::mismatchedActivityMessage(const Instruction &user,
+                                                     const Value &constant) {
+  std::string str;
+  raw_string_ostream ss(str);
+  ss << "Mismatched activity for: ";
+  // Printing a value on its own first numbers every unnamed value of its
+  // function. A custom error handler may accept many mismatches of a function,
+  // each with a message, so number oldFunc, which does not change, only once.
+  // Printing a function would leave the numbers of that function behind.
+  if (user.getFunction() == oldFunc && !isa<Function>(constant)) {
+    if (!oldFuncSlots)
+#if LLVM_VERSION_MAJOR >= 24
+      oldFuncSlots = std::make_unique<ModuleSlotTracker>(oldFunc->getParent());
+#else
+      oldFuncSlots = std::make_unique<ModuleSlotTracker>(
+          oldFunc->getParent(), /*ShouldInitializeAllMetadata*/ false);
+#endif
+    user.print(ss, *oldFuncSlots);
+    ss << " const val: ";
+    constant.print(ss, *oldFuncSlots);
+  } else {
+    ss << user << " const val: " << constant;
+  }
+  return ss.str();
+}
+
 void GradientUtils::mixedActivity(Instruction &I, Value *V,
                                   const std::string &Message) {
   SmallVector<unsigned, 2> Formals;
@@ -7870,10 +7896,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
           if (subTT.anyPointer(op, DL) &&
               subTT[{-1, -1}] != BaseType::Integer) {
             if (!allNullOrUndef(op, DL, subTT)) {
-              std::string str;
-              raw_string_ostream ss(str);
-              ss << "Mismatched activity for: " << *arg
-                 << " const val: " << *op;
+              std::string str = mismatchedActivityMessage(*arg, *op);
               if (CustomErrorHandler) {
                 LLVMBuilderRef BR = startCallbackBuilder(bb);
                 ivops[i] = unwrap(CustomErrorHandler(
@@ -7881,7 +7904,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                     wrap(op), BR));
                 finishCallbackBuilder(BR, bb);
               } else
-                mixedActivity(*arg, op, ss.str());
+                mixedActivity(*arg, op, str);
             }
           }
         }
@@ -7987,9 +8010,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
       if (!runtimeActivity && TT.anyPointer(tval, DL) &&
           !isa<UndefValue>(tval) && !isa<ConstantPointerNull>(tval) &&
           !isa<ConstantAggregateZero>(tval) && isConstantValue(tval)) {
-        std::string str;
-        raw_string_ostream ss(str);
-        ss << "Mismatched activity for: " << *arg << " const val: " << *tval;
+        std::string str = mismatchedActivityMessage(*arg, *tval);
         if (CustomErrorHandler) {
           LLVMBuilderRef BR = startCallbackBuilder(bb);
           itval = unwrap(CustomErrorHandler(str.c_str(), wrap(arg),
@@ -7997,7 +8018,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                                             wrap(tval), BR));
           finishCallbackBuilder(BR, bb);
         } else
-          mixedActivity(*arg, tval, ss.str());
+          mixedActivity(*arg, tval, str);
       }
       if (!itval) {
         itval = invertPointerM(tval, bb, TT);
@@ -8009,9 +8030,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
       if (!runtimeActivity && TT[{-1}].isPossiblePointer() &&
           !isa<UndefValue>(fval) && !isa<ConstantPointerNull>(fval) &&
           !isa<ConstantAggregateZero>(fval) && isConstantValue(fval)) {
-        std::string str;
-        raw_string_ostream ss(str);
-        ss << "Mismatched activity for: " << *arg << " const val: " << *fval;
+        std::string str = mismatchedActivityMessage(*arg, *fval);
         if (CustomErrorHandler) {
           LLVMBuilderRef BR = startCallbackBuilder(bb);
           ifval = unwrap(CustomErrorHandler(str.c_str(), wrap(arg),
@@ -8019,7 +8038,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                                             wrap(fval), BR));
           finishCallbackBuilder(BR, bb);
         } else
-          mixedActivity(*arg, fval, ss.str());
+          mixedActivity(*arg, fval, str);
       }
       if (!ifval) {
         ifval = invertPointerM(fval, bb, TT);
@@ -8383,10 +8402,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
           if (!runtimeActivity && TT[{-1}].isPossiblePointer() &&
               !isa<UndefValue>(preval) && !isa<ConstantPointerNull>(preval) &&
               isConstantValue(preval)) {
-            std::string str;
-            raw_string_ostream ss(str);
-            ss << "Mismatched activity for: " << *phi
-               << " const val: " << *preval;
+            std::string str = mismatchedActivityMessage(*phi, *preval);
             if (CustomErrorHandler) {
               LLVMBuilderRef BR = startCallbackBuilder(pre);
               val = unwrap(CustomErrorHandler(str.c_str(), wrap(phi),
@@ -8394,7 +8410,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                                               this, wrap(preval), BR));
               finishCallbackBuilder(BR, pre);
             } else
-              mixedActivity(*phi, preval, ss.str());
+              mixedActivity(*phi, preval, str);
           }
           if (!val) {
             val = invertPointerM(preval, pre, TT);
@@ -8458,10 +8474,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
           if (!runtimeActivity && TT[{-1}].isPossiblePointer() &&
               !isa<UndefValue>(preval) && !isa<ConstantPointerNull>(preval) &&
               isConstantValue(preval)) {
-            std::string str;
-            raw_string_ostream ss(str);
-            ss << "Mismatched activity for: " << *phi
-               << " const val: " << *preval;
+            std::string str = mismatchedActivityMessage(*phi, *preval);
             if (CustomErrorHandler) {
               LLVMBuilderRef BR = startCallbackBuilder(pre);
               val = unwrap(CustomErrorHandler(str.c_str(), wrap(phi),
@@ -8469,7 +8482,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                                               this, wrap(preval), BR));
               finishCallbackBuilder(BR, pre);
             } else
-              mixedActivity(*phi, preval, ss.str());
+              mixedActivity(*phi, preval, str);
           }
           if (!val) {
             val = invertPointerM(preval, pre, TT);
