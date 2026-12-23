@@ -1133,7 +1133,7 @@ public:
       // we can pre initialize all the knownRecomputeHeuristic values to false
       // (not needing) as we may assume that minCutCache already preserves
       // everything it requires.
-      std::map<UsageKey, bool> Seen = gutils->populateSeenFromKnownRecompute();
+      DifferentialUseAnalysis::SettledUses Seen(*gutils);
       bool primalNeededInReverse = false;
       {
         auto found = gutils->knownRecomputeHeuristic.find(&I);
@@ -8009,8 +8009,7 @@ public:
           if (Mode == DerivativeMode::ReverseModePrimal &&
               !gutils->unnecessaryIntermediates.count(&call)) {
 
-            std::map<UsageKey, bool> Seen =
-                gutils->populateSeenFromKnownRecompute();
+            DifferentialUseAnalysis::SettledUses Seen(*gutils);
             bool primalNeededInReverse = false;
             {
               auto found = gutils->knownRecomputeHeuristic.find(&call);
@@ -8955,8 +8954,7 @@ public:
         if (gutils->knownRecomputeHeuristic.count(&call)) {
           primalNeededInReverse = !gutils->knownRecomputeHeuristic[&call];
         } else {
-          std::map<UsageKey, bool> Seen =
-              gutils->populateSeenFromKnownRecompute();
+          DifferentialUseAnalysis::SettledUses Seen(*gutils);
           primalNeededInReverse =
               DifferentialUseAnalysis::is_value_needed_in_reverse<
                   QueryType::Primal>(gutils, &call, Mode, Seen, oldUnreachable);
@@ -9035,8 +9033,7 @@ public:
         noFree |= called->hasFnAttribute(Attribute::NoFree);
       }
 
-      std::map<UsageKey, bool> CacheResults =
-          gutils->populateSeenFromKnownRecompute();
+      DifferentialUseAnalysis::SettledUses CacheResults(*gutils);
 
       if (!noFree && !EnzymeGlobalActivity) {
         bool mayActiveFree = false;
@@ -9143,8 +9140,7 @@ public:
            !gutils->legalRecompute(&call, ValueToValueMapTy(), nullptr))) {
         if (!gutils->unnecessaryIntermediates.count(&call)) {
 
-          std::map<UsageKey, bool> Seen =
-              gutils->populateSeenFromKnownRecompute();
+          DifferentialUseAnalysis::SettledUses Seen(*gutils);
           bool primalNeededInReverse = false;
           {
             auto found = gutils->knownRecomputeHeuristic.find(&call);

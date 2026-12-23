@@ -462,14 +462,24 @@ public:
                                     llvm::Twine const &name,
                                     bool forkCache = true, bool push = true);
 
+  /// Whether the choice of the values to cache settled the use of the primal V
+  /// in the reverse pass: V is cached, or the values cached instead of it leave
+  /// no use of it.
+  bool isPrimalUseSettled(const llvm::Value *V) const {
+    auto found = knownRecomputeHeuristic.find(V);
+    return found != knownRecomputeHeuristic.end() &&
+           (!found->second ||
+            unnecessaryIntermediates.count(llvm::cast<llvm::Instruction>(V)));
+  }
+
+  /// A new map for DifferentialUseAnalysis::is_value_needed_in_reverse which
+  /// holds every settled use (isPrimalUseSettled) as not needed, for many
+  /// queries of one function. A single query takes a SettledUses.
   std::map<UsageKey, bool> populateSeenFromKnownRecompute() const {
     std::map<UsageKey, bool> Seen;
-    for (auto pair : knownRecomputeHeuristic) {
-      if (!pair.second || unnecessaryIntermediates.count(
-                              llvm::cast<llvm::Instruction>(pair.first))) {
+    for (auto &pair : knownRecomputeHeuristic)
+      if (isPrimalUseSettled(pair.first))
         Seen[UsageKey(pair.first, QueryType::Primal)] = false;
-      }
-    }
     return Seen;
   }
 

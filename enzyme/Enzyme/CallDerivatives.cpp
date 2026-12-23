@@ -2445,8 +2445,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
           Mode != DerivativeMode::ForwardMode &&
           Mode != DerivativeMode::ForwardModeError && subretused &&
           !gutils->unnecessaryIntermediates.count(&call)) {
-        std::map<UsageKey, bool> Seen =
-            gutils->populateSeenFromKnownRecompute();
+        DifferentialUseAnalysis::SettledUses Seen(*gutils);
         auto minCutMode = (Mode == DerivativeMode::ReverseModePrimal)
                               ? DerivativeMode::ReverseModeGradient
                               : Mode;
@@ -3431,8 +3430,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
       }
 
       if (!shouldCache && !lrc) {
-        std::map<UsageKey, bool> Seen =
-            gutils->populateSeenFromKnownRecompute();
+        DifferentialUseAnalysis::SettledUses Seen(*gutils);
         bool primalNeededInReverse =
             DifferentialUseAnalysis::is_value_needed_in_reverse<
                 QueryType::Primal>(gutils, &call, Mode, Seen, oldUnreachable);
@@ -3459,8 +3457,6 @@ bool AdjointGenerator::handleKnownCallDerivatives(
 
     if (called) {
       if (isJuliaWriteBarrier(funcName)) {
-        std::map<UsageKey, bool> Seen =
-            gutils->populateSeenFromKnownRecompute();
         bool backwardsShadow = false;
         bool forwardsShadow = true;
         for (const auto &pair : gutils->backwardsOnlyShadows) {
@@ -4116,7 +4112,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
       return true;
     }
 
-    std::map<UsageKey, bool> Seen = gutils->populateSeenFromKnownRecompute();
+    DifferentialUseAnalysis::SettledUses Seen(*gutils);
     auto minCutMode = (Mode == DerivativeMode::ReverseModePrimal)
                           ? DerivativeMode::ReverseModeGradient
                           : Mode;
@@ -5125,8 +5121,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
           return true;
         } else {
           assert(Mode == DerivativeMode::ReverseModeCombined);
-          std::map<UsageKey, bool> Seen =
-              gutils->populateSeenFromKnownRecompute();
+          DifferentialUseAnalysis::SettledUses Seen(*gutils);
           bool primalNeededInReverse =
               DifferentialUseAnalysis::is_value_needed_in_reverse<
                   QueryType::Primal>(gutils, rmat.first, Mode, Seen,

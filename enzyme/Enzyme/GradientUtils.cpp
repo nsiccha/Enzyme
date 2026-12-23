@@ -11471,7 +11471,7 @@ void GradientUtils::computeMinCache() {
         auto found = rematerializableAllocations.find(&I);
         if (found == rematerializableAllocations.end())
           continue;
-        std::map<UsageKey, bool> Seen = populateSeenFromKnownRecompute();
+        DifferentialUseAnalysis::SettledUses Seen(*this);
         bool primalNeededInReverse =
             DifferentialUseAnalysis::is_value_needed_in_reverse<
                 QueryType::Primal>(this, &I, mode, Seen, notForAnalysis);
