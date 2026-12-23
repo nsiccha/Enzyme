@@ -11,6 +11,7 @@ add_subdirectory(ProbProg)
 add_subdirectory(JLSimplify)
 add_subdirectory(SimpleGVN)
 add_subdirectory(SlotPromotion)
+add_subdirectory(RunAttributor)
 
 # Run regression and unit tests
 add_lit_testsuite(
