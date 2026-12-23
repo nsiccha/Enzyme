@@ -7815,9 +7815,11 @@ public:
       } else {
         if (Mode == DerivativeMode::ReverseModePrimal ||
             Mode == DerivativeMode::ReverseModeCombined) {
+          // A call outside any loop is offered the arena too: the callee can
+          // lend the calls in its own loops only an arena it was given. A
+          // callee that borrows nothing takes no arena.
           const bool callerProvidesStorage =
-              ((Mode == DerivativeMode::ReverseModeCombined && shouldFree() &&
-                gutils->OrigLI->getLoopFor(call.getParent())) ||
+              ((Mode == DerivativeMode::ReverseModeCombined && shouldFree()) ||
                (Mode == DerivativeMode::ReverseModePrimal &&
                 gutils->collectCallerBuffers)) &&
               !gutils->omp && !called->isVarArg() &&
@@ -7858,7 +7860,11 @@ public:
           fnandtapetype = subdata;
           newcalled = subdata->fn;
           FT = cast<Function>(newcalled)->getFunctionType();
-          if (subdata->usesCallerTapeArena)
+          // Only a pass that makes the augmented call passes it an arena. A
+          // reverse-only pass has made it already and reserves nothing.
+          if (subdata->usesCallerTapeArena &&
+              (Mode == DerivativeMode::ReverseModePrimal ||
+               Mode == DerivativeMode::ReverseModeCombined))
             pre_args.push_back(gutils->getOrCreateCallerTapeArena());
 
           auto found =
