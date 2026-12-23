@@ -26,10 +26,11 @@ m:
 define i8* @castread(i1 %c, double* %p, double* %q) {
 entry:
   %slot = alloca double*, align 8
+  %next = getelementptr double, double* %p, i64 1
   br i1 %c, label %a, label %m
 
 a:
-  store double* %p, double** %slot, align 8
+  store double* %next, double** %slot, align 8
   br label %m
 
 m:
@@ -73,8 +74,7 @@ m:
 ; CHECK-NOT: alloca
 ; CHECK-NOT: store
 ; CHECK: m:
-; CHECK-NEXT:   %slot1 = phi double* {{(\[ %p, %a \], \[ undef, %entry \]|\[ undef, %entry \], \[ %p, %a \])}}
-; CHECK-NEXT:   %0 = bitcast double* %slot1 to i8*
+; CHECK-NEXT:   %0 = bitcast double* %next to i8*
 ; CHECK-NEXT:   ret i8* %0
 
 ; CHECK-LABEL: define double* @escapes(

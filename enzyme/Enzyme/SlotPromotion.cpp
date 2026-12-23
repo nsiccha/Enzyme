@@ -27,7 +27,8 @@
 // that holds a pointer may also be loaded and stored through a cast of its
 // address, as another pointer type of the same address space. Of these, the
 // slots that are used in more than one block, unless they have one store that
-// dominates every load: LLVM promotes every other slot at the cost of its
+// dominates every load, or one store of a constant or an argument, which then
+// is what every load reads: LLVM promotes every other slot at the cost of its
 // uses.
 //
 // Why not LLVM's promotion for them: for one slot it walks every block in
@@ -51,6 +52,12 @@
 //     as LLVM's promotion does.
 //  4. A slot that is read before anything was stored to it reads undef, as
 //     with LLVM's promotion.
+//  5. A PHI node that merges one value with undef or with itself is replaced by
+//     that value where the value dominates it, as LLVM's promotion does. The
+//     stack address that a slot holds is such a value: a PHI node of it would
+//     keep the memory at that address from being promoted. A value that is
+//     read from a slot left for LLVM is not known yet, so such a PHI node stays
+//     for the passes after this one.
 // The cost for one slot is that of its loads, its stores, the blocks of its
 // iterated frontier and the edges into its PHI nodes. A slot whose iterated
 // frontier is much larger than its number of uses is left for LLVM.
@@ -60,8 +67,13 @@
 #include "SlotPromotion.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/DominanceFrontier.h"
+#include "llvm/Analysis/InstructionSimplify.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
@@ -69,6 +81,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
 
 #include <algorithm>
 #include <utility>
@@ -185,6 +198,8 @@ class Promoter {
   DominatorTree &DT;
   DominanceFrontier DF;
   bool HaveFrontiers = false;
+  /// The PHI nodes of every slot promoted so far.
+  SmallVector<PHINode *, 32> Made;
 
   // The slot being promoted.
   Type *Ty = nullptr;
@@ -221,6 +236,7 @@ class Promoter {
       insertBefore(P, &BB->front());
       Defs[D].Phi = P;
       ToFill.push_back(D);
+      Made.push_back(P);
     }
     return Defs[D].Phi;
   }
@@ -261,8 +277,23 @@ class Promoter {
 public:
   Promoter(DominatorTree &DT) : DT(DT) {}
 
+  /// Whether LLVM replaces every load of a slot with \p V when a store of
+  /// \p V is the only one, wherever that store is: a load it does not reach
+  /// reads undef, which may be \p V. LLVM 18 and earlier do so for any
+  /// constant or argument, LLVM 20 only for one that cannot be poison.
+  static bool readEverywhere(const Value *V) {
+    if (isa<Instruction>(V))
+      return false;
+#if LLVM_VERSION_MAJOR >= 19
+    return isGuaranteedNotToBePoison(V);
+#else
+    return true;
+#endif
+  }
+
   /// Whether \p S is a slot for this file and not for LLVM: used in more than
-  /// one block, and without one store that dominates every load.
+  /// one block, and without one store that dominates every load or stores what
+  /// every load reads.
   bool wanted(const Slot &S) const {
     unsigned Stores = 0, Blocks = 0;
     const BasicBlock *Last = nullptr;
@@ -281,6 +312,10 @@ public:
       return false;
     if (Stores != 1)
       return true;
+    // LLVM turns a store through a cast of the address into a store of a cast
+    // of the value, which is an instruction.
+    if (S.Casts.empty() && readEverywhere(Only->getValueOperand()))
+      return false;
     const DomTreeNode *SN = DT.getNode(Only->getParent());
     if (!SN)
       return true;
@@ -397,7 +432,8 @@ public:
       BasicBlock *BB = Defs[D].BB;
       for (BasicBlock *Pred : predecessors(BB)) {
         const DomTreeNode *Node = DT.getNode(Pred);
-        Source From = {nullptr, Undef};
+        // Nothing comes from a block that nothing reaches.
+        Source From = {nullptr, PoisonValue::get(Ty)};
         if (Node)
           From = atEnd(nearest(Node->getDFSNumIn()));
         Defs[D].Phi->addIncoming(value(From), Pred);
@@ -418,6 +454,41 @@ public:
       BC->eraseFromParent();
     S.AI->eraseFromParent();
     return true;
+  }
+
+  /// Replace the PHI nodes that LLVM finds to be one value. This waits until
+  /// every slot is promoted, because an incoming value can be a load of
+  /// another slot. A PHI node is made before the ones it reads, so the walk
+  /// from the back mostly meets the read ones first. One that reads a replaced
+  /// PHI node may now merge a single value. It is looked at again in the next
+  /// round, once however many of its edges changed, since each look costs all
+  /// its edges.
+  void simplifyPhis(const DataLayout &DL) {
+    SimplifyQuery Q(DL, /*TLI*/ (const TargetLibraryInfo *)nullptr, &DT);
+    SmallPtrSet<PHINode *, 32> Left(Made.begin(), Made.end());
+    while (!Made.empty()) {
+      SmallSetVector<PHINode *, 32> Again;
+      for (PHINode *P : llvm::reverse(Made)) {
+        // Replaced in the last round, after it was put on the list.
+        if (!Left.count(P))
+          continue;
+#if LLVM_VERSION_MAJOR >= 15
+        Value *V = simplifyInstruction(P, Q);
+#else
+        Value *V = SimplifyInstruction(P, Q);
+#endif
+        if (!V)
+          continue;
+        for (User *U : P->users())
+          if (auto *Reader = dyn_cast<PHINode>(U))
+            if (Reader != P && Left.count(Reader))
+              Again.insert(Reader);
+        P->replaceAllUsesWith(V);
+        Left.erase(P);
+        P->eraseFromParent();
+      }
+      Made.assign(Again.begin(), Again.end());
+    }
   }
 };
 
@@ -467,6 +538,7 @@ unsigned promoteStackSlots(Function &F, DominatorTree &DT) {
   for (Slot &S : Slots)
     if (P.wanted(S) && P.promote(S))
       ++Promoted;
+  P.simplifyPhis(F.getParent()->getDataLayout());
   return Promoted;
 }
 

@@ -2,7 +2,8 @@
 ; RUN: if [ %llvmver -ge 17 ]; then %opt < %s %newLoadEnzyme -passes="enzyme-promote-slots" -S | FileCheck %s; fi
 
 ; A slot that is read before anything was stored to it reads undef, on the way
-; that stores nothing and in the entry block.
+; that stores nothing and in the entry block. In the second function that undef
+; meets one other value, which dominates the place, so the merge is that value.
 
 define double @unset(i1 %c, i1 %d, double %v) {
 entry:
@@ -25,7 +26,7 @@ m:
   ret double %res
 }
 
-define double @entryread(i1 %c, double %v) {
+define double @entryread(i1 %c, double noundef %v) {
 entry:
   %slot = alloca double, align 8
   %first = load double, ptr %slot, align 8
@@ -50,5 +51,4 @@ m:
 ; CHECK-LABEL: define double @entryread(
 ; CHECK-NOT: alloca
 ; CHECK: m:
-; CHECK-NEXT:   %slot1 = phi double [ undef, %a ], [ %v, %entry ]
-; CHECK-NEXT:   ret double %slot1
+; CHECK-NEXT:   ret double %v
