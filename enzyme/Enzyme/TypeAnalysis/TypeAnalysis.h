@@ -30,7 +30,10 @@
 
 #include <llvm/Config/llvm-config.h>
 
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
 
 #include "llvm/Analysis/TargetLibraryInfo.h"
@@ -251,6 +254,91 @@ public:
   llvm::Function *getFunction() const;
 };
 
+/// What type analysis knows about each value so far.
+///
+/// A trial analysis (TypeAnalyzer::runPHIHypotheses) starts from everything the
+/// analysis that makes it knows, but looks at little of it. An entry it has not
+/// looked at yet is therefore answered from that analysis, and only copied once
+/// the trial asks for it: a trial costs what it looks at, not the size of the
+/// function.
+class ValueTypes {
+  /// The type of a value, and whether something accessed it since it was
+  /// settled
+  struct Entry : TypeTree {
+    bool touched = false;
+
+    Entry() = default;
+    Entry(const TypeTree &types) : TypeTree(types) {}
+  };
+  using Map = std::map<llvm::Value *, Entry>;
+
+  Map entries;
+  const ValueTypes *base = nullptr;
+  /// Every value whose entry is touched, and others. Not kept with a base.
+  llvm::SmallVector<llvm::Value *, 0> maybeTouched;
+
+public:
+  using const_iterator = Map::const_iterator;
+
+  /// Answer from Base, which must outlive this, what this has no entry for
+  void startFrom(const ValueTypes &Base) { base = &Base; }
+
+  /// The entry of V, for reading or changing it
+  TypeTree &operator[](llvm::Value *V) {
+    auto found = findOrInherit(V);
+    if (found == entries.end())
+      found = entries.emplace(V, Entry()).first;
+    Entry &entry = found->second;
+    if (!entry.touched && !base) {
+      entry.touched = true;
+      maybeTouched.push_back(V);
+    }
+    return entry;
+  }
+
+  const_iterator find(llvm::Value *V) { return findOrInherit(V); }
+
+  /// Only for a V that the base has no entry for
+  void erase(llvm::Value *V) {
+    assert(!base || !base->entries.count(V));
+    entries.erase(V);
+  }
+
+  /// The entries this holds itself, without those only its base has
+  const_iterator begin() const { return entries.begin(); }
+  const_iterator end() const { return entries.end(); }
+
+  /// The values whose entry was accessed since it was last settled
+  llvm::ArrayRef<llvm::Value *> getTouched() {
+    llvm::sort(maybeTouched, std::less<llvm::Value *>());
+    maybeTouched.erase(std::unique(maybeTouched.begin(), maybeTouched.end()),
+                       maybeTouched.end());
+    llvm::erase_if(maybeTouched, [&](llvm::Value *V) {
+      auto found = entries.find(V);
+      return found == entries.end() || !found->second.touched;
+    });
+    return maybeTouched;
+  }
+
+  void settle(llvm::Value *V) {
+    auto found = entries.find(V);
+    if (found != entries.end())
+      found->second.touched = false;
+  }
+
+private:
+  Map::iterator findOrInherit(llvm::Value *V) {
+    auto found = entries.find(V);
+    if (found != entries.end() || !base)
+      return found;
+    auto inherited = base->entries.find(V);
+    if (inherited == base->entries.end())
+      return found;
+    const TypeTree &types = inherited->second;
+    return entries.emplace(V, Entry(types)).first;
+  }
+};
+
 /// Helper class that computes the fixed-point type results of a given function
 class TypeAnalyzer : public llvm::InstVisitor<TypeAnalyzer> {
 public:
@@ -300,7 +388,7 @@ public:
   static constexpr uint8_t BOTH = UP | DOWN;
 
   /// Intermediate conservative, but correct Type analysis results
-  std::map<llvm::Value *, TypeTree> analysis;
+  ValueTypes analysis;
 
   llvm::TargetLibraryInfo &TLI;
   llvm::DominatorTree &DT;
@@ -340,6 +428,11 @@ public:
   /// Hypothesize that undefined phi's are integers and try to prove
   /// that they are really integral
   void runPHIHypotheses();
+
+  /// Take over what trial, a trial analysis which assumed a type of phi and
+  /// proved it, found: that phi has the type Result, and what follows from it
+  void acceptHypothesis(llvm::PHINode *phi, const TypeTree &Result,
+                        TypeAnalyzer &trial);
 
   /// Type the memory copies (memcpy, memmove) whose first element no access
   /// in reach types, from the type their pointers were declared to point to.

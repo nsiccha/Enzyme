@@ -783,7 +783,7 @@ static bool hasSmallIntegerRange(Value *Val, ScalarEvolution &SE) {
 
 /// Given a constant value, deduce any type information applicable
 void getConstantAnalysis(Constant *Val, TypeAnalyzer &TA,
-                         std::map<llvm::Value *, TypeTree> &analysis) {
+                         ValueTypes &analysis) {
   auto found = analysis.find(Val);
   if (found != analysis.end())
     return;
@@ -2292,6 +2292,36 @@ bool TypeAnalyzer::considerPaddingLoads() {
   return Changed;
 }
 
+void TypeAnalyzer::acceptHypothesis(PHINode *phi, const TypeTree &Result,
+                                    TypeAnalyzer &trial) {
+  updateAnalysis(phi, Result, phi);
+
+  // Besides what the trial found, offer every value its own tree: updating a
+  // value with a tree also brings the tree into canonical form. Leave out the
+  // values for which that did nothing before and that nothing has accessed
+  // since, as it would do nothing again. Go through them in the order of the
+  // map, which is that of their addresses.
+  SmallVector<Value *, 16> values;
+  for (auto &pair : trial.analysis)
+    values.push_back(pair.first);
+  llvm::append_range(values, analysis.getTouched());
+  llvm::sort(values, std::less<Value *>());
+  values.erase(std::unique(values.begin(), values.end()), values.end());
+
+  for (Value *val : values) {
+    auto found = trial.analysis.find(val);
+    if (found == trial.analysis.end())
+      continue;
+    updateAnalysis(val, found->second, phi);
+    // A value that now has the offered tree already contains the canonical form
+    // of it. Without strict aliasing, whether an update applies depends on phi.
+    auto now = analysis.find(val);
+    if (EnzymeStrictAliasing && now != analysis.end() &&
+        now->second == found->second)
+      analysis.settle(val);
+  }
+}
+
 void TypeAnalyzer::runPHIHypotheses() {
   if (PHIRecur)
     return;
@@ -2311,7 +2341,7 @@ void TypeAnalyzer::runPHIHypotheses() {
             TypeAnalyzer tmpAnalysis(fntypeinfo, interprocedural,
                                      notForAnalysis, *this, DOWN, phi);
             tmpAnalysis.intseen = intseen;
-            tmpAnalysis.analysis = analysis;
+            tmpAnalysis.analysis.startFrom(analysis);
             tmpAnalysis.analysis[phi] =
                 TypeTree(BaseType::Integer).Only(-1, phi);
             for (auto U : phi->users()) {
@@ -2327,10 +2357,7 @@ void TypeAnalyzer::runPHIHypotheses() {
               }
               if (Result == TypeTree(BaseType::Integer).Only(-1, phi) ||
                   Result == TypeTree(BaseType::Anything).Only(-1, phi)) {
-                updateAnalysis(phi, Result, phi);
-                for (auto &pair : tmpAnalysis.analysis) {
-                  updateAnalysis(pair.first, pair.second, phi);
-                }
+                acceptHypothesis(phi, Result, tmpAnalysis);
                 Changed = true;
               }
             }
@@ -2343,7 +2370,7 @@ void TypeAnalyzer::runPHIHypotheses() {
             TypeAnalyzer tmpAnalysis(fntypeinfo, interprocedural,
                                      notForAnalysis, *this, DOWN, phi);
             tmpAnalysis.intseen = intseen;
-            tmpAnalysis.analysis = analysis;
+            tmpAnalysis.analysis.startFrom(analysis);
             tmpAnalysis.analysis[phi] =
                 TypeTree(phi->getType()->getScalarType()).Only(-1, phi);
             for (auto U : phi->users()) {
@@ -2360,10 +2387,7 @@ void TypeAnalyzer::runPHIHypotheses() {
               if (Result ==
                       TypeTree(phi->getType()->getScalarType()).Only(-1, phi) ||
                   Result == TypeTree(BaseType::Anything).Only(-1, phi)) {
-                updateAnalysis(phi, Result, phi);
-                for (auto &pair : tmpAnalysis.analysis) {
-                  updateAnalysis(pair.first, pair.second, phi);
-                }
+                acceptHypothesis(phi, Result, tmpAnalysis);
                 Changed = true;
               }
             }
