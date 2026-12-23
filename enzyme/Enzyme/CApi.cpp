@@ -1322,6 +1322,54 @@ LLVMTypeRef EnzymeSRetTypeFromString(LLVMModuleRef M, const char *str) {
   return wrap(convertSRetTypeFromString(str, *unwrap(M)));
 }
 
+#if LLVM_VERSION_MAJOR == 15 || LLVM_VERSION_MAJOR == 16
+// Every kind of fact the Attributor of this LLVM version can derive except the
+// alignment of pointers (AAAlign). It asks for the alignment at every load,
+// store and pointer argument, and each time walks the instructions that must
+// execute with it, which takes quadratic time in the length of straight-line
+// code. A load or store already states the alignment it relies on.
+static DenseSet<const char *> attributorKindsWithoutAlignment() {
+  DenseSet<const char *> kinds = {
+      &AAAssumptionInfo::ID,
+      &AACallEdges::ID,
+      &AADereferenceable::ID,
+      &AAExecutionDomain::ID,
+      &AAHeapToStack::ID,
+      &AAInstanceInfo::ID,
+      &AAIsDead::ID,
+      &AAMemoryBehavior::ID,
+      &AAMemoryLocation::ID,
+      &AANoAlias::ID,
+      &AANoCapture::ID,
+      &AANoFree::ID,
+      &AANonNull::ID,
+      &AANoRecurse::ID,
+      &AANoReturn::ID,
+      &AANoSync::ID,
+      &AANoUndef::ID,
+      &AANoUnwind::ID,
+      &AAPointerInfo::ID,
+      &AAPotentialConstantValues::ID,
+      &AAPotentialValues::ID,
+      &AAPrivatizablePtr::ID,
+      &AAReturnedValues::ID,
+      &AAUndefinedBehavior::ID,
+      &AAValueConstantRange::ID,
+      &AAValueSimplify::ID,
+      &AAWillReturn::ID,
+  };
+#if LLVM_VERSION_MAJOR == 15
+  kinds.insert(&AAFunctionReachability::ID);
+  kinds.insert(&AAReachability::ID);
+#else
+  kinds.insert(&AAInterFnReachability::ID);
+  kinds.insert(&AAIntraFnReachability::ID);
+  kinds.insert(&AAUnderlyingObjects::ID);
+#endif
+  return kinds;
+}
+#endif
+
 static bool runAttributorOnFunctions(InformationCache &InfoCache,
                                      SetVector<Function *> &Functions,
                                      AnalysisGetter &AG,
@@ -1336,6 +1384,10 @@ static bool runAttributorOnFunctions(InformationCache &InfoCache,
   AC.RewriteSignatures = false;
   AC.IsModulePass = IsModulePass;
   AC.DeleteFns = DeleteFns;
+#if LLVM_VERSION_MAJOR == 15 || LLVM_VERSION_MAJOR == 16
+  DenseSet<const char *> Allowed = attributorKindsWithoutAlignment();
+  AC.Allowed = &Allowed;
+#endif
   Attributor A(Functions, InfoCache, AC);
 
   for (Function *F : Functions) {
