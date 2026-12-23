@@ -1910,25 +1910,43 @@ struct CacheAnalysis {
     for (auto alloc : allocs)
       if (!ownedStorageNewToCall(alloc, callsite))
         return false;
+    return !freshFieldWrittenBefore(ld, allocs, mergedWithEmpty);
+  }
+
+  // freshFieldWrittenBefore answers per load.
+  DenseMap<LoadInst *, bool> freshFieldWrites;
+
+  // Whether the pointer field that ld reads, of one of the new allocations
+  // allocs, may be written between the allocation and ld. allocs are the
+  // allocations getFreshPointerAllocations finds for ld or, if
+  // mergedWithEmpty, those getEmptyMergedMemoryAllocations does, so the answer
+  // depends on ld alone. Each answer scans the function, and every call before
+  // a write through ld asks for it.
+  bool freshFieldWrittenBefore(LoadInst *ld, ArrayRef<CallInst *> allocs,
+                               bool mergedWithEmpty) {
+    auto found = freshFieldWrites.find(ld);
+    if (found != freshFieldWrites.end())
+      return found->second;
     int64_t offset = 0;
     getPointerFieldOwner(ld->getPointerOperand(), offset,
                          oldFunc->getParent()->getDataLayout());
-    if (mergedWithEmpty) {
-      for (auto alloc : allocs)
-        if (isMergedFieldWrittenBefore(alloc, offset, ld))
-          return false;
-      return true;
+    bool written = false;
+    for (auto alloc : allocs) {
+      if (mergedWithEmpty)
+        written = isMergedFieldWrittenBefore(alloc, offset, ld);
+      else
+        // The cache is keyed by the load alone, which holds only while the
+        // load has a single base allocation.
+        written = isAllocWrittenBeforeLoad(
+                      OrigLI, AA, TLI, alloc, ld,
+                      allocs.size() == 1 ? &allocWrittenBeforeLoad : nullptr) &&
+                  isFreshPointerFieldWrittenBefore(OrigLI, AA, alloc, offset,
+                                                   ld, writesOnlyItsOwnMemory);
+      if (written)
+        break;
     }
-    for (auto alloc : allocs)
-      // The cache is keyed by the load alone, which holds only while the
-      // load has a single base allocation.
-      if (isAllocWrittenBeforeLoad(OrigLI, AA, TLI, alloc, ld,
-                                   allocs.size() == 1 ? &allocWrittenBeforeLoad
-                                                      : nullptr) &&
-          isFreshPointerFieldWrittenBefore(OrigLI, AA, alloc, offset, ld,
-                                           writesOnlyItsOwnMemory))
-        return false;
-    return true;
+    freshFieldWrites[ld] = written;
+    return written;
   }
 
   // Whether call writes only memory created during it and stack slots, so no
