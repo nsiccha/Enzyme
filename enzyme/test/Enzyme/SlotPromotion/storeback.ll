@@ -2,8 +2,8 @@
 ; RUN: if [ %llvmver -ge 17 ]; then %opt < %s %newLoadEnzyme -passes="enzyme-promote-slots" -S | FileCheck %s; fi
 
 ; A value that is loaded from a slot and stored back to it is followed to the
-; value it stands for, also through blocks that nothing reaches and that only
-; pass the slot round in a circle.
+; value it stands for. Blocks that nothing reaches store nothing, also when they
+; only pass the slot round in a circle.
 
 define double @storeback(i1 %c, double %v) {
 entry:
@@ -62,6 +62,6 @@ exit:
 ; CHECK-LABEL: define double @circle(
 ; CHECK-NOT: alloca
 ; CHECK-NOT: load
+; CHECK-NOT: phi
 ; CHECK: exit:
-; CHECK-NEXT:   %slot1 = phi double [ undef, %dead2 ], [ %v, %entry ]
-; CHECK-NEXT:   ret double %slot1
+; CHECK-NEXT:   ret double %v
