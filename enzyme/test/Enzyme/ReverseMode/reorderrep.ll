@@ -146,8 +146,7 @@ attributes #3 = { nounwind }
 ; CHECK-NEXT:   br label %invertbb381_phimerge
 
 ; CHECK: [[invertbb381_phirc3]]:                               ; preds = %invertbb381
-; CHECK-NEXT:   %[[tmp37_unwrap5:.+]] = extractvalue { double**, i64 } %tapeArg, 1
-; CHECK-NEXT:   %tmp44_unwrap = udiv i64 %[[tmp37_unwrap5]], 8
+; CHECK-NEXT:   %tmp44_unwrap = udiv i64 %[[tmp37_unwrap6]], 8
 ; CHECK:   br label %invertbb381_phimerge
 
 ; CHECK: invertbb381_phimerge:  

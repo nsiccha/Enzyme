@@ -457,6 +457,26 @@ private:
            llvm::ValueMap<llvm::Value *, llvm::WeakTrackingVH>>
       lookup_cache;
 
+  /// Values that one call of unwrapM could not recompute from the values
+  /// available to it, with the scopes they were requested for.
+  using UnwrapFailures =
+      llvm::ValueMap<llvm::Value *, llvm::SmallPtrSet<llvm::BasicBlock *, 1>>;
+
+  llvm::Value *unwrapM(llvm::Value *const val, llvm::IRBuilder<> &BuilderM,
+                       const llvm::ValueToValueMapTy &available,
+                       UnwrapMode unwrapMode, llvm::BasicBlock *scope,
+                       bool permitCache, UnwrapFailures &failed);
+
+  /// The scope to unwrap the value that phi has from predecessor pred for, when
+  /// phi itself is unwrapped for scope: the last block on the way to scope that
+  /// is in the loop of pred, or pred if phi need not be passed on that way.
+  llvm::BasicBlock *incomingUnwrapScope(llvm::PHINode *phi,
+                                        llvm::BasicBlock *pred,
+                                        llvm::BasicBlock *scope);
+
+  /// Reuse in block to, which block from dominates, what is available in from.
+  void inheritCaches(llvm::BasicBlock *from, llvm::BasicBlock *to);
+
 public:
   void replaceAndRemoveUnwrapCacheFor(llvm::Value *A, llvm::Value *B);
 
