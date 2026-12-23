@@ -9768,11 +9768,22 @@ Value *GradientUtils::lookupM(Value *val, IRBuilder<> &BuilderM,
                   InsertedInstructions = OrigExp.getAllInsertedInstructions();
                 }
 
+                // Unwrapping one of the inserted instructions looks up its
+                // operands, and the start and the stride are looked up below.
+                // Enter only those: the function may have many more values.
                 ValueToValueMapTy available;
-                for (const auto &pair : originalToNewFn) {
-                  if (pair.first->getType() == pair.second->getType())
-                    available[pair.first] = pair.second;
-                }
+                auto enterNewValue = [&](Value *V) {
+                  auto found = originalToNewFn.find(V);
+                  if (found != originalToNewFn.end() &&
+                      found->second->getType() == V->getType())
+                    available[V] = found->second;
+                };
+                for (auto a : InsertedInstructions)
+                  for (Value *op : a->operands())
+                    enterNewValue(op);
+                enterNewValue(start0);
+                if (stride0)
+                  enterNewValue(stride0);
 
                 // Sort so that later instructions do not dominate earlier
                 // instructions.
@@ -12548,13 +12559,14 @@ void GradientUtils::erase(Instruction *I) {
   }
   unwrappedLoads.erase(I);
 
-  for (auto &pair : unwrap_cache) {
-    if (pair.second.find(I) != pair.second.end())
+  // The maps in unwrap_cache and lookup_cache, one per block, drop the entry of
+  // a value when the value is deleted, which CacheUtility::erase does below. If
+  // I still has uses, which is an error, it first replaces them, and the maps
+  // would move the entry to the replacement.
+  if (!I->use_empty()) {
+    for (auto &pair : unwrap_cache)
       pair.second.erase(I);
-  }
-
-  for (auto &pair : lookup_cache) {
-    if (pair.second.find(I) != pair.second.end())
+    for (auto &pair : lookup_cache)
       pair.second.erase(I);
   }
   CacheUtility::erase(I);
