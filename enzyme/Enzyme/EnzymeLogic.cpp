@@ -2874,6 +2874,59 @@ struct CacheAnalysis {
     return can_modref_map;
   }
 
+  // The calls of each block and its other instructions that may write memory,
+  // in program order.
+  DenseMap<BasicBlock *, SmallVector<Instruction *, 0>> callsAndWrites;
+  // The blocks allFollowersOf visits after the end of followedBlock, in order.
+  BasicBlock *followedBlock = nullptr;
+  SmallVector<BasicBlock *, 0> followingBlocks;
+
+  // Calls f on what allFollowersOf(callsite, f) does and in the same order,
+  // except on instructions that are not calls and cannot write memory. Every
+  // call of a function asks for what follows it, so the blocks are only
+  // searched for calls and writes once.
+  void allCallsAndWritesAfter(CallInst *callsite,
+                              function_ref<bool(Instruction *)> f) {
+    if (callsAndWrites.empty())
+      for (auto &BB : *oldFunc) {
+        auto &found = callsAndWrites[&BB];
+        for (auto &I : BB)
+          if (isa<CallBase>(I) || I.mayWriteToMemory())
+            found.push_back(&I);
+      }
+
+    auto start = callsite->getParent();
+    if (followedBlock != start) {
+      followedBlock = start;
+      followingBlocks.clear();
+      SmallPtrSet<BasicBlock *, 16> seen;
+      auto follow = [&](BasicBlock *BB) {
+        for (auto suc : successors(BB))
+          if (seen.insert(suc).second)
+            followingBlocks.push_back(suc);
+      };
+      follow(start);
+      for (size_t i = 0; i < followingBlocks.size(); i++)
+        follow(followingBlocks[i]);
+    }
+
+    ArrayRef<Instruction *> own = callsAndWrites.find(start)->second;
+    size_t next = llvm::find(own, callsite) - own.begin() + 1;
+    for (auto I : own.drop_front(next))
+      if (f(I))
+        return;
+    for (auto BB : followingBlocks) {
+      // A cycle back to the call ends at the call.
+      ArrayRef<Instruction *> found =
+          BB == start
+              ? own.take_front(next)
+              : ArrayRef<Instruction *>(callsAndWrites.find(BB)->second);
+      for (auto I : found)
+        if (f(I))
+          return;
+    }
+  }
+
   CallOverwriteInfo
   compute_overwritten_args_for_one_callsite(CallInst *callsite_op) {
     auto Fn = getFunctionFromCall(callsite_op);
@@ -3024,7 +3077,7 @@ struct CacheAnalysis {
     // Second, we check for memory modifications that can occur in the
     // continuation of the
     //   callee inside the parent function.
-    allFollowersOf(callsite_op, [&](Instruction *inst2) {
+    allCallsAndWritesAfter(callsite_op, [&](Instruction *inst2) {
       if (auto II = dyn_cast<IntrinsicInst>(inst2)) {
         if (II->getIntrinsicID() == Intrinsic::assume)
           return false;
