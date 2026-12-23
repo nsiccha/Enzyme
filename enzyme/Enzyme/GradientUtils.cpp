@@ -6938,7 +6938,27 @@ static bool allNullOrUndef(Value *C, const DataLayout &dl, TypeTree TT) {
   return false;
 }
 
+// For an active value that is not a constant, the three-argument
+// invertPointerM returns the shadow it already has before it reads the type
+// tree it was given. Querying, copying and canonicalizing that tree costs time
+// in proportion to the size of the value, which adds up to quadratic time when
+// each field of a wide aggregate is read: every read asks for the shadow of the
+// whole aggregate.
+//
+// Returns that shadow, or nullptr if invertPointerM may need the tree: oval is
+// a constant or inactive, or has no shadow yet.
+static Value *existingShadowOfActive(GradientUtils &gutils, Value *const oval) {
+  if (isa<Constant>(oval) || gutils.isConstantValue(oval))
+    return nullptr;
+  auto ifound = gutils.invertedPointers.find(oval);
+  if (ifound == gutils.invertedPointers.end())
+    return nullptr;
+  return &*ifound->second;
+}
+
 Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM) {
+  if (Value *shadow = existingShadowOfActive(*this, oval))
+    return shadow;
   return invertPointerM(oval, BuilderM, TR.query(oval));
 }
 
@@ -7784,23 +7804,28 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
     auto newi = getNewFromOriginal(arg);
     IRBuilder<> bb(newi->getNextNode());
 
-    auto AggTy = arg->getAggregateOperand()->getType();
-    unsigned Off =
-        (unsigned)getAggregateElementOffset(DL, AggTy, arg->getIndices());
-    auto ObjSize = (DL.getTypeSizeInBits(arg->getType()) + 7) / 8;
-    auto AggSize = (DL.getTypeSizeInBits(AggTy) + 7) / 8;
+    // The type tree of the aggregate has an entry per field, so only build it
+    // if the shadow of the aggregate is not already known.
+    Value *ip = existingShadowOfActive(*this, arg->getAggregateOperand());
+    if (!ip) {
+      auto AggTy = arg->getAggregateOperand()->getType();
+      unsigned Off =
+          (unsigned)getAggregateElementOffset(DL, AggTy, arg->getIndices());
+      auto ObjSize = (DL.getTypeSizeInBits(arg->getType()) + 7) / 8;
+      auto AggSize = (DL.getTypeSizeInBits(AggTy) + 7) / 8;
 
-    if (auto MD = hasMetadata(arg, "enzyme_truetype"))
-      TT = TypeTree::fromTrueTypeMD(MD, ObjSize, DL);
+      if (auto MD = hasMetadata(arg, "enzyme_truetype"))
+        TT = TypeTree::fromTrueTypeMD(MD, ObjSize, DL);
 
-    TypeTree agg_look = TR.query(arg->getAggregateOperand());
-    if (TT.isKnown()) {
-      agg_look = agg_look.Clear(Off, Off + ObjSize, AggSize);
+      TypeTree agg_look = TR.query(arg->getAggregateOperand());
+      if (TT.isKnown()) {
+        agg_look = agg_look.Clear(Off, Off + ObjSize, AggSize);
+      }
+      agg_look |= TT.ShiftIndices(DL, 0, ObjSize, Off);
+      agg_look.CanonicalizeInPlace(AggSize, DL);
+
+      ip = invertPointerM(arg->getOperand(0), bb, agg_look);
     }
-    agg_look |= TT.ShiftIndices(DL, 0, ObjSize, Off);
-    agg_look.CanonicalizeInPlace(AggSize, DL);
-
-    auto ip = invertPointerM(arg->getOperand(0), bb, agg_look);
 
     auto rule = [&bb, &arg, &newi, this](Value *ip) -> llvm::Value * {
       if (ip == getNewFromOriginal(arg->getOperand(0)))
