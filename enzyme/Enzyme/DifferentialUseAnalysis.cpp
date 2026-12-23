@@ -25,9 +25,12 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <algorithm>
 #include <deque>
+#include <limits>
 #include <map>
 #include <set>
+#include <vector>
 
 #include "DifferentialUseAnalysis.h"
 #include "Utils.h"
@@ -876,33 +879,117 @@ void DifferentialUseAnalysis::dump(Graph &G) {
   }
 }
 
-/* Returns true if there is a path from source 's' to sink 't' in
-  residual graph. Also fills parent[] to store the path */
-void DifferentialUseAnalysis::bfs(const Graph &G,
-                                  const SetVector<Value *> &Recompute,
-                                  std::map<Node, Node> &parent) {
-  std::deque<Node> q;
-  for (auto V : Recompute) {
-    Node N(V, false);
-    parent.emplace(N, Node(nullptr, true));
-    q.push_back(N);
+namespace {
+/// A flow network over numbered nodes, for the maximum flow minCut needs.
+///
+/// minCut used to search a std::map<Node, std::set<Node>> once for every unit
+/// of flow, and comparing two nodes takes two hash lookups. On a function with
+/// 100,000 values this took a minute. The values reachable from the source
+/// once the flow is maximal, which is all that minCut reads, are the same for
+/// every maximal flow, so the flow can be found in any order.
+class FlowNetwork {
+  struct Edge {
+    unsigned to;
+    /// How much more flow this edge can take.
+    unsigned capacity;
+  };
+  /// Edges 2k and 2k+1 are the two directions of one connection.
+  std::vector<Edge> edges;
+  /// The edges leaving each node.
+  std::vector<SmallVector<unsigned, 4>> leaving;
+  /// The distance of each node from the source in the last search, or
+  /// Unreached.
+  std::vector<unsigned> level;
+
+  static constexpr unsigned Unreached = std::numeric_limits<unsigned>::max();
+
+  /// Find the distance from source of every node that more flow can reach, and
+  /// return whether sink is among them.
+  bool search(unsigned source, unsigned sink) {
+    std::fill(level.begin(), level.end(), Unreached);
+    std::vector<unsigned> queue;
+    level[source] = 0;
+    queue.push_back(source);
+    for (size_t head = 0; head < queue.size(); head++) {
+      unsigned u = queue[head];
+      for (unsigned e : leaving[u]) {
+        unsigned v = edges[e].to;
+        if (edges[e].capacity && level[v] == Unreached) {
+          level[v] = level[u] + 1;
+          queue.push_back(v);
+        }
+      }
+    }
+    return level[sink] != Unreached;
   }
 
-  // Standard BFS Loop
-  while (!q.empty()) {
-    auto u = q.front();
-    q.pop_front();
-    auto found = G.find(u);
-    if (found == G.end())
-      continue;
-    for (auto v : found->second) {
-      if (parent.find(v) == parent.end()) {
-        q.push_back(v);
-        parent.emplace(v, u);
+public:
+  /// More than the flow through any network built here, and small enough for
+  /// that flow to be added to it.
+  static constexpr unsigned Unlimited =
+      std::numeric_limits<unsigned>::max() / 2;
+
+  explicit FlowNetwork(unsigned nodes) : leaving(nodes), level(nodes) {}
+
+  void addEdge(unsigned from, unsigned to, unsigned capacity) {
+    leaving[from].push_back(edges.size());
+    edges.push_back({to, capacity});
+    leaving[to].push_back(edges.size());
+    edges.push_back({from, 0});
+  }
+
+  /// Send as much flow from source to sink as the network takes (Dinic's
+  /// algorithm). Afterwards reached() tells which nodes more flow from source
+  /// could still get to.
+  void maximizeFlow(unsigned source, unsigned sink) {
+    std::vector<unsigned> next(leaving.size());
+    std::vector<unsigned> path;
+    while (search(source, sink)) {
+      // Fill the shortest paths found by the search. next[u] is the first edge
+      // leaving u that has not been found useless in this round.
+      std::fill(next.begin(), next.end(), 0);
+      path.clear();
+      unsigned u = source;
+      while (true) {
+        if (u == sink) {
+          unsigned flow = Unlimited;
+          for (unsigned e : path)
+            flow = std::min(flow, edges[e].capacity);
+          for (unsigned e : path) {
+            edges[e].capacity -= flow;
+            edges[e ^ 1].capacity += flow;
+          }
+          path.clear();
+          u = source;
+          continue;
+        }
+        bool advanced = false;
+        for (; next[u] < leaving[u].size(); next[u]++) {
+          unsigned e = leaving[u][next[u]];
+          unsigned v = edges[e].to;
+          if (edges[e].capacity && level[v] == level[u] + 1) {
+            path.push_back(e);
+            u = v;
+            advanced = true;
+            break;
+          }
+        }
+        if (advanced)
+          continue;
+        if (u == source)
+          break;
+        // Nothing more gets from u to the sink in this round.
+        level[u] = Unreached;
+        u = edges[path.back() ^ 1].to;
+        path.pop_back();
       }
     }
   }
-}
+
+  /// Whether the last search of maximizeFlow got to node.
+  bool reached(unsigned node) const { return level[node] != Unreached; }
+};
+} // namespace
 
 // Return 1 if next is better
 // 0 if equal
@@ -982,51 +1069,53 @@ void DifferentialUseAnalysis::minCut(const DataLayout &DL, LoopInfo &OrigLI,
   }
 #endif
 
-  Graph Orig = G;
+  const Graph &Orig = G;
 
-  // Augment the flow while there is a path from source to sink
-  while (1) {
-    std::map<Node, Node> parent;
-    bfs(G, Recomputes, parent);
-    Node end(nullptr, false);
-    for (auto req : Required) {
-      if (parent.find(Node(req, true)) != parent.end()) {
-        end = Node(req, true);
-        break;
-      }
-    }
-    if (end.V == nullptr)
-      break;
-    // update residual capacities of the edges and reverse edges
-    // along the path
-    Node v = end;
-    while (1) {
-      assert(parent.find(v) != parent.end());
-      Node u = parent.find(v)->second;
-      assert(u.V != nullptr);
-      assert(G[u].count(v) == 1);
-      assert(G[v].count(u) == 0);
-      G[u].erase(v);
-      G[v].insert(u);
-      if (Recomputes.count(u.V) && u.outgoing == false)
-        break;
-      v = u;
-    }
+  // Send as much flow as possible from the values to recompute to the required
+  // ones, where every edge of the graph carries one unit. The nodes of value
+  // number i are 2 * i, where the value is computed, and 2 * i + 1, where it is
+  // used.
+  DenseMap<const Value *, unsigned> numbers;
+  {
+    unsigned n = 0;
+    for (auto V : Intermediates)
+      numbers[V] = n++;
   }
+  auto nodeNumber = [&](const Node &N) {
+    auto found = numbers.find(N.V);
+    assert(found != numbers.end());
+    return 2 * found->second + (N.outgoing ? 1 : 0);
+  };
+  const unsigned source = 2 * Intermediates.size();
+  const unsigned sink = source + 1;
+  FlowNetwork network(sink + 1);
+  for (auto &pair : Orig)
+    for (auto &N : pair.second)
+      network.addEdge(nodeNumber(pair.first), nodeNumber(N), 1);
+  for (auto V : Recomputes) {
+    auto found = numbers.find(V);
+    if (found != numbers.end())
+      network.addEdge(source, 2 * found->second, FlowNetwork::Unlimited);
+  }
+  for (auto req : Required) {
+    auto found = numbers.find(req);
+    if (found != numbers.end())
+      network.addEdge(2 * found->second + 1, sink, FlowNetwork::Unlimited);
+  }
+  network.maximizeFlow(source, sink);
 
-  // Flow is maximum now, find vertices reachable from s
-
-  std::map<Node, Node> parent;
-  bfs(G, Recomputes, parent);
+  // Flow is maximum now, the vertices reachable from s are those the last
+  // search reached.
+  auto reached = [&](const Node &N) { return network.reached(nodeNumber(N)); };
 
   SetVector<Value *> todo;
 
   // Print all edges that are from a reachable vertex to
   // non-reachable vertex in the original graph
   for (auto &pair : Orig) {
-    if (parent.find(pair.first) != parent.end())
+    if (reached(pair.first))
       for (auto N : pair.second) {
-        if (parent.find(N) == parent.end()) {
+        if (!reached(N)) {
           assert(pair.first.outgoing == 0 && N.outgoing == 1);
           assert(pair.first.V == N.V);
           MinReq.insert(N.V);
