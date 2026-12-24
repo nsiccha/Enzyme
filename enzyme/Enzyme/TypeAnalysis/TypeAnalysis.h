@@ -592,6 +592,9 @@ public:
 
   /// The attempt that answered \p fn, a query analyzeFunction answered
   unsigned retryStepOf(const FnTypeInfo &fn) const;
+  const Attempt &attemptOf(const FnTypeInfo &fn) const {
+    return attempts[retryStepOf(fn)];
+  }
 
   /// Clear existing analyses
   void clear();

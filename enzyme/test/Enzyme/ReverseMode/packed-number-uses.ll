@@ -15,6 +15,8 @@ declare i64 @llvm.expect.i64(i64, i64)
 
 @x = internal global [3 x float] [float 3.000000e+00, float 5.000000e+00, float 1.000000e+00]
 @dx = internal global [3 x float] zeroinitializer
+@y = internal global <2 x i32> zeroinitializer, align 8
+@dy = internal global <2 x i32> zeroinitializer, align 8
 @count = internal constant i32 2
 @number = internal constant float 7.000000e+00
 
@@ -47,9 +49,8 @@ entry:
 }
 
 ; x[0] * x[0]
-define double @masked(ptr %x) {
+define double @masked(ptr %x, ptr %a) {
 entry:
-  %a = alloca <2 x i32>, align 8
   %h = call i64 @pack(ptr %x)
   %both = bitcast i64 %h to <2 x i32>
   call void @llvm.masked.store.v2i32.p0(<2 x i32> %both, ptr %a, i32 4, <2 x i1> <i1 true, i1 true>)
@@ -161,7 +162,7 @@ define i32 @main() {
 entry:
   %i = call double (...) @__enzyme_autodiff(ptr @index, ptr @x, ptr @dx)
   %wi = call i32 @wrong(float 0.000000e+00, float 1.000000e+00)
-  %m = call double (...) @__enzyme_autodiff(ptr @masked, ptr @x, ptr @dx)
+  %m = call double (...) @__enzyme_autodiff(ptr @masked, ptr @x, ptr @dx, ptr @y, ptr @dy)
   %wm = call i32 @wrong(float 6.000000e+00, float 0.000000e+00)
   %s = call double (...) @__enzyme_autodiff(ptr @selected, ptr @x, ptr @dx)
   %ws = call i32 @wrong(float 0.000000e+00, float 1.000000e+00)
