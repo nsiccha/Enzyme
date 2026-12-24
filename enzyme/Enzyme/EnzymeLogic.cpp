@@ -7491,10 +7491,15 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
           key.todiff->getFunctionType(),
           /*retType*/ key.retType, key.constant_args);
 
-      Type *FRetTy =
-          res.second.empty()
-              ? Type::getVoidTy(key.todiff->getContext())
-              : StructType::get(key.todiff->getContext(), {res.second});
+      // A caller that uses the original value reads it before the gradients.
+      SmallVector<Type *, 4> outs;
+      if (key.returnUsed)
+        outs.push_back(key.todiff->getReturnType());
+      outs.append(res.second.begin(), res.second.end());
+
+      Type *FRetTy = outs.empty()
+                         ? Type::getVoidTy(key.todiff->getContext())
+                         : StructType::get(key.todiff->getContext(), outs);
 
       FunctionType *FTy = FunctionType::get(
           FRetTy, res.first, key.todiff->getFunctionType()->isVarArg());
@@ -7529,6 +7534,15 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
         fwdargs.pop_back();
       auto cal = bb.CreateCall(aug.fn, fwdargs);
       cal->setCallingConv(aug.fn->getCallingConv());
+
+      Value *primal = nullptr;
+      if (key.returnUsed) {
+        auto found = aug.returns.find(AugmentedStruct::Return);
+        assert(found != aug.returns.end());
+        primal = found->second == -1
+                     ? (Value *)cal
+                     : bb.CreateExtractValue(cal, (unsigned)found->second);
+      }
 
       llvm::Value *tape = nullptr;
 
@@ -7600,14 +7614,19 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
       auto revcal = bb.CreateCall(revfn, revargs);
       revcal->setCallingConv(revfn->getCallingConv());
 
-      if (NewF->getReturnType()->isEmptyTy()) {
+      if (primal) {
+        Value *ret = bb.CreateInsertValue(UndefValue::get(FRetTy), primal, {0});
+        for (unsigned i = 0; i < res.second.size(); i++)
+          ret = bb.CreateInsertValue(ret, bb.CreateExtractValue(revcal, {i}),
+                                     {i + 1});
+        bb.CreateRet(ret);
+      } else if (NewF->getReturnType()->isEmptyTy()) {
         bb.CreateRet(UndefValue::get(NewF->getReturnType()));
       } else if (NewF->getReturnType()->isVoidTy()) {
         bb.CreateRetVoid();
       } else {
         bb.CreateRet(revcal);
       }
-      assert(!key.returnUsed);
 
       return insert_or_assign2<ReverseCacheKey, Function *>(
                  ReverseCachedFunctions, key, NewF)
