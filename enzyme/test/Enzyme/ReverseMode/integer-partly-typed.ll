@@ -11,6 +11,8 @@ declare double @__enzyme_autodiff(...)
 declare noalias ptr @malloc(i64)
 
 @x = internal global { double, double, i64 } { double 3.000000e+00, double 5.000000e+00, i64 8589934594 }
+; The integer holds 2 and the bits of 1.0f.
+@y = internal global { double, double, i64 } { double 3.000000e+00, double 5.000000e+00, i64 4575657221408423938 }
 @dx = internal global { double, double, i64 } zeroinitializer
 
 ; x[0] * n * x[1], where each half of the integer holds n
@@ -75,6 +77,31 @@ entry:
   ret double %r
 }
 
+; int(c) * v * x[0] * x[1], where the integer { c, v } is hashed as a whole
+define double @hash(ptr %x) {
+entry:
+  %x1p = getelementptr double, ptr %x, i64 1
+  %cp = getelementptr double, ptr %x, i64 2
+  %vp = getelementptr float, ptr %cp, i64 1
+  %x0 = load double, ptr %x, align 8
+  %x1 = load double, ptr %x1p, align 8
+  %c = load i32, ptr %cp, align 8
+  %e = sitofp i32 %c to double
+  %v = load float, ptr %vp, align 4
+  %w = fpext float %v to double
+  %n = load i64, ptr %cp, align 8
+  %k = mul i64 %n, 7046029254386353131
+  %m = call ptr @malloc(i64 16)
+  %mp = getelementptr i8, ptr %m, i64 8
+  store double %x0, ptr %m, align 8
+  store i64 %k, ptr %mp, align 8
+  %d = load double, ptr %m, align 8
+  %r0 = fmul double %d, %e
+  %r1 = fmul double %r0, %w
+  %r = fmul double %r1, %x1
+  ret double %r
+}
+
 ; Whether the gradient differs from { 10, 6 }. Clears it.
 define internal i32 @wrong() noinline {
 entry:
@@ -97,7 +124,10 @@ entry:
   %wb = call i32 @wrong()
   %c = call double (...) @__enzyme_autodiff(ptr @upper, ptr @x, ptr @dx)
   %wc = call i32 @wrong()
+  %h = call double (...) @__enzyme_autodiff(ptr @hash, ptr @y, ptr @dx)
+  %wh = call i32 @wrong()
   %wab = add i32 %wa, %wb
-  %r = add i32 %wab, %wc
+  %wch = add i32 %wc, %wh
+  %r = add i32 %wab, %wch
   ret i32 %r
 }

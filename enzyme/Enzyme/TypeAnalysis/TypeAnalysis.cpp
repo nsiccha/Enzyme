@@ -4136,9 +4136,13 @@ void TypeAnalyzer::visitSelectInst(SelectInst &I) {
              cmpI->getOperand(1) == I.getFalseValue()) ||
             (cmpI->getOperand(1) == I.getTrueValue() &&
              cmpI->getOperand(0) == I.getFalseValue())) {
-          auto vd = getAnalysis(I.getTrueValue()).Inner0();
-          vd &= getAnalysis(I.getFalseValue()).Inner0();
-          if (vd.isKnown()) {
+          auto &DL = fntypeinfo.Function->getParent()->getDataLayout();
+          TypeTree T = getAnalysis(I.getTrueValue());
+          TypeTree F = getAnalysis(I.getFalseValue());
+          auto vd = T.Inner0();
+          vd &= F.Inner0();
+          if (vd.isKnown() && takesFirst(DL, I.getType(), T) &&
+              takesFirst(DL, I.getType(), F)) {
             updateAnalysis(&I, TypeTree(vd).Only(-1, &I), &I);
             return;
           }
@@ -4913,6 +4917,29 @@ static TypeTree packedBytes(const DataLayout &dl, Type *T,
   return moves ? Result : TypeTree();
 }
 
+/// Whether no number that an operand holds is left in the result, as where a
+/// hash is computed from a struct in an integer
+static bool breaksNumbers(Instruction::BinaryOps Opcode, Value *Args[2]) {
+  auto CI = dyn_cast_or_null<ConstantInt>(Args[1]);
+  if (!CI)
+    return false;
+  const APInt &C = CI->getValue();
+  switch (Opcode) {
+  case BinaryOperator::Mul:
+  case BinaryOperator::UDiv:
+  case BinaryOperator::SDiv:
+  case BinaryOperator::URem:
+  case BinaryOperator::SRem:
+    return C.ugt(1) && !C.isPowerOf2();
+  case BinaryOperator::Shl:
+  case BinaryOperator::LShr:
+  case BinaryOperator::AShr:
+    return C.ult(C.getBitWidth()) && C.urem(8) != 0;
+  default:
+    return false;
+  }
+}
+
 /// The type of the result where an operand is an integer that holds several
 /// values, of which the type of its first byte says nothing. An and, or or xor
 /// changes each byte by itself, and leaves one alone for some constants, as
@@ -4971,6 +4998,165 @@ static TypeTree mixedBytes(const DataLayout &dl, Type *T,
   }
   default:
     return TypeTree();
+  }
+}
+
+bool TypeAnalyzer::takesFirst(const DataLayout &dl, Type *T,
+                              const TypeTree &V) {
+  auto bytes = compareBytes(dl, T, V);
+  if (bytes == ByteTypes::Unknown && !interprocedural.byByte)
+    interprocedural.tookPart = true;
+  return bytes == ByteTypes::Same ||
+         (bytes == ByteTypes::Unknown && !interprocedural.byByte);
+}
+
+/// The place of a number of `size` bytes in the result of I if it is at byte
+/// `at` of an operand and I leaves it whole, -1 otherwise
+static int placeInResult(const DataLayout &dl, const Use &U, int at, int size) {
+  auto &I = *cast<Instruction>(U.getUser());
+  unsigned op = U.getOperandNo();
+  if (!I.getType()->isIntOrIntVectorTy())
+    return -1;
+  if (isa<PHINode>(I) || isa<FreezeInst>(I) || isa<BitCastInst>(I))
+    return at;
+  if (isa<SelectInst>(I))
+    return op == 0 ? -1 : at;
+  int resultBits = dl.getTypeSizeInBits(I.getType());
+  auto fits = [&](int place) {
+    return place >= 0 && 8 * (place + size) <= resultBits ? place : -1;
+  };
+  if (auto II = dyn_cast<IntrinsicInst>(&I))
+    switch (II->getIntrinsicID()) {
+    case Intrinsic::expect:
+    case Intrinsic::expect_with_probability:
+      return op == 0 ? at : -1;
+    case Intrinsic::smax:
+    case Intrinsic::smin:
+    case Intrinsic::umax:
+    case Intrinsic::umin:
+      return at;
+    default:
+      return -1;
+    }
+  if (isa<InsertElementInst>(I) || isa<ExtractElementInst>(I)) {
+    bool insert = isa<InsertElementInst>(I);
+    auto CI = dyn_cast<ConstantInt>(I.getOperand(insert ? 2 : 1));
+    int bits =
+        dl.getTypeSizeInBits(insert ? I.getOperand(1)->getType() : I.getType());
+    if (!CI || bits % 8 != 0 || CI->getValue().ugt(64))
+      return -1;
+    int from = CI->getZExtValue() * bits / 8;
+    if (!insert)
+      return fits(at - from);
+    if (op == 1)
+      return fits(from + at);
+    return at + size <= from || from + bits / 8 <= at ? at : -1;
+  }
+  if (!I.getType()->isIntegerTy())
+    return -1;
+  if (isa<TruncInst>(I) || isa<ZExtInst>(I) || isa<SExtInst>(I))
+    return fits(at);
+  auto BO = dyn_cast<BinaryOperator>(&I);
+  if (!BO)
+    return -1;
+  Value *other = I.getOperand(1 - op);
+  auto CI = dyn_cast<ConstantInt>(other);
+  switch (BO->getOpcode()) {
+  case BinaryOperator::And:
+    return CI && CI->getValue().extractBits(8 * size, 8 * at).isAllOnes() ? at
+                                                                          : -1;
+  case BinaryOperator::Sub:
+    if (op == 1)
+      return -1;
+    [[fallthrough]];
+  case BinaryOperator::Or:
+  case BinaryOperator::Xor:
+  case BinaryOperator::Add:
+    return structurallyZeroBits(other).extractBits(8 * size, 8 * at).isAllOnes()
+               ? at
+               : -1;
+  case BinaryOperator::Shl:
+  case BinaryOperator::LShr:
+  case BinaryOperator::AShr: {
+    if (op != 0 || !CI || !CI->getValue().ult(resultBits) ||
+        CI->getZExtValue() % 8 != 0)
+      return -1;
+    int by = CI->getZExtValue() / 8;
+    return fits(BO->getOpcode() == BinaryOperator::Shl ? at + by : at - by);
+  }
+  default:
+    return -1;
+  }
+}
+
+void TypeAnalyzer::checkPackedNumbers() {
+  auto &dl = fntypeinfo.Function->getParent()->getDataLayout();
+  if (dl.isBigEndian())
+    return;
+  // Each integer that holds a whole number, with the place and size of that
+  SetVector<std::pair<Value *, std::pair<int, int>>> numbers;
+  auto addNumbersOf = [&](Value &V) {
+    if (!V.getType()->isIntOrIntVectorTy() ||
+        isa<ScalableVectorType>(V.getType()))
+      return;
+    auto found = analysis.find(&V);
+    if (found == analysis.end())
+      return;
+    int size = dl.getTypeSizeInBits(V.getType()) / 8;
+    for (int at = 0; at < size;) {
+      ConcreteType CT = found->second[{at}];
+      int bytes = bytesOfType(dl, CT);
+      if (CT.isFloat() && at + bytes <= size)
+        numbers.insert({&V, {at, bytes}});
+      at += bytes;
+    }
+  };
+  for (auto &arg : fntypeinfo.Function->args())
+    addNumbersOf(arg);
+  for (auto &I : instructions(*fntypeinfo.Function))
+    addNumbersOf(I);
+
+  for (size_t i = 0; i < numbers.size(); ++i) {
+    Value *V = numbers[i].first;
+    auto [at, size] = numbers[i].second;
+    for (const Use &U : V->uses()) {
+      auto I = dyn_cast<Instruction>(U.getUser());
+      if (!I)
+        continue;
+      int place = placeInResult(dl, U, at, size);
+      if (place != -1) {
+        numbers.insert({I, {place, size}});
+        continue;
+      }
+      auto call = dyn_cast<CallBase>(I);
+      bool leaves = isa<ReturnInst>(I) || isa<InsertValueInst>(I) ||
+                    (isa<StoreInst>(I) && U.getOperandNo() == 0) ||
+                    (isa<AtomicRMWInst>(I) && U.getOperandNo() == 1) ||
+                    (isa<AtomicCmpXchgInst>(I) && U.getOperandNo() == 2) ||
+                    (call && !isa<IntrinsicInst>(I) && call->isArgOperand(&U));
+      if (!leaves)
+        continue;
+      const TypeTree &TT = getAnalysis(V);
+      bool lost = false;
+      for (int b = at; b < at + size; ++b)
+        lost |= isIntegerByte(TT[{b}]);
+      if (!lost)
+        continue;
+      interprocedural.tookPart = true;
+      if (deferConflict())
+        return;
+      std::string str;
+      raw_string_ostream ss(str);
+      ss << "Illegal type analysis: the number at byte " << at << " of " << *V
+         << " " << TT.str() << " is taken for an integer in " << *I << "\n";
+      if (CustomErrorHandler) {
+        CustomErrorHandler(str.c_str(), wrap(V), ErrorType::IllegalTypeAnalysis,
+                           (void *)this, wrap(I), nullptr);
+        return;
+      }
+      EmitFailure("IllegalUpdateAnalysis", I->getDebugLoc(), I, ss.str());
+      report_fatal_error("Performed illegal updateAnalysis");
+    }
   }
 }
 
@@ -5063,23 +5249,13 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
     auto AnalysisRHS = RHS.Data0();
     auto AnalysisRet = Ret.Data0();
 
-    // Whether the type of the first byte of V stands for all of it. That of a
-    // byte without a type may turn out to be another one. Then there is a
-    // conflict, and the query starts again byte by byte.
-    auto takesFirst = [&](const TypeTree &V) {
-      auto bytes = compareBytes(dl, T, V);
-      if (bytes == ByteTypes::Unknown && !interprocedural.byByte)
-        interprocedural.tookPart = true;
-      return bytes == ByteTypes::Same ||
-             (bytes == ByteTypes::Unknown && !interprocedural.byByte);
-    };
     if (Opcode == BinaryOperator::Add || Opcode == BinaryOperator::Sub) {
-      if (!takesFirst(LHS))
+      if (!takesFirst(dl, T, LHS))
         AnalysisLHS = TypeTree();
-      if (!takesFirst(RHS))
+      if (!takesFirst(dl, T, RHS))
         AnalysisRHS = TypeTree();
     }
-    if (!takesFirst(Ret) && interprocedural.byByte)
+    if (!takesFirst(dl, T, Ret) && interprocedural.byByte)
       AnalysisRet = TypeTree();
 
     // LLVM hoists the part `offset - src` of an overlap check
@@ -5337,15 +5513,16 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
       bool shiftsPart =
           (Opcode == BinaryOperator::Shl || Opcode == BinaryOperator::LShr) &&
           AnalysisLHS[{}] == BaseType::Integer &&
-          compareBytes(dl, T, LHS) == ByteTypes::Unknown && takesFirst(LHS);
+          compareBytes(dl, T, LHS) == ByteTypes::Unknown &&
+          takesFirst(dl, T, LHS);
       TypeTree Packed =
           shiftsPart ? TypeTree() : packedBytes(dl, T, Opcode, Args, LHS, RHS);
       if (Packed.isKnown()) {
         Ret = Packed;
         return;
       }
-      bool takesLHS = takesFirst(LHS), takesRHS = takesFirst(RHS);
-      if (!takesLHS || !takesRHS) {
+      bool takesLHS = takesFirst(dl, T, LHS), takesRHS = takesFirst(dl, T, RHS);
+      if ((!takesLHS || !takesRHS) && !breaksNumbers(Opcode, Args)) {
         TypeTree Mixed = mixedBytes(dl, T, Opcode, Args, LHS, RHS);
         // The result has a type as a whole from before the types of all bytes
         // of the operand were known: the query starts again byte by byte. A
@@ -9233,6 +9410,8 @@ TypeResults TypeAnalysis::analyzeFunctionAtStep(const FnTypeInfo &fn) {
   analysis.prepareArgs();
   analysis.considerTBAA();
   analysis.run();
+  if (!retryPending && !analysis.Invalid)
+    analysis.checkPackedNumbers();
   --queryDepth;
 
   // A conflict stopped this analysis before it finished: the query that

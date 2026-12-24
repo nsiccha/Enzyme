@@ -337,6 +337,11 @@ public:
   /// Run the interprocedural type analysis starting from this function
   void run();
 
+  /// Follow each number that an integer holds through the operators that leave
+  /// it whole. If it is stored, passed or returned as part of an integer, its
+  /// derivative would be lost without a message: that is a conflict.
+  void checkPackedNumbers();
+
   /// Hypothesize that undefined phi's are integers and try to prove
   /// that they are really integral
   void runPHIHypotheses();
@@ -396,6 +401,11 @@ public:
   /// is left to a later memoryRetry step of the query under way instead (see
   /// TypeAnalysis::analyzeFunction). The caller then returns at once.
   bool deferConflict();
+
+  /// Whether the type of the first byte of V, an integer of type T, stands for
+  /// all of it. That of a byte without a type may turn out to be another one.
+  /// Then there is a conflict, and the query starts again byte by byte.
+  bool takesFirst(const llvm::DataLayout &dl, llvm::Type *T, const TypeTree &V);
 
   void visitValue(llvm::Value &val);
 
