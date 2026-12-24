@@ -112,6 +112,7 @@ define void @literal(ptr %x, ptr %out) {
 entry:
   %vp = getelementptr i8, ptr %x, i64 4
   %vf = load float, ptr %vp, align 4
+  %vd = fpext float %vf to double
   %vi = bitcast float %vf to i32
   %vz = zext i32 %vi to i64
   %vs = shl nuw i64 %vz, 32

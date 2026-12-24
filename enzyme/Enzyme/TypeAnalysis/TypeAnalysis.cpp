@@ -2515,6 +2515,8 @@ void TypeAnalyzer::visitConstantExpr(ConstantExpr &CE) {
 static bool holdsNumberBeside(const DataLayout &dl, Type *T,
                               const TypeTree &TT);
 
+static bool partlyKnown(const DataLayout &dl, Type *T, const TypeTree &TT);
+
 void TypeAnalyzer::visitCmpInst(CmpInst &cmp) {
   // No directionality check needed as always true
   updateAnalysis(&cmp, TypeTree(BaseType::Integer).Only(-1, &cmp), &cmp);
@@ -2526,9 +2528,9 @@ void TypeAnalyzer::visitCmpInst(CmpInst &cmp) {
       Value *op = cmp.getOperand(i);
       if (holdsNumberBeside(dl, op->getType(), getAnalysis(op)))
         continue;
-      // Nor, byte by byte, about one of which nothing is known yet (byByte).
-      if (interprocedural.byByte && op->getType()->isIntegerTy() &&
-          !isa<Constant>(op) && !getAnalysis(op).isKnown())
+      // Nor, byte by byte, about one with bytes of which nothing is known yet.
+      if (interprocedural.byByte && !isa<Constant>(op) &&
+          partlyKnown(dl, op->getType(), getAnalysis(op)))
         continue;
       updateAnalysis(
           op,
@@ -4836,6 +4838,21 @@ static ByteTypes compareBytes(const DataLayout &dl, Type *T,
     }
   }
   return result;
+}
+
+/// Whether the type of some bytes of an integer is known and that of others is
+/// not
+static bool partlyKnown(const DataLayout &dl, Type *T, const TypeTree &TT) {
+  if (!T->isIntegerTy() || TT[{-1}].isKnown())
+    return false;
+  int size = (dl.getTypeSizeInBits(T) + 7) / 8;
+  bool known = false, unknown = false;
+  for (int i = 0; i < size;) {
+    ConcreteType CT = TT[{i}];
+    (CT.isKnown() ? known : unknown) = true;
+    i += bytesOfType(dl, CT);
+  }
+  return known && unknown;
 }
 
 /// Whether an integer holds a number beside values of another type
