@@ -7129,6 +7129,79 @@ public:
     return false;
   }
 
+  /// Whether `arg`, which a call takes with a shadow, also holds a number that
+  /// may be active. A shadow does not hand the adjoint of the number back.
+  bool passesActiveNumber(llvm::Value *arg) {
+    using namespace llvm;
+    typedef std::vector<unsigned> Path;
+    if (isa<Constant>(arg))
+      return false;
+    Path start;
+    SmallVector<Path, 2> numbers;
+    floatingPointParts(arg->getType(), start, numbers);
+    for (auto path : numbers) {
+      // Where the number comes from.
+      Value *cur = arg;
+      while (true) {
+        if (auto IVI = dyn_cast<InsertValueInst>(cur)) {
+          if (isWithin(path, IVI->getIndices())) {
+            path.erase(path.begin(), path.begin() + IVI->getNumIndices());
+            cur = IVI->getInsertedValueOperand();
+          } else {
+            cur = IVI->getAggregateOperand();
+          }
+        } else if (auto EVI = dyn_cast<ExtractValueInst>(cur)) {
+          path.insert(path.begin(), EVI->idx_begin(), EVI->idx_end());
+          cur = EVI->getAggregateOperand();
+        } else if (auto FI = dyn_cast<FreezeInst>(cur)) {
+          cur = FI->getOperand(0);
+        } else {
+          break;
+        }
+      }
+      if (!isa<Constant>(cur) && !gutils->isConstantValue(cur))
+        return true;
+    }
+
+    // An integer that holds the bits of a number, such as a C struct of a float
+    // and an int.
+    auto &DL = gutils->oldFunc->getParent()->getDataLayout();
+    SmallVector<Path, 2> integers;
+    integerParts(arg->getType(), start, integers);
+    bool holdsNumber = false;
+    for (auto &path : integers)
+      holdsNumber |= !bitsOfKnownType(TR.query(arg), arg->getType(), path,
+                                      /*numbers*/ true, DL)
+                          .isZero();
+    if (!holdsNumber)
+      return false;
+    SmallVector<Value *, 4> todo = {arg};
+    SmallPtrSet<Value *, 8> seen;
+    while (!todo.empty()) {
+      auto cur = todo.pop_back_val();
+      if (isa<Constant>(cur) || !seen.insert(cur).second)
+        continue;
+      auto I = dyn_cast<Instruction>(cur);
+      if (cur->getType()->isFPOrFPVectorTy()) {
+        if (!gutils->isConstantValue(cur))
+          return true;
+      } else if (I &&
+                 (isa<CastInst>(I) || isa<BinaryOperator>(I) ||
+                  isa<FreezeInst>(I) || isa<PHINode>(I) || isa<SelectInst>(I) ||
+                  isa<InsertValueInst>(I) || isa<ExtractValueInst>(I))) {
+        for (auto &op : I->operands())
+          if (!op->getType()->isPointerTy())
+            todo.push_back(op);
+      } else if (auto LI = dyn_cast<LoadInst>(cur)) {
+        if (!gutils->isConstantValue(LI->getPointerOperand()))
+          return true;
+      } else if (!gutils->isConstantValue(cur)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Whether `I` is a call that takes `arg` as an argument without an adjoint.
   bool takesNoAdjoint(llvm::Instruction *I, llvm::Value *arg) {
     auto call = llvm::dyn_cast<llvm::CallInst>(I);
@@ -9352,6 +9425,26 @@ public:
               "whose pointer is used, too: "
            << call;
         EmitNoDerivativeError(ss.str(), call, gutils, Builder2);
+      }
+    }
+
+    // The callee is only known when the program runs, so its arguments cannot
+    // be split (MixedArgumentSplitter).
+    if (!called && (Mode == DerivativeMode::ReverseModeGradient ||
+                    Mode == DerivativeMode::ReverseModeCombined)) {
+      for (auto &arg : call.args()) {
+        auto type = gutils->getDiffeType(arg, /*foreignFunction*/ true);
+        if (type == DIFFE_TYPE::OUT_DIFF || !passesActiveNumber(arg))
+          continue;
+        IRBuilder<> Builder2(&call);
+        getReverseBuilder(Builder2);
+        std::string s;
+        llvm::raw_string_ostream ss(s);
+        ss << "No derivative available for the number in an argument of a call "
+              "through a pointer, which holds more than the number: "
+           << *arg << " in " << call;
+        EmitNoDerivativeError(ss.str(), call, gutils, Builder2);
+        break;
       }
     }
 
