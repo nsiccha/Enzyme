@@ -8662,6 +8662,9 @@ bool TypeAnalyzer::mustRemainInteger(Value *val, bool *returned,
       seen[val].first = false;
       continue;
     }
+    // The value of an integer, not its bits.
+    if (isa<SIToFPInst>(u) || isa<UIToFPInst>(u))
+      continue;
     if (isa<CastInst>(u)) {
       if (!u->getType()->isIntOrIntVectorTy()) {
         seen[val].first = false;
@@ -8907,7 +8910,20 @@ void TypeAnalyzer::visitIPOCall(CallBase &call, Function &fn) {
       bool returned = false;
       if (mustRemainInteger(&call, &returned, /*offsetsIntoObjects*/ true) &&
           !returned) {
-        vd = TypeTree(BaseType::Integer).Only(-1, &call);
+        // A number packed beside the integer stays one.
+        auto &DL = call.getParent()->getParent()->getParent()->getDataLayout();
+        int size = (DL.getTypeSizeInBits(call.getType()) + 7) / 8;
+        bool holdsNumber = false;
+        for (int i = 0; i < size; ++i)
+          holdsNumber |= vd[{i}].isFloat() != nullptr;
+        if (!holdsNumber)
+          vd = TypeTree(BaseType::Integer).Only(-1, &call);
+        for (int i = 0; holdsNumber && i < size; ++i) {
+          if (vd[{i}] != BaseType::Anything)
+            continue;
+          vd.remove({i});
+          vd.insert({i}, BaseType::Integer);
+        }
       }
     }
     refineAggregateIntegerFields(&call, vd);

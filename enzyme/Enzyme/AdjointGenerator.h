@@ -7230,7 +7230,8 @@ public:
   /// Whether `I` is a call that takes `arg` as an argument without an adjoint.
   bool takesNoAdjoint(llvm::Instruction *I, llvm::Value *arg) {
     auto call = llvm::dyn_cast<llvm::CallInst>(I);
-    if (!call)
+    // The rule of an intrinsic, such as a masked store, has its adjoint.
+    if (!call || llvm::isa<llvm::IntrinsicInst>(I))
       return false;
     auto called = getFunctionFromCall(call);
     return gutils->getDiffeType(arg, !called || called->empty()) !=
