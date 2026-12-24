@@ -2700,9 +2700,23 @@ static inline llvm::Value *checkedDiv(ZeroMode mode, llvm::IRBuilder<> &B,
                      llvm::Constant::getNullValue(idiff->getType()));
 }
 
+/// Whether every fbits-wide lane is either all set or all clear. Such a mask
+/// selects whole floats packed in an integer without changing any float's bits.
+static inline bool masksWholeLanes(const llvm::APInt &M, unsigned fbits) {
+  if (fbits == 0 || M.getBitWidth() % fbits != 0)
+    return false;
+  for (unsigned pos = 0; pos < M.getBitWidth(); pos += fbits) {
+    llvm::APInt lane = M.extractBits(fbits, pos);
+    if (!lane.isAllOnes() && !lane.isMinValue())
+      return false;
+  }
+  return true;
+}
+
 /// Bits of the integer value V that are zero by construction, whatever the
 /// values of its operands: the high bits of a zext, the low bits of a shl by a
-/// constant, those of a constant, and those of both values of a select (up to
+/// constant, the 32-bit parts that an and with a constant clears, those of a
+/// constant, and those of both values of a select (up to
 /// `depth` selects, as nested ones may share their values). The
 /// shadow of V is zero or computed by the same operation from the shadow of the
 /// operand, so these bits are zero in the shadow as well. Returns an empty mask
@@ -2724,11 +2738,17 @@ static inline llvm::APInt structurallyZeroBits(const llvm::Value *V,
     unsigned from = ZE->getOperand(0)->getType()->getScalarSizeInBits();
     return llvm::APInt::getHighBitsSet(bits, bits - from);
   }
-  if (auto BO = llvm::dyn_cast<llvm::BinaryOperator>(V))
-    if (BO->getOpcode() == llvm::Instruction::Shl)
-      if (auto CI = llvm::dyn_cast<llvm::ConstantInt>(BO->getOperand(1)))
-        if (CI->getValue().ult(bits))
-          return llvm::APInt::getLowBitsSet(bits, CI->getZExtValue());
+  if (auto BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+    auto CI = llvm::dyn_cast<llvm::ConstantInt>(BO->getOperand(1));
+    if (CI && BO->getOpcode() == llvm::Instruction::Shl)
+      if (CI->getValue().ult(bits))
+        return llvm::APInt::getLowBitsSet(bits, CI->getZExtValue());
+    // Only a mask of whole 32-bit parts: one that takes the sign of a number
+    // apart from the rest does not move numbers around.
+    if (CI && BO->getOpcode() == llvm::Instruction::And && bits > 32 &&
+        masksWholeLanes(CI->getValue(), 32))
+      return ~CI->getValue();
+  }
   return llvm::APInt(bits, 0);
 }
 
@@ -2742,19 +2762,6 @@ static inline bool isStructurallyDisjointOr(const llvm::Value *V0,
   if (m0.getBitWidth() == 0 || m0.getBitWidth() != m1.getBitWidth())
     return false;
   return (m0 | m1).isAllOnes();
-}
-
-/// Whether every fbits-wide lane is either all set or all clear. Such a mask
-/// selects whole floats packed in an integer without changing any float's bits.
-static inline bool masksWholeLanes(const llvm::APInt &M, unsigned fbits) {
-  if (fbits == 0 || M.getBitWidth() % fbits != 0)
-    return false;
-  for (unsigned pos = 0; pos < M.getBitWidth(); pos += fbits) {
-    llvm::APInt lane = M.extractBits(fbits, pos);
-    if (!lane.isAllOnes() && !lane.isMinValue())
-      return false;
-  }
-  return true;
 }
 
 static inline bool containsOnlyAtMostTopBit(const llvm::Value *V,
