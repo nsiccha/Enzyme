@@ -9459,21 +9459,25 @@ public:
       }
     }
 
-    // The callee is only known when the program runs, so its arguments cannot
-    // be split (MixedArgumentSplitter).
-    if (!called && (Mode == DerivativeMode::ReverseModeGradient ||
-                    Mode == DerivativeMode::ReverseModeCombined)) {
+    // An argument that MixedArgumentSplitter did not split: the callee is only
+    // known when the program runs, or the argument holds a number in a vector
+    // of integers, for example.
+    if (Mode == DerivativeMode::ReverseModeGradient ||
+        Mode == DerivativeMode::ReverseModeCombined) {
       for (auto &arg : call.args()) {
-        auto type = gutils->getDiffeType(arg, /*foreignFunction*/ true);
-        if (type == DIFFE_TYPE::OUT_DIFF || !passesActiveNumber(arg))
+        auto type = gutils->getDiffeType(arg, /*foreignFunction*/ !called ||
+                                                  called->empty());
+        if (type == DIFFE_TYPE::OUT_DIFF ||
+            (called && type == DIFFE_TYPE::CONSTANT) ||
+            !passesActiveNumber(arg))
           continue;
         IRBuilder<> Builder2(&call);
         getReverseBuilder(Builder2);
         std::string s;
         llvm::raw_string_ostream ss(s);
-        ss << "No derivative available for the number in an argument of a call "
-              "through a pointer, which holds more than the number: "
-           << *arg << " in " << call;
+        ss << "No derivative available for the number in an argument of a call"
+           << (called ? "" : " through a pointer")
+           << ", which holds more than the number: " << *arg << " in " << call;
         EmitNoDerivativeError(ss.str(), call, gutils, Builder2);
         break;
       }
