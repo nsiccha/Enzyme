@@ -59,3 +59,6 @@ entry:
 ; CHECK:   %[[ADJ:.+]] = load [2 x %ret2v], {{.*}}%"call'de"
 ; CHECK:   %[[MAKE:.+]] = call { [2 x float] } @diffe2make(float %x, [2 x %ret2v] %[[ADJ]])
 ; CHECK:   ret { [2 x float] }
+; CHECK-LABEL: define internal { [2 x float] } @diffe2make(float %x, [2 x %ret2v] %differeturn)
+; CHECK-NOT:   ret { [2 x float] } zeroinitializer
+; CHECK:   ret { [2 x float] } %

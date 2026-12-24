@@ -2840,11 +2840,15 @@ public:
               8;
         // What is inserted can hold a number beside something else: an
         // aggregate, or a vector whose other elements are zero, which counts as
-        // Anything as a whole.
+        // Anything as a whole. A constant one receives no adjoint.
         auto inserted = iv->getInsertedValueOperand();
-        auto it = TR.intType(size0, inserted, iv, gutils, /*err*/ nullptr);
-        if (it.isFloat() || !it.isKnown() ||
+        if (!gutils->isConstantValue(inserted) &&
             TR.anyFloat(inserted, /*anythingIsFloat*/ false)) {
+          floatingInsertion = true;
+          break;
+        }
+        auto it = TR.intType(size0, inserted, iv, gutils, /*err*/ nullptr);
+        if (it.isFloat() || !it.isKnown()) {
           floatingInsertion = true;
           break;
         }
@@ -2916,7 +2920,7 @@ public:
             }
             if (auto fltType = dt.isFloat()) {
               i += dl.getTypeSizeInBits(fltType) / 8;
-            } else if (dt == BaseType::Pointer) {
+            } else if (nex == BaseType::Pointer) {
               i += dl.getPointerSizeInBits() / 8;
             } else {
               i++;
@@ -3005,7 +3009,7 @@ public:
             }
             if (auto fltType = dt.isFloat()) {
               i += dl.getTypeSizeInBits(fltType) / 8;
-            } else if (dt == BaseType::Pointer) {
+            } else if (nex == BaseType::Pointer) {
               i += dl.getPointerSizeInBits() / 8;
             } else {
               i++;
