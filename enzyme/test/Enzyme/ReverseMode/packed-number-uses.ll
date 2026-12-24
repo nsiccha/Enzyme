@@ -2,8 +2,9 @@
 
 ; An integer that a function returns holds the count and the number of a C
 ; struct { int n; float v; }. An index computed from the count does not make the
-; number an integer, and a masked store of both hands the adjoint of the number
-; back. The program returns how many of the gradients are wrong.
+; number an integer, a masked store of both hands the adjoint of the number back,
+; a selection against zero of which only the count is used keeps the two apart,
+; and a constant one can go into an aggregate. The program returns how many of the gradients are wrong.
 target datalayout = "e-m:e-i64:64-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-linux-gnu"
 
@@ -12,6 +13,8 @@ declare void @llvm.masked.store.v2i32.p0(<2 x i32>, ptr, i32, <2 x i1>)
 
 @x = internal global [3 x float] [float 3.000000e+00, float 5.000000e+00, float 1.000000e+00]
 @dx = internal global [3 x float] zeroinitializer
+@count = internal constant i32 2
+@number = internal constant float 7.000000e+00
 
 ; { x[2] > 0, x[0] * x[0] }
 define internal i64 @pack(ptr %x) noinline {
@@ -54,6 +57,48 @@ entry:
   ret double %r
 }
 
+; x[1] > 1 ? x[1] : 0
+define double @selected(ptr %x) {
+entry:
+  %h = call i64 @pack(ptr %x)
+  %i = getelementptr float, ptr %x, i64 1
+  %v = load float, ptr %i, align 4
+  %c = fcmp ogt float %v, 1.000000e+00
+  %k = select i1 %c, i64 %h, i64 0
+  %t = trunc i64 %k to i32
+  %n = sitofp i32 %t to float
+  %m = fmul float %n, %v
+  %r = fpext float %m to double
+  ret double %r
+}
+
+; 7 * 2 * x[1]
+define double @constant(ptr %x) {
+entry:
+  %i = getelementptr float, ptr %x, i64 1
+  %f = load float, ptr @number, align 4
+  %n = load i32, ptr @count, align 4
+  %b = bitcast float %f to i32
+  %z = zext i32 %b to i64
+  %nz = zext i32 %n to i64
+  %ns = shl i64 %nz, 32
+  %h = or i64 %ns, %z
+  %s0 = insertvalue { i64, ptr } undef, ptr %i, 1
+  %s1 = insertvalue { i64, ptr } %s0, i64 %h, 0
+  %k = extractvalue { i64, ptr } %s1, 0
+  %q = extractvalue { i64, ptr } %s1, 1
+  %v = load float, ptr %q, align 4
+  %t = trunc i64 %k to i32
+  %e = bitcast i32 %t to float
+  %u = lshr i64 %k, 32
+  %w = trunc i64 %u to i32
+  %g = sitofp i32 %w to float
+  %m = fmul float %e, %g
+  %a = fmul float %m, %v
+  %r = fpext float %a to double
+  ret double %r
+}
+
 ; Whether the gradient differs from { %d0, %d1, 0 }. Clears it.
 define internal i32 @wrong(float %d0, float %d1) noinline {
 entry:
@@ -78,6 +123,12 @@ entry:
   %wi = call i32 @wrong(float 0.000000e+00, float 1.000000e+00)
   %m = call double (...) @__enzyme_autodiff(ptr @masked, ptr @x, ptr @dx)
   %wm = call i32 @wrong(float 6.000000e+00, float 0.000000e+00)
-  %r = add i32 %wi, %wm
+  %s = call double (...) @__enzyme_autodiff(ptr @selected, ptr @x, ptr @dx)
+  %ws = call i32 @wrong(float 0.000000e+00, float 1.000000e+00)
+  %k = call double (...) @__enzyme_autodiff(ptr @constant, ptr @x, ptr @dx)
+  %wk = call i32 @wrong(float 0.000000e+00, float 1.400000e+01)
+  %r0 = add i32 %wi, %wm
+  %r1 = add i32 %r0, %ws
+  %r = add i32 %r1, %wk
   ret i32 %r
 }
