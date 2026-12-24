@@ -772,4 +772,15 @@ bool inactiveCallUsesShadowsInReverse(const GradientUtils *gutils,
 
 }; // namespace DifferentialUseAnalysis
 
+//! Whether `T` holds floating-point values and nothing else.
+bool isOnlyFloatingPoint(llvm::Type *T);
+
+//! Whether `T` holds floating-point values, perhaps among others.
+bool holdsFloatingPoint(llvm::Type *T);
+
+//! Adds the indices of each floating-point value in `T` to `parts`. `path`
+//! holds the indices of `T` itself.
+void floatingPointParts(llvm::Type *T, std::vector<unsigned> &path,
+                        llvm::SmallVectorImpl<std::vector<unsigned>> &parts);
+
 #endif

@@ -5904,7 +5904,14 @@ DIFFE_TYPE GradientUtils::getReturnDiffeType(llvm::Value *orig,
         subretType = DIFFE_TYPE::CONSTANT;
       }
     } else {
-      if (!orig->getType()->isFPOrFPVectorTy() && TR.anyPointer(orig)) {
+      // A number of unknown type counts as a pointer, for example in a pair.
+      // The reverse of a function called through a pointer decides by the type
+      // (GetOrCreateShadowFunction).
+      auto CB = dyn_cast<CallBase>(orig);
+      bool isNumbers = orig->getType()->isFPOrFPVectorTy() ||
+                       (CB && !getFunctionFromCall(CB) &&
+                        isOnlyFloatingPoint(orig->getType()));
+      if (!isNumbers && TR.anyPointer(orig)) {
         if (DifferentialUseAnalysis::is_value_needed_in_reverse<
                 QueryType::Shadow>(this, orig, cmode, notForAnalysis)) {
           subretType = DIFFE_TYPE::DUP_ARG;
@@ -6320,19 +6327,9 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
 
   if (mode != DerivativeMode::ForwardMode &&
       mode != DerivativeMode::ForwardModeError &&
-      retType == DIFFE_TYPE::DUP_ARG) {
-    if (auto ST = dyn_cast<StructType>(fn->getReturnType())) {
-      size_t numflt = 0;
-
-      for (unsigned i = 0; i < ST->getNumElements(); ++i) {
-        auto midTy = ST->getElementType(i);
-        if (midTy->isFPOrFPVectorTy())
-          numflt++;
-      }
-      if (numflt == ST->getNumElements())
-        retType = DIFFE_TYPE::OUT_DIFF;
-    }
-  }
+      retType == DIFFE_TYPE::DUP_ARG &&
+      isOnlyFloatingPoint(fn->getReturnType()))
+    retType = DIFFE_TYPE::OUT_DIFF;
 
   std::vector<bool> nowrite_shadows(fn->arg_size(), false);
 

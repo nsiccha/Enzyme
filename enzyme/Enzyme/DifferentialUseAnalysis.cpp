@@ -1497,8 +1497,7 @@ bool DifferentialUseAnalysis::inactiveCallUsesShadowsInReverse(
   return shadowReturnUsed;
 }
 
-// Whether T holds floating-point values and nothing else.
-static bool isOnlyFloatingPoint(Type *T) {
+bool isOnlyFloatingPoint(Type *T) {
   if (T->isFPOrFPVectorTy())
     return true;
   if (auto AT = dyn_cast<ArrayType>(T))
@@ -1513,7 +1512,7 @@ static bool isOnlyFloatingPoint(Type *T) {
   return false;
 }
 
-static bool holdsFloatingPoint(Type *T) {
+bool holdsFloatingPoint(Type *T) {
   if (T->isFPOrFPVectorTy())
     return true;
   // Only follow fields stored by value. A typed pointer can point back
@@ -1524,6 +1523,26 @@ static bool holdsFloatingPoint(Type *T) {
     if (holdsFloatingPoint(E))
       return true;
   return false;
+}
+
+void floatingPointParts(Type *T, std::vector<unsigned> &path,
+                        SmallVectorImpl<std::vector<unsigned>> &parts) {
+  if (T->isFPOrFPVectorTy()) {
+    parts.push_back(path);
+    return;
+  }
+  if (!holdsFloatingPoint(T))
+    return;
+  auto AT = dyn_cast<ArrayType>(T);
+  unsigned count =
+      AT ? AT->getNumElements() : cast<StructType>(T)->getNumElements();
+  for (unsigned i = 0; i < count; i++) {
+    path.push_back(i);
+    floatingPointParts(AT ? AT->getElementType()
+                          : cast<StructType>(T)->getElementType(i),
+                       path, parts);
+    path.pop_back();
+  }
 }
 
 // Whether Enzyme may have a rule for functions of this name, which then takes

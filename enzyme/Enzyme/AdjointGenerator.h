@@ -7029,6 +7029,67 @@ public:
                : found->second.constantOriginFields;
   }
 
+  /// Whether a number in the result of `call` is used and may be active. Each
+  /// number is followed on its own to where it is stored, passed or returned.
+  /// If this function returns it, the callers of this function decide.
+  bool usesActiveNumberOf(llvm::CallInst &call) {
+    using namespace llvm;
+    typedef std::vector<unsigned> Path;
+    SmallVector<Path, 2> numbers;
+    Path start;
+    floatingPointParts(call.getType(), start, numbers);
+    SmallVector<std::pair<Instruction *, Path>, 4> todo;
+    for (auto &number : numbers)
+      todo.emplace_back(&call, number);
+    std::set<std::pair<Instruction *, Path>> seen;
+    while (!todo.empty()) {
+      auto part = todo.pop_back_val();
+      auto cur = part.first;
+      const Path &path = part.second;
+      if (gutils->isConstantValue(cur) || !seen.insert(part).second)
+        continue;
+      for (auto &U : cur->uses()) {
+        auto I = cast<Instruction>(U.getUser());
+        if (auto EVI = dyn_cast<ExtractValueInst>(I)) {
+          if (isWithin(path, EVI->getIndices()))
+            todo.emplace_back(
+                I, Path(path.begin() + EVI->getNumIndices(), path.end()));
+        } else if (auto IVI = dyn_cast<InsertValueInst>(I)) {
+          if (U.getOperandNo() ==
+              InsertValueInst::getInsertedValueOperandIndex()) {
+            Path inserted(IVI->idx_begin(), IVI->idx_end());
+            inserted.insert(inserted.end(), path.begin(), path.end());
+            todo.emplace_back(I, inserted);
+          } else if (!isWithin(path, IVI->getIndices())) {
+            todo.emplace_back(I, path);
+          }
+        } else if (isa<FreezeInst>(I) || isa<PHINode>(I) ||
+                   isa<SelectInst>(I) || isa<UnaryOperator>(I) ||
+                   isa<BinaryOperator>(I) || isa<FPExtInst>(I) ||
+                   isa<FPTruncInst>(I) || isa<ExtractElementInst>(I) ||
+                   isa<InsertElementInst>(I) || isa<ShuffleVectorInst>(I) ||
+                   (isa<IntrinsicInst>(I) && !I->mayReadOrWriteMemory() &&
+                    I->getType()->isFPOrFPVectorTy())) {
+          todo.emplace_back(I, path);
+        } else if (isa<ReturnInst>(I)) {
+          if (retType == DIFFE_TYPE::OUT_DIFF)
+            return true;
+        } else if (!gutils->isConstantInstruction(I) ||
+                   !gutils->isConstantValue(I)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /// Whether the part of an aggregate at `path` lies within the one at `outer`.
+  static bool isWithin(llvm::ArrayRef<unsigned> path,
+                       llvm::ArrayRef<unsigned> outer) {
+    return outer.size() <= path.size() &&
+           path.take_front(outer.size()) == outer;
+  }
+
   void recursivelyHandleSubfunction(llvm::CallInst &call,
                                     llvm::Function *called,
                                     uint8_t subsequent_calls_may_write,
@@ -8292,6 +8353,7 @@ public:
 
     Value *newcalled = nullptr;
     FunctionType *FT = nullptr;
+    bool passAdjoint = subretType == DIFFE_TYPE::OUT_DIFF;
 
     DerivativeMode subMode = (replaceFunction || !modifyPrimal)
                                  ? DerivativeMode::ReverseModeCombined
@@ -8362,8 +8424,21 @@ public:
 
       auto ft = call.getFunctionType();
 
-      auto res =
-          getDefaultFunctionTypeForGradient(ft, /*subretType*/ subretType);
+      // The reverse of the function is made without its callers
+      // (GetOrCreateShadowFunction). It takes the adjoint of a result that
+      // holds only numbers, also from a call whose result is not active, and
+      // of no other result.
+      passAdjoint = isOnlyFloatingPoint(call.getType());
+      if (!passAdjoint && usesActiveNumberOf(call)) {
+        std::string s;
+        llvm::raw_string_ostream ss(s);
+        ss << "No derivative available for the result of an indirect call, "
+              "which holds more than floating-point numbers: "
+           << call;
+        EmitNoDerivativeError(ss.str(), call, gutils, Builder2);
+      }
+      auto res = getDefaultFunctionTypeForGradient(
+          ft, passAdjoint ? DIFFE_TYPE::OUT_DIFF : DIFFE_TYPE::CONSTANT);
       // TODO Note there is empty tape added here, replace with generic
       res.first.push_back(getInt8PtrTy(newcalled->getContext()));
       FT = FunctionType::get(
@@ -8375,8 +8450,11 @@ public:
           fptype, Builder2.CreateConstGEP1_64(fptype, newcalled, 1));
     }
 
-    if (subretType == DIFFE_TYPE::OUT_DIFF) {
-      args.push_back(diffe(&call, Builder2));
+    if (passAdjoint) {
+      args.push_back(
+          subretType == DIFFE_TYPE::OUT_DIFF
+              ? diffe(&call, Builder2)
+              : Constant::getNullValue(gutils->getShadowType(call.getType())));
     }
 
     if (tape) {
