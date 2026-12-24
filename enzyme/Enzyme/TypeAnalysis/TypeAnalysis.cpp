@@ -4776,28 +4776,83 @@ enum class ByteTypes {
   Differ,
 };
 
+/// How many bytes a value of type CT has, 1 if any number of them has it
+static int bytesOfType(const DataLayout &dl, ConcreteType CT) {
+  if (auto FT = CT.isFloat())
+    return (dl.getTypeSizeInBits(FT) + 7) / 8;
+  return CT == BaseType::Pointer ? dl.getPointerSize() : 1;
+}
+
+/// Whether a byte belongs to an integer, or is zero
+static bool isIntegerByte(ConcreteType CT) {
+  return CT == BaseType::Integer || CT == BaseType::Anything;
+}
+
+/// A byte that is zero counts as part of the integer beside it.
 static ByteTypes compareBytes(const DataLayout &dl, Type *T,
                               const TypeTree &TT) {
   if (!T || !T->isIntegerTy() || TT[{-1}].isKnown())
     return ByteTypes::Same;
-  ConcreteType first = TT[{0}];
-  if (!first.isKnown())
+  ConcreteType seen = TT[{0}];
+  if (!seen.isKnown())
     return ByteTypes::Same;
   int size = (dl.getTypeSizeInBits(T) + 7) / 8;
-  int step = 1;
-  if (auto FT = first.isFloat())
-    step = (dl.getTypeSizeInBits(FT) + 7) / 8;
-  else if (first == BaseType::Pointer)
-    step = dl.getPointerSize();
   auto result = ByteTypes::Same;
-  for (int i = step; i < size; i += step) {
+  for (int i = bytesOfType(dl, seen); i < size;) {
     ConcreteType CT = TT[{i}];
-    if (!CT.isKnown())
+    i += bytesOfType(dl, CT);
+    if (!CT.isKnown()) {
       result = ByteTypes::Unknown;
-    else if (CT != first)
-      return ByteTypes::Differ;
+    } else if (CT != seen) {
+      if (!isIntegerByte(CT) || !isIntegerByte(seen))
+        return ByteTypes::Differ;
+      seen = BaseType::Integer;
+    }
   }
   return result;
+}
+
+/// Where a byte of the result of an operator comes from: an operand, or one of
+/// these, and its place there
+using ByteSource = std::pair<int, int>;
+/// The byte is zero by construction, which is Anything.
+constexpr int ZeroByte = -1;
+/// The byte is computed from those at its place in both operands.
+constexpr int ComputedByte = -2;
+
+/// The type of an integer with the bytes `from`. Sets keepsFloat if a float
+/// arrives there as a whole.
+static TypeTree typeOfBytes(const DataLayout &dl, ArrayRef<ByteSource> from,
+                            const TypeTree &LHS, const TypeTree &RHS,
+                            bool &keepsFloat) {
+  int size = from.size();
+  TypeTree Result;
+  for (int b = 0; b < size;) {
+    auto [arg, at] = from[b];
+    ConcreteType CT = BaseType::Unknown;
+    if (arg == ZeroByte)
+      CT = BaseType::Anything;
+    else if (arg != ComputedByte)
+      CT = (arg == 0 ? LHS : RHS)[{at}];
+    else if (isIntegerByte(LHS[{at}]) && isIntegerByte(RHS[{at}]))
+      CT = BaseType::Integer;
+    int whole = bytesOfType(dl, CT);
+    // Part of a float or a pointer is neither.
+    bool complete = at % whole == 0 && b + whole <= size;
+    for (int i = 1; complete && i < whole; i++)
+      complete = from[b + i] == ByteSource(arg, at + i);
+    if (!complete) {
+      b++;
+      continue;
+    }
+    if (CT.isKnown())
+      Result.insert({b}, CT);
+    if (CT.isFloat())
+      keepsFloat = true;
+    b += whole;
+  }
+  Result.CanonicalizeInPlace(size, dl);
+  return Result;
 }
 
 /// The type of an integer whose bytes an or or a shift by a constant only moves
@@ -4815,8 +4870,7 @@ static TypeTree packedBytes(const DataLayout &dl, Type *T,
   if (width % 8 != 0 || width > 128)
     return TypeTree();
   int size = width / 8;
-  // For each byte, the operand it comes from, -1 for none, and its place there.
-  SmallVector<std::pair<int, int>, 16> from(size, {-1, 0});
+  SmallVector<ByteSource, 16> from(size, {ZeroByte, 0});
   // An or keeps its former type unless it puts a float beside something else.
   bool moves = false;
   switch (Opcode) {
@@ -4829,7 +4883,7 @@ static TypeTree packedBytes(const DataLayout &dl, Type *T,
         if (zero.extractBits(8, 8 * b).isAllOnes())
           continue;
         // The byte holds bits of both operands.
-        if (from[b].first != -1)
+        if (from[b].first != ZeroByte)
           return TypeTree();
         from[b] = {i, b};
       }
@@ -4855,34 +4909,69 @@ static TypeTree packedBytes(const DataLayout &dl, Type *T,
     return TypeTree();
   }
 
-  TypeTree Result;
-  for (int b = 0; b < size;) {
-    auto [arg, at] = from[b];
-    ConcreteType CT = arg == -1 ? ConcreteType(BaseType::Anything)
-                                : (arg == 0 ? LHS : RHS)[{at}];
-    int whole = 1;
-    if (auto FT = CT.isFloat())
-      whole = dl.getTypeSizeInBits(FT) / 8;
-    else if (CT == BaseType::Pointer)
-      whole = dl.getPointerSize();
-    // Part of a float or a pointer is neither.
-    bool complete = at % whole == 0 && b + whole <= size;
-    for (int i = 1; complete && i < whole; i++)
-      complete = from[b + i] == std::make_pair(arg, at + i);
-    if (!complete) {
-      b++;
-      continue;
-    }
-    if (CT.isKnown())
-      Result.insert({b}, CT);
-    if (CT.isFloat())
-      moves = true;
-    b += whole;
-  }
-  if (!moves)
+  TypeTree Result = typeOfBytes(dl, from, LHS, RHS, moves);
+  return moves ? Result : TypeTree();
+}
+
+/// The type of the result where an operand is an integer that holds several
+/// values, of which the type of its first byte says nothing. An and, or or xor
+/// changes each byte by itself, and leaves one alone for some constants, as
+/// where a flag beside a float is changed. What a shift by a constant leaves of
+/// an integer is one. Anything else mixes the values up and has no type.
+static TypeTree mixedBytes(const DataLayout &dl, Type *T,
+                           Instruction::BinaryOps Opcode, Value *Args[2],
+                           const TypeTree &LHS, const TypeTree &RHS) {
+  unsigned width = T->getIntegerBitWidth();
+  if (width % 8 != 0 || width > 128 || dl.isBigEndian())
     return TypeTree();
-  Result.CanonicalizeInPlace(size, dl);
-  return Result;
+  int size = width / 8;
+  bool keepsFloat = false;
+  switch (Opcode) {
+  case BinaryOperator::And:
+  case BinaryOperator::Or:
+  case BinaryOperator::Xor: {
+    SmallVector<ByteSource, 16> from;
+    for (int b = 0; b < size; b++)
+      from.push_back({ComputedByte, b});
+    for (int i = 0; i < 2; i++) {
+      if (!Args[i])
+        continue;
+      APInt zero = structurallyZeroBits(Args[i]);
+      auto CI = dyn_cast<ConstantInt>(Args[i]);
+      for (int b = 0; b < size; b++) {
+        bool zeros = zero.extractBits(8, 8 * b).isAllOnes();
+        bool ones = CI && CI->getValue().extractBits(8, 8 * b).isAllOnes();
+        if (Opcode == BinaryOperator::And
+                ? zeros
+                : Opcode == BinaryOperator::Or && ones)
+          from[b] = {ZeroByte, 0};
+        else if ((Opcode == BinaryOperator::And ? ones : zeros) &&
+                 from[b].first == ComputedByte)
+          from[b] = {1 - i, b};
+      }
+    }
+    TypeTree Result = typeOfBytes(dl, from, LHS, RHS, keepsFloat);
+    for (int b = 0; b < size; b++)
+      if (!isIntegerByte(Result[{b}]))
+        return Result;
+    return TypeTree(BaseType::Integer).Only(-1, nullptr);
+  }
+  case BinaryOperator::Shl:
+  case BinaryOperator::LShr:
+  case BinaryOperator::AShr: {
+    auto CI = dyn_cast_or_null<ConstantInt>(Args[1]);
+    if (!CI || !CI->getValue().ult(width))
+      return TypeTree();
+    int by = CI->getZExtValue() / 8;
+    bool up = Opcode == BinaryOperator::Shl;
+    for (int b = up ? 0 : by; b < (up ? size - by : size); b++)
+      if (!isIntegerByte(LHS[{b}]))
+        return TypeTree();
+    return TypeTree(BaseType::Integer).Only(-1, nullptr);
+  }
+  default:
+    return TypeTree();
+  }
 }
 
 /// How many addresses the integer S adds up: 1 for a pointer cast to an
@@ -5255,6 +5344,25 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
         Ret = Packed;
         return;
       }
+      bool takesLHS = takesFirst(LHS), takesRHS = takesFirst(RHS);
+      if (!takesLHS || !takesRHS) {
+        TypeTree Mixed = mixedBytes(dl, T, Opcode, Args, LHS, RHS);
+        // The result has a type as a whole from before the types of all bytes
+        // of the operand were known: the query starts again byte by byte. A
+        // small result, as of `x & 1`, is an integer whatever x holds.
+        ConcreteType former = isa<BinaryOperator>(origin)
+                                  ? getAnalysis(origin)[{-1}]
+                                  : ConcreteType(BaseType::Unknown);
+        if (!interprocedural.byByte && former.isKnown() &&
+            former != BaseType::Anything && Mixed[{-1}] != former &&
+            !hasSmallIntegerRange(origin, SE)) {
+          interprocedural.tookPart = true;
+          updateAnalysis(origin, takesLHS ? RHS : LHS, origin);
+          return;
+        }
+        Ret = Mixed;
+        return;
+      }
       TypeTree Result = AnalysisLHS;
       bool Legal = true;
       Result.binopIn(Legal, AnalysisRHS, Opcode);
@@ -5510,19 +5618,6 @@ void TypeAnalyzer::visitBinaryOperator(BinaryOperator &I) {
   TypeTree LHS = getAnalysis(I.getOperand(0));
   TypeTree RHS = getAnalysis(I.getOperand(1));
   auto &DL = I.getParent()->getParent()->getParent()->getDataLayout();
-  // A sum has the type of the first byte of an operand from before that of its
-  // other bytes was known, which differs.
-  if ((direction & DOWN) && !interprocedural.byByte &&
-      (I.getOpcode() == BinaryOperator::Add ||
-       I.getOpcode() == BinaryOperator::Sub) &&
-      Ret[{-1}].isKnown() && Ret[{-1}] != BaseType::Anything) {
-    for (const TypeTree &Op : {LHS, RHS})
-      if (compareBytes(DL, I.getType(), Op) == ByteTypes::Differ) {
-        interprocedural.tookPart = true;
-        updateAnalysis(&I, Op, &I);
-        return;
-      }
-  }
   bool smallInt = false;
   if ((direction & DOWN) && I.getType()->isIntegerTy()) {
     auto cur = Ret[{-1}];
