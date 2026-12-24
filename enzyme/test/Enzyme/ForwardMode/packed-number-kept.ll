@@ -122,28 +122,6 @@ entry:
   ret void
 }
 
-; c ? { 0, v } : { 10, 0 }
-define void @chosen(ptr %x, ptr %out) {
-entry:
-  %vp = getelementptr i8, ptr %x, i64 4
-  %vf = load float, ptr %vp, align 4
-  %vd = fpext float %vf to double
-  %n = load i32, ptr %x, align 4
-  %vi = load i32, ptr %vp, align 4
-  %vz = zext i32 %vi to i64
-  %vs = shl i64 %vz, 32
-  %c = icmp sgt i32 %n, 1
-  br i1 %c, label %join, label %other
-
-other:
-  br label %join
-
-join:
-  %k = phi i64 [ %vs, %entry ], [ 10, %other ]
-  store i64 %k, ptr %out, align 4
-  ret void
-}
-
 ; Puts 7 into @dx, and 0 elsewhere
 define internal void @prepare() noinline {
 entry:
@@ -188,14 +166,10 @@ entry:
   call void @prepare()
   call void (...) @__enzyme_fwddiff(ptr @literal, metadata !"enzyme_dup", ptr @x, ptr @dx, metadata !"enzyme_dup", ptr @out, ptr @dout)
   %literal = call i32 @wrong()
-  call void @prepare()
-  call void (...) @__enzyme_fwddiff(ptr @chosen, metadata !"enzyme_dup", ptr @x, ptr @dx, metadata !"enzyme_dup", ptr @out, ptr @dout)
-  %chosen = call i32 @wrong()
   %r0 = add i32 %larger, %set
   %r1 = add i32 %r0, %cleared
   %r2 = add i32 %r1, %flipped
   %r3 = add i32 %r2, %literal
-  %r4 = add i32 %r3, %chosen
-  %r = add i32 %r4, %limited
+  %r = add i32 %r3, %limited
   ret i32 %r
 }

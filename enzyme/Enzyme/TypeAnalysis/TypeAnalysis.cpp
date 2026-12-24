@@ -4927,34 +4927,15 @@ static TypeTree typeOfBytes(const DataLayout &dl, ArrayRef<ByteSource> from,
   return Result;
 }
 
-/// Whether a shift by a constant moves an integer that counts as a float as a
-/// whole by the size of that float. The integer may hold one beside zeros, as
-/// where a { int, float } is made of a float.
-static bool shiftsWholeFloat(const DataLayout &dl, Type *T,
-                             Instruction::BinaryOps Opcode, Value *Args[2],
-                             const TypeTree &LHS) {
-  Type *FT = LHS[{-1}].isFloat();
-  auto CI = dyn_cast_or_null<ConstantInt>(Args[1]);
-  if (!FT || !CI || !T || !T->isIntegerTy() ||
-      (Opcode != BinaryOperator::Shl && Opcode != BinaryOperator::LShr))
-    return false;
-  unsigned size = dl.getTypeSizeInBits(FT);
-  return size < T->getIntegerBitWidth() &&
-         CI->getValue().ult(T->getIntegerBitWidth()) && !CI->isZero() &&
-         CI->getValue().urem(size) == 0;
-}
-
 /// The type of an integer whose bytes an or or a shift by a constant only moves
 /// around, as where a { float, int } is packed into an i64 with zext, shl and
 /// or, and its int taken out again with lshr. The parts differ in type, so each
 /// byte has the type that it has in the operand it comes from. A byte that is
 /// zero by construction is Anything. Empty if the operator does more than that,
-/// or if the types of the whole operands already say what the result is, which
-/// byByte does not take from a float (shiftsWholeFloat).
+/// or if the types of the whole operands already say what the result is.
 static TypeTree packedBytes(const DataLayout &dl, Type *T,
                             Instruction::BinaryOps Opcode, Value *Args[2],
-                            const TypeTree &LHS, const TypeTree &RHS,
-                            bool byByte) {
+                            const TypeTree &LHS, const TypeTree &RHS) {
   if (!T || !T->isIntegerTy() || dl.isBigEndian())
     return TypeTree();
   unsigned width = T->getIntegerBitWidth();
@@ -4985,8 +4966,7 @@ static TypeTree packedBytes(const DataLayout &dl, Type *T,
   case BinaryOperator::Shl: {
     auto CI = dyn_cast_or_null<ConstantInt>(Args[1]);
     if (!CI || !CI->getValue().ult(width) || CI->getValue().urem(8) != 0 ||
-        (LHS[{-1}].isKnown() &&
-         !(byByte && shiftsWholeFloat(dl, T, Opcode, Args, LHS))))
+        LHS[{-1}].isKnown())
       return TypeTree();
     int by = CI->getZExtValue() / 8;
     if (Opcode == BinaryOperator::Shl)
@@ -5616,11 +5596,8 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
           AnalysisLHS[{}] == BaseType::Integer &&
           compareBytes(dl, T, LHS) == ByteTypes::Unknown &&
           takesFirst(dl, T, LHS);
-      if (shiftsWholeFloat(dl, T, Opcode, Args, LHS))
-        interprocedural.tookPart = true;
-      TypeTree Packed = shiftsPart ? TypeTree()
-                                   : packedBytes(dl, T, Opcode, Args, LHS, RHS,
-                                                 interprocedural.byByte);
+      TypeTree Packed =
+          shiftsPart ? TypeTree() : packedBytes(dl, T, Opcode, Args, LHS, RHS);
       if (Packed.isKnown()) {
         Ret = Packed;
         return;
