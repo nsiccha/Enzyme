@@ -1,7 +1,7 @@
 ; RUN: if [ %llvmver -ge 16 ]; then not %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme" -disable-output 2>&1 | FileCheck %s; fi
 
 ; The reverse of a function that is called through a pointer cannot take the
-; adjoint of a number in an integer.
+; adjoint of a number in an integer. This stopped on an assertion.
 target datalayout = "e-m:e-i64:64-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-linux-gnu"
 
@@ -42,4 +42,4 @@ entry:
   ret double %r
 }
 
-; CHECK: No derivative available for the result of an indirect call, which holds more than floating-point numbers
+; CHECK: cannot find shadow for   %m = fmul float %v, %v

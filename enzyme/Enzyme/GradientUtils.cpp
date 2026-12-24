@@ -8075,10 +8075,10 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
       }
     }
 
-    if (!arg->getType()->isIntOrIntVectorTy()) {
-      llvm::errs() << *oval << "\n";
-    }
-    assert(arg->getType()->isIntOrIntVectorTy());
+    // A number whose bits are part of an integer that may hold a pointer. There
+    // is no shadow for it, and its derivative would be lost.
+    if (!arg->getType()->isIntOrIntVectorTy())
+      goto end;
     IRBuilder<> bb(getNewFromOriginal(arg));
     Value *val0 = nullptr;
     Value *val1 = nullptr;
