@@ -88,15 +88,27 @@ entry:
   ret double %r
 }
 
-; x[0] * x[0]
+; int(x[2]) * x[0] * x[0]
 define double @expected(ptr %x) {
 entry:
-  %h = call i64 @pack(ptr %x)
+  %i = getelementptr float, ptr %x, i64 2
+  %w = load float, ptr %i, align 4
+  %c = fptosi float %w to i32
+  %v = load float, ptr %x, align 4
+  %m = fmul float %v, %v
+  %b = bitcast float %m to i32
+  %z = zext i32 %b to i64
+  %s = shl nuw i64 %z, 32
+  %n = zext i32 %c to i64
+  %h = or i64 %s, %n
   %k = call i64 @llvm.expect.i64(i64 %h, i64 0)
   %u = lshr i64 %k, 32
   %t = trunc i64 %u to i32
-  %v = bitcast i32 %t to float
-  %r = fpext float %v to double
+  %f = bitcast i32 %t to float
+  %l = trunc i64 %k to i32
+  %e = sitofp i32 %l to float
+  %a = fmul float %f, %e
+  %r = fpext float %a to double
   ret double %r
 }
 
