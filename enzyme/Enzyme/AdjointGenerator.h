@@ -2341,8 +2341,11 @@ public:
         auto &DL = gutils->oldFunc->getParent()->getDataLayout();
         const TypeTree TT = TR.query(arm), result = TR.query(&SI);
         // One type for the whole arm goes for all of the result, which may only
-        // say so for its first bytes.
-        if (TT[{-1}].isKnown() && result[{0}].isKnown())
+        // say so for the bytes of one number.
+        bool typed = false;
+        for (unsigned b = 0; b < size; ++b)
+          typed |= result[{(int)b}].isFloat() != nullptr;
+        if (typed && TT[{-1}].isKnown())
           continue;
         for (unsigned b = 0, next; b < size; b = next) {
           Type *number = TT[{(int)b}].isFloat();
