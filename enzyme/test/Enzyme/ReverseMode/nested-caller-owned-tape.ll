@@ -17,6 +17,12 @@
 ; CHECK-LABEL: define internal {{.*}}@augmented_step(
 ; CHECK-SAME: {{.*}}, ptr %[[ARENA:[0-9a-zA-Z.]+]])
 ; CHECK: call {{.*}}@augmented_sumsq_clear({{.*}}, ptr %[[ARENA]])
+; The reverse of the intermediary makes no augmented call, so it has no arena
+; of its own to set up and release.
+; CHECK-LABEL: define internal {{.*}}@diffestep(
+; CHECK-NOT: caller{{.}}tape
+; CHECK-NOT: call void @__enzyme_caller_tape_release(
+; CHECK: ret void
 ; CHECK-LABEL: define internal {{.*}}@diffesumsq_clear(
 ; CHECK-NOT: call void @free(
 ; CHECK: }
@@ -79,14 +85,19 @@ define void @gradient(ptr %x, ptr %dx, i64 %n, i64 %calls) {
   ret void
 }
 
-; Reuse the same intermediates outside a loop, where their adjoints own and
-; free their caches. The two layouts coexist in the same module.
+; Reuse the same intermediates in a split derivative, whose tape outlives the
+; augmented call, so their adjoints own and free their caches. The two layouts
+; coexist in the same module.
+declare { ptr, double } @__enzyme_augmentfwd(...)
+declare void @__enzyme_reverse(...)
 define double @single(ptr %x) noinline {
   %v = call double @step(ptr %x, i64 2)
   ret double %v
 }
 define void @ordinary(ptr %x, ptr %dx) {
-  call void (...) @__enzyme_autodiff(ptr @single, metadata !"enzyme_dup", ptr %x, ptr %dx)
+  %fwd = call { ptr, double } (...) @__enzyme_augmentfwd(ptr @single, metadata !"enzyme_dup", ptr %x, ptr %dx)
+  %tape = extractvalue { ptr, double } %fwd, 0
+  call void (...) @__enzyme_reverse(ptr @single, metadata !"enzyme_dup", ptr %x, ptr %dx, double 1.0, ptr %tape)
   ret void
 }
 

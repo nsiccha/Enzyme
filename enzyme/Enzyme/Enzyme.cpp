@@ -3510,6 +3510,7 @@ AnalysisKey EnzymeNewPM::Key;
 #include "JLInstSimplify.h"
 #include "PreserveNVVM.h"
 #include "SimpleGVN.h"
+#include "SlotPromotion.h"
 #include "TypeAnalysis/TypeAnalysisPrinter.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Transforms/AggressiveInstCombine/AggressiveInstCombine.h"
@@ -4099,6 +4100,10 @@ extern "C" void registerEnzymeAndPassPipeline(llvm::PassBuilder &PB,
         }
         if (Name == "simple-gvn") {
           FPM.addPass(SimpleGVNNewPM());
+          return true;
+        }
+        if (Name == "enzyme-promote-slots") {
+          FPM.addPass(SlotPromotionNewPM());
           return true;
         }
         return false;

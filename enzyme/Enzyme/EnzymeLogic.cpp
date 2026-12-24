@@ -1910,25 +1910,43 @@ struct CacheAnalysis {
     for (auto alloc : allocs)
       if (!ownedStorageNewToCall(alloc, callsite))
         return false;
+    return !freshFieldWrittenBefore(ld, allocs, mergedWithEmpty);
+  }
+
+  // freshFieldWrittenBefore answers per load.
+  DenseMap<LoadInst *, bool> freshFieldWrites;
+
+  // Whether the pointer field that ld reads, of one of the new allocations
+  // allocs, may be written between the allocation and ld. allocs are the
+  // allocations getFreshPointerAllocations finds for ld or, if
+  // mergedWithEmpty, those getEmptyMergedMemoryAllocations does, so the answer
+  // depends on ld alone. Each answer scans the function, and every call before
+  // a write through ld asks for it.
+  bool freshFieldWrittenBefore(LoadInst *ld, ArrayRef<CallInst *> allocs,
+                               bool mergedWithEmpty) {
+    auto found = freshFieldWrites.find(ld);
+    if (found != freshFieldWrites.end())
+      return found->second;
     int64_t offset = 0;
     getPointerFieldOwner(ld->getPointerOperand(), offset,
                          oldFunc->getParent()->getDataLayout());
-    if (mergedWithEmpty) {
-      for (auto alloc : allocs)
-        if (isMergedFieldWrittenBefore(alloc, offset, ld))
-          return false;
-      return true;
+    bool written = false;
+    for (auto alloc : allocs) {
+      if (mergedWithEmpty)
+        written = isMergedFieldWrittenBefore(alloc, offset, ld);
+      else
+        // The cache is keyed by the load alone, which holds only while the
+        // load has a single base allocation.
+        written = isAllocWrittenBeforeLoad(
+                      OrigLI, AA, TLI, alloc, ld,
+                      allocs.size() == 1 ? &allocWrittenBeforeLoad : nullptr) &&
+                  isFreshPointerFieldWrittenBefore(OrigLI, AA, alloc, offset,
+                                                   ld, writesOnlyItsOwnMemory);
+      if (written)
+        break;
     }
-    for (auto alloc : allocs)
-      // The cache is keyed by the load alone, which holds only while the
-      // load has a single base allocation.
-      if (isAllocWrittenBeforeLoad(OrigLI, AA, TLI, alloc, ld,
-                                   allocs.size() == 1 ? &allocWrittenBeforeLoad
-                                                      : nullptr) &&
-          isFreshPointerFieldWrittenBefore(OrigLI, AA, alloc, offset, ld,
-                                           writesOnlyItsOwnMemory))
-        return false;
-    return true;
+    freshFieldWrites[ld] = written;
+    return written;
   }
 
   // Whether call writes only memory created during it and stack slots, so no
@@ -2856,6 +2874,59 @@ struct CacheAnalysis {
     return can_modref_map;
   }
 
+  // The calls of each block and its other instructions that may write memory,
+  // in program order.
+  DenseMap<BasicBlock *, SmallVector<Instruction *, 0>> callsAndWrites;
+  // The blocks allFollowersOf visits after the end of followedBlock, in order.
+  BasicBlock *followedBlock = nullptr;
+  SmallVector<BasicBlock *, 0> followingBlocks;
+
+  // Calls f on what allFollowersOf(callsite, f) does and in the same order,
+  // except on instructions that are not calls and cannot write memory. Every
+  // call of a function asks for what follows it, so the blocks are only
+  // searched for calls and writes once.
+  void allCallsAndWritesAfter(CallInst *callsite,
+                              function_ref<bool(Instruction *)> f) {
+    if (callsAndWrites.empty())
+      for (auto &BB : *oldFunc) {
+        auto &found = callsAndWrites[&BB];
+        for (auto &I : BB)
+          if (isa<CallBase>(I) || I.mayWriteToMemory())
+            found.push_back(&I);
+      }
+
+    auto start = callsite->getParent();
+    if (followedBlock != start) {
+      followedBlock = start;
+      followingBlocks.clear();
+      SmallPtrSet<BasicBlock *, 16> seen;
+      auto follow = [&](BasicBlock *BB) {
+        for (auto suc : successors(BB))
+          if (seen.insert(suc).second)
+            followingBlocks.push_back(suc);
+      };
+      follow(start);
+      for (size_t i = 0; i < followingBlocks.size(); i++)
+        follow(followingBlocks[i]);
+    }
+
+    ArrayRef<Instruction *> own = callsAndWrites.find(start)->second;
+    size_t next = llvm::find(own, callsite) - own.begin() + 1;
+    for (auto I : own.drop_front(next))
+      if (f(I))
+        return;
+    for (auto BB : followingBlocks) {
+      // A cycle back to the call ends at the call.
+      ArrayRef<Instruction *> found =
+          BB == start
+              ? own.take_front(next)
+              : ArrayRef<Instruction *>(callsAndWrites.find(BB)->second);
+      for (auto I : found)
+        if (f(I))
+          return;
+    }
+  }
+
   CallOverwriteInfo
   compute_overwritten_args_for_one_callsite(CallInst *callsite_op) {
     auto Fn = getFunctionFromCall(callsite_op);
@@ -3006,7 +3077,7 @@ struct CacheAnalysis {
     // Second, we check for memory modifications that can occur in the
     // continuation of the
     //   callee inside the parent function.
-    allFollowersOf(callsite_op, [&](Instruction *inst2) {
+    allCallsAndWritesAfter(callsite_op, [&](Instruction *inst2) {
       if (auto II = dyn_cast<IntrinsicInst>(inst2)) {
         if (II->getIntrinsicID() == Intrinsic::assume)
           return false;

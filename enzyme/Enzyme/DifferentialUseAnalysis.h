@@ -683,12 +683,6 @@ using Graph = std::map<Node, std::set<Node>>;
 
 void dump(std::map<Node, std::set<Node>> &G);
 
-/* Returns true if there is a path from source 's' to sink 't' in
- residual graph. Also fills parent[] to store the path */
-void bfs(const std::map<Node, std::set<Node>> &G,
-         const llvm::SetVector<llvm::Value *> &Recompute,
-         std::map<Node, Node> &parent);
-
 // Return 1 if next is better
 // 0 if equal
 // -1 if prev is better, or unknown

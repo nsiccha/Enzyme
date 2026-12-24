@@ -554,6 +554,10 @@ void EnzymeAttributeKnownFunctions(LLVMValueRef FC);
 uint8_t EnzymeLowerSparsification(LLVMValueRef F, uint8_t replaceAll);
 void EnzymeReplaceFunctionImplementation(LLVMModuleRef M);
 void EnzymeDetectReadonlyOrThrow(LLVMModuleRef M);
+/// Promote the stack slots of the function F that are stored to more than once
+/// and used in more than one block, at a cost per slot of the blocks in which
+/// the slot is live. Returns the number of slots promoted. See SlotPromotion.h.
+unsigned EnzymePromoteStackSlots(LLVMValueRef F);
 void RunAttributorOnModule(LLVMModuleRef M0);
 void EnzymeAddAttributorLegacyPass(LLVMPassManagerRef PM);
 void AddPreserveNVVMPass(LLVMPassManagerRef PM, uint8_t Begin);

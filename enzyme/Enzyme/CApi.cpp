@@ -38,6 +38,7 @@
 #include "EnzymeLogic.h"
 #include "GradientUtils.h"
 #include "LibraryFuncs.h"
+#include "SlotPromotion.h"
 #if LLVM_VERSION_MAJOR >= 16
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #else
@@ -1301,6 +1302,10 @@ void EnzymeReplaceFunctionImplementation(LLVMModuleRef M) {
 
 void EnzymeDetectReadonlyOrThrow(LLVMModuleRef M) {
   DetectReadonlyOrThrow(*unwrap(M));
+}
+
+unsigned EnzymePromoteStackSlots(LLVMValueRef F) {
+  return promoteStackSlots(*cast<Function>(unwrap(F)));
 }
 
 void EnzymeDumpModuleRef(LLVMModuleRef M) {
