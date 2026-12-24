@@ -2214,6 +2214,9 @@ public:
           if (TR.query(orig_op0)[{-1}] == BaseType::Integer &&
               TR.query(&I)[{-1}] == BaseType::Integer)
             return;
+          if ((isa<TruncInst>(I) || isa<ZExtInst>(I)) &&
+              holdsNoNumber(orig_op0))
+            return;
           if (looseTypeAnalysis) {
             if (auto ET = I.getSrcTy()->getScalarType())
               if (ET->isIntOrIntVectorTy()) {
@@ -3283,11 +3286,33 @@ public:
     }
   }
 
+  /// Whether no byte of the integer `val` is part of a number, so that it has
+  /// no derivative: each is Integer, or Anything, as a struct's padding bytes
+  /// are.
+  bool holdsNoNumber(llvm::Value *val) {
+    if (!val->getType()->isIntegerTy())
+      return false;
+    auto &dl = gutils->oldFunc->getParent()->getDataLayout();
+    int size = (dl.getTypeSizeInBits(val->getType()) + 7) / 8;
+    const TypeTree type = TR.query(val);
+    for (int i = 0; i < size; i++) {
+      auto CT = type[{i}];
+      if (CT != BaseType::Integer && CT != BaseType::Anything)
+        return false;
+    }
+    return true;
+  }
+
   void createBinaryOperatorAdjoint(llvm::BinaryOperator &BO) {
     if (gutils->isConstantInstruction(&BO)) {
       return;
     }
     using namespace llvm;
+
+    // What was taken out of a number and an integer packed together, or is yet
+    // to be put into such a value.
+    if (holdsNoNumber(&BO))
+      return;
 
     IRBuilder<> Builder2(&BO);
     getReverseBuilder(Builder2);
@@ -3466,29 +3491,29 @@ public:
       // (zext + shl + or): each operand receives its own bit field.
       if (isStructurallyDisjointOr(orig_op0, orig_op1)) {
         size_t size = (dl.getTypeSizeInBits(BO.getType()) + 7) / 8;
-        Type *flt = TR.addingType(size, &BO);
-        if (!flt) {
-          flt = TR.addingType(size, orig_op0);
-          if (!flt)
-            flt = TR.addingType(size, orig_op1);
-        }
+        // The two may hold numbers of different types.
+        Type *flts[2] = {TR.addingType(size, orig_op0),
+                         TR.addingType(size, orig_op1)};
+        Type *flt = flts[0] ? flts[0] : flts[1];
+        if (!flt)
+          flt = TR.addingType(size, &BO);
         if (flt) {
+          setDiffe(&BO,
+                   Constant::getNullValue(gutils->getShadowType(BO.getType())),
+                   Builder2);
           for (int i = 0; i < 2; ++i) {
-            if (gutils->isConstantValue(BO.getOperand(i)))
+            Value *op = BO.getOperand(i);
+            if (gutils->isConstantValue(op) || holdsNoNumber(op))
               continue;
-            auto keep = ConstantInt::get(
-                BO.getType(), ~structurallyZeroBits(BO.getOperand(i)));
+            auto keep =
+                ConstantInt::get(BO.getType(), ~structurallyZeroBits(op));
             auto rule = [&](Value *idiff) {
               return Builder2.CreateAnd(idiff, keep);
             };
             Value *d = applyChainRule(BO.getType(), Builder2, rule, idiff);
-            if (i == 0)
-              dif0 = d;
-            else
-              dif1 = d;
+            addToDiffe(op, d, Builder2, flts[i] ? flts[i] : flt);
           }
-          addingType = flt;
-          goto done;
+          return;
         }
       }
 

@@ -4741,6 +4741,91 @@ static Type *packedFloatLanes(const DataLayout &dl, Type *T,
   }
 }
 
+/// The type of an integer whose bytes an or or a shift by a constant only moves
+/// around, as where a { float, int } is packed into an i64 with zext, shl and
+/// or, and its int taken out again with lshr. The parts differ in type, so each
+/// byte has the type that it has in the operand it comes from. A byte that is
+/// zero by construction is Anything. Empty if the operator does more than that,
+/// or if the types of the whole operands already say what the result is.
+static TypeTree packedBytes(const DataLayout &dl, Type *T,
+                            Instruction::BinaryOps Opcode, Value *Args[2],
+                            const TypeTree &LHS, const TypeTree &RHS) {
+  if (!T || !T->isIntegerTy() || dl.isBigEndian())
+    return TypeTree();
+  unsigned width = T->getIntegerBitWidth();
+  if (width % 8 != 0 || width > 128)
+    return TypeTree();
+  int size = width / 8;
+  // For each byte, the operand it comes from, -1 for none, and its place there.
+  SmallVector<std::pair<int, int>, 16> from(size, {-1, 0});
+  // An or keeps its former type unless it puts a float beside something else.
+  bool moves = false;
+  switch (Opcode) {
+  case BinaryOperator::Or: {
+    if (!Args[0] || !Args[1] || !isStructurallyDisjointOr(Args[0], Args[1]))
+      return TypeTree();
+    for (int i = 0; i < 2; i++) {
+      APInt zero = structurallyZeroBits(Args[i]);
+      for (int b = 0; b < size; b++) {
+        if (zero.extractBits(8, 8 * b).isAllOnes())
+          continue;
+        // The byte holds bits of both operands.
+        if (from[b].first != -1)
+          return TypeTree();
+        from[b] = {i, b};
+      }
+    }
+    break;
+  }
+  case BinaryOperator::LShr:
+  case BinaryOperator::Shl: {
+    auto CI = dyn_cast_or_null<ConstantInt>(Args[1]);
+    if (!CI || !CI->getValue().ult(width) || CI->getValue().urem(8) != 0 ||
+        LHS[{-1}].isKnown())
+      return TypeTree();
+    int by = CI->getZExtValue() / 8;
+    if (Opcode == BinaryOperator::Shl)
+      by = -by;
+    for (int b = 0; b < size; b++)
+      if (b + by >= 0 && b + by < size)
+        from[b] = {0, b + by};
+    moves = true;
+    break;
+  }
+  default:
+    return TypeTree();
+  }
+
+  TypeTree Result;
+  for (int b = 0; b < size;) {
+    auto [arg, at] = from[b];
+    ConcreteType CT = arg == -1 ? ConcreteType(BaseType::Anything)
+                                : (arg == 0 ? LHS : RHS)[{at}];
+    int whole = 1;
+    if (auto FT = CT.isFloat())
+      whole = dl.getTypeSizeInBits(FT) / 8;
+    else if (CT == BaseType::Pointer)
+      whole = dl.getPointerSize();
+    // Part of a float or a pointer is neither.
+    bool complete = at % whole == 0 && b + whole <= size;
+    for (int i = 1; complete && i < whole; i++)
+      complete = from[b + i] == std::make_pair(arg, at + i);
+    if (!complete) {
+      b++;
+      continue;
+    }
+    if (CT.isKnown())
+      Result.insert({b}, CT);
+    if (CT.isFloat())
+      moves = true;
+    b += whole;
+  }
+  if (!moves)
+    return TypeTree();
+  Result.CanonicalizeInPlace(size, dl);
+  return Result;
+}
+
 /// How many addresses the integer S adds up: 1 for a pointer cast to an
 /// integer, with or without an offset, 0 for an integer or the distance between
 /// two pointers, and -1 for an address with its sign reversed, as in
@@ -5078,6 +5163,11 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
         return;
       if (Type *FT = packedFloatLanes(dl, T, Opcode, Args, LHS, RHS)) {
         Ret = TypeTree(ConcreteType(FT)).Only(-1, nullptr);
+        return;
+      }
+      TypeTree Packed = packedBytes(dl, T, Opcode, Args, LHS, RHS);
+      if (Packed.isKnown()) {
+        Ret = Packed;
         return;
       }
       TypeTree Result = AnalysisLHS;
