@@ -521,26 +521,53 @@ public:
   /// 2, and the conflict is reported only if the last step raises one too. A
   /// query the analysis accepts never retries, so its result is the ordinary
   /// one.
+  ///
+  /// An integer that holds a number beside another integer raises one as well
+  /// where the other integer's type was known first and taken for that of the
+  /// whole. Such a query is answered byte by byte (byByte) before it goes on.
   TypeResults analyzeFunction(const FnTypeInfo &fn);
 
   /// How far memory is summarised for the query under way: 0 is the ordinary
   /// analysis; from step 1, storing a value records in memory only what kind
   /// each stored byte holds (a float, an integer, a pointer) and not what a
   /// pointer stored there points to; at step 2, loading a value exchanges
-  /// only that with memory too. From step 1, the type of the first bytes of an
-  /// integer also says nothing about bytes whose type is not known: they may
-  /// hold a number packed beside it.
+  /// only that with memory too.
   unsigned memoryRetry = 0;
+
+  /// Whether the type of the first bytes of an integer says nothing about its
+  /// other bytes while their type is not known, in the query under way
+  bool byByte = false;
+
+  /// Whether an analysis took the type of the first bytes of an integer for
+  /// that of bytes without a type
+  bool tookPart = false;
 
   /// Whether an analysis under way raised a conflict that a later step may
   /// answer: every analyzer then stops, and the query that started them is
   /// answered again (see analyzeFunction).
   bool retryPending = false;
 
-  /// The analyses of steps 1 and 2, kept apart from the ordinary ones
-  std::map<FnTypeInfo, std::shared_ptr<TypeAnalyzer>> retriedFunctions[2];
+  /// The attempts at a query: how each summarises memory, and whether it goes
+  /// byte by byte. Those that do are made only after tookPart.
+  struct Attempt {
+    unsigned memoryRetry;
+    bool byByte;
+  };
+  static constexpr unsigned numAttempts = 5;
+  static const Attempt attempts[numAttempts];
 
-  /// The step at which each query that needed a retry was answered
+  /// The attempt under way
+  unsigned attempt = 0;
+
+  /// The attempt after the one under way, 0 if there is none
+  unsigned nextAttempt() const;
+
+  /// The analyses of the attempts after the first, kept apart from the
+  /// ordinary ones
+  std::map<FnTypeInfo, std::shared_ptr<TypeAnalyzer>>
+      retriedFunctions[numAttempts - 1];
+
+  /// The attempt that answered each query that needed a retry
   std::map<FnTypeInfo, unsigned> retriedQueries;
 
   /// The analyses that retryPending stopped before they finished
@@ -553,14 +580,14 @@ public:
   const std::map<FnTypeInfo, std::shared_ptr<TypeAnalyzer>> &
   analysesOf(const FnTypeInfo &fn) const;
 
-  /// The step at which \p fn, a query analyzeFunction answered, was answered
+  /// The attempt that answered \p fn, a query analyzeFunction answered
   unsigned retryStepOf(const FnTypeInfo &fn) const;
 
   /// Clear existing analyses
   void clear();
 
 private:
-  /// Analyze a particular function at the current memoryRetry step
+  /// Analyze a particular function in the attempt under way
   TypeResults analyzeFunctionAtStep(const FnTypeInfo &fn);
 };
 

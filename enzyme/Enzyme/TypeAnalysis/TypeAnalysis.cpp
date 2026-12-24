@@ -2641,7 +2641,7 @@ bool TypeAnalyzer::deferConflict() {
   // Only a query under way starts again. An update made after its analysis
   // finished (a later query of a constant expression) reports as before.
   if (!EnzymeTypeAnalysisRetry || interprocedural.queryDepth == 0 ||
-      interprocedural.memoryRetry >= 2)
+      interprocedural.nextAttempt() == 0)
     return false;
   if (EnzymePrintType)
     llvm::errs() << "type conflict at memory retry step "
@@ -4198,14 +4198,17 @@ void TypeAnalyzer::visitSelectInst(SelectInst &I) {
               auto isInt = [](ConcreteType CT) {
                 return CT == BaseType::Integer || CT == BaseType::Anything;
               };
-              // From memoryRetry step 1 a byte without a type may be part of
-              // one.
-              bool strict = interprocedural.memoryRetry >= 1;
-              bool holdsNumber = false;
+              // A byte without a type may belong to one, too (byByte).
+              bool holdsNumber = false, part = false;
               if (I.getType()->isIntegerTy())
-                for (int i = 0; i < size; ++i)
-                  holdsNumber |= T[{i}].isFloat() || F[{i}].isFloat() ||
-                                 (strict && (!isInt(T[{i}]) || !isInt(F[{i}])));
+                for (int i = 0; i < size; ++i) {
+                  holdsNumber |= T[{i}].isFloat() || F[{i}].isFloat();
+                  part |= !isInt(T[{i}]) || !isInt(F[{i}]);
+                }
+              if (part && !holdsNumber) {
+                holdsNumber = interprocedural.byByte;
+                interprocedural.tookPart = true;
+              }
               if (!holdsNumber)
                 vd = TypeTree(BaseType::Integer).Only(-1, &I);
               for (int i = 0; holdsNumber && i < size; ++i) {
@@ -4763,24 +4766,38 @@ static Type *packedFloatLanes(const DataLayout &dl, Type *T,
   }
 }
 
-/// Whether the type of the first byte of an integer is that of all its bytes,
-/// as far as it is known at all.
-static bool hasOneType(const DataLayout &dl, Type *T, const TypeTree &TT) {
+/// What the type of the first byte of an integer says about its other bytes
+enum class ByteTypes {
+  /// They have that type, or the first byte has none.
+  Same,
+  /// Some of them have no type yet.
+  Unknown,
+  /// One of them has another type: the integer holds several values.
+  Differ,
+};
+
+static ByteTypes compareBytes(const DataLayout &dl, Type *T,
+                              const TypeTree &TT) {
   if (!T || !T->isIntegerTy() || TT[{-1}].isKnown())
-    return true;
+    return ByteTypes::Same;
   ConcreteType first = TT[{0}];
   if (!first.isKnown())
-    return true;
+    return ByteTypes::Same;
   int size = (dl.getTypeSizeInBits(T) + 7) / 8;
   int step = 1;
   if (auto FT = first.isFloat())
     step = (dl.getTypeSizeInBits(FT) + 7) / 8;
   else if (first == BaseType::Pointer)
     step = dl.getPointerSize();
-  for (int i = step; i < size; i += step)
-    if (TT[{i}] != first)
-      return false;
-  return true;
+  auto result = ByteTypes::Same;
+  for (int i = step; i < size; i += step) {
+    ConcreteType CT = TT[{i}];
+    if (!CT.isKnown())
+      result = ByteTypes::Unknown;
+    else if (CT != first)
+      return ByteTypes::Differ;
+  }
+  return result;
 }
 
 /// The type of an integer whose bytes an or or a shift by a constant only moves
@@ -4957,17 +4974,23 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
     auto AnalysisRHS = RHS.Data0();
     auto AnalysisRet = Ret.Data0();
 
-    // The type of the first byte is not that of the sum if the operand holds a
-    // number beside something else.
+    // Whether the type of the first byte of V stands for all of it. That of a
+    // byte without a type may turn out to be another one. Then there is a
+    // conflict, and the query starts again byte by byte.
+    auto takesFirst = [&](const TypeTree &V) {
+      auto bytes = compareBytes(dl, T, V);
+      if (bytes == ByteTypes::Unknown && !interprocedural.byByte)
+        interprocedural.tookPart = true;
+      return bytes == ByteTypes::Same ||
+             (bytes == ByteTypes::Unknown && !interprocedural.byByte);
+    };
     if (Opcode == BinaryOperator::Add || Opcode == BinaryOperator::Sub) {
-      if (!hasOneType(dl, T, LHS))
+      if (!takesFirst(LHS))
         AnalysisLHS = TypeTree();
-      if (!hasOneType(dl, T, RHS))
+      if (!takesFirst(RHS))
         AnalysisRHS = TypeTree();
     }
-    // Nor is it that of the operands, but only from memoryRetry step 1 is a
-    // byte without a type taken for something else.
-    if (interprocedural.memoryRetry >= 1 && !hasOneType(dl, T, Ret))
+    if (!takesFirst(Ret) && interprocedural.byByte)
       AnalysisRet = TypeTree();
 
     // LLVM hoists the part `offset - src` of an overlap check
@@ -5220,7 +5243,14 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
         Ret = TypeTree(ConcreteType(FT)).Only(-1, nullptr);
         return;
       }
-      TypeTree Packed = packedBytes(dl, T, Opcode, Args, LHS, RHS);
+      // A shift moves the bytes, but while only an integer is known in them,
+      // the result counts as one.
+      bool shiftsPart =
+          (Opcode == BinaryOperator::Shl || Opcode == BinaryOperator::LShr) &&
+          AnalysisLHS[{}] == BaseType::Integer &&
+          compareBytes(dl, T, LHS) == ByteTypes::Unknown && takesFirst(LHS);
+      TypeTree Packed =
+          shiftsPart ? TypeTree() : packedBytes(dl, T, Opcode, Args, LHS, RHS);
       if (Packed.isKnown()) {
         Ret = Packed;
         return;
@@ -5479,6 +5509,20 @@ void TypeAnalyzer::visitBinaryOperator(BinaryOperator &I) {
   TypeTree Ret = getAnalysis(&I);
   TypeTree LHS = getAnalysis(I.getOperand(0));
   TypeTree RHS = getAnalysis(I.getOperand(1));
+  auto &DL = I.getParent()->getParent()->getParent()->getDataLayout();
+  // A sum has the type of the first byte of an operand from before that of its
+  // other bytes was known, which differs.
+  if ((direction & DOWN) && !interprocedural.byByte &&
+      (I.getOpcode() == BinaryOperator::Add ||
+       I.getOpcode() == BinaryOperator::Sub) &&
+      Ret[{-1}].isKnown() && Ret[{-1}] != BaseType::Anything) {
+    for (const TypeTree &Op : {LHS, RHS})
+      if (compareBytes(DL, I.getType(), Op) == ByteTypes::Differ) {
+        interprocedural.tookPart = true;
+        updateAnalysis(&I, Op, &I);
+        return;
+      }
+  }
   bool smallInt = false;
   if ((direction & DOWN) && I.getType()->isIntegerTy()) {
     auto cur = Ret[{-1}];
@@ -5488,7 +5532,6 @@ void TypeAnalyzer::visitBinaryOperator(BinaryOperator &I) {
       Ret = TypeTree(BaseType::Integer).Only(-1, &I);
     }
   }
-  auto &DL = I.getParent()->getParent()->getParent()->getDataLayout();
   visitBinaryOperation(DL, I.getType(), I.getOpcode(), Args, Ret, LHS, RHS, &I);
 
   if (direction & UP) {
@@ -8996,7 +9039,9 @@ TypeResults TypeAnalysis::analyzeFunction(const FnTypeInfo &fn) {
   // A query answered at a later step before is answered there again.
   unsigned step = retryStepOf(fn);
   while (true) {
-    memoryRetry = step;
+    attempt = step;
+    memoryRetry = attempts[step].memoryRetry;
+    byByte = attempts[step].byByte;
     if (step != 0)
       std::swap(analyzedFunctions, retriedFunctions[step - 1]);
     TypeResults result = analyzeFunctionAtStep(fn);
@@ -9009,7 +9054,10 @@ TypeResults TypeAnalysis::analyzeFunction(const FnTypeInfo &fn) {
     abandonedQueries.clear();
     if (step != 0)
       std::swap(analyzedFunctions, retriedFunctions[step - 1]);
+    unsigned next = nextAttempt();
+    attempt = 0;
     memoryRetry = 0;
+    byByte = false;
     retryPending = false;
     if (!retry) {
       if (step != 0)
@@ -9017,8 +9065,19 @@ TypeResults TypeAnalysis::analyzeFunction(const FnTypeInfo &fn) {
       return result;
     }
     // deferConflict defers nothing at the last step, so this ends there
-    ++step;
+    assert(next > step);
+    step = next;
   }
+}
+
+const TypeAnalysis::Attempt TypeAnalysis::attempts[numAttempts] = {
+    {0, false}, {0, true}, {1, false}, {2, false}, {2, true}};
+
+unsigned TypeAnalysis::nextAttempt() const {
+  for (unsigned i = attempt + 1; i < numAttempts; ++i)
+    if (tookPart || !attempts[i].byByte)
+      return i;
+  return 0;
 }
 
 unsigned TypeAnalysis::retryStepOf(const FnTypeInfo &fn) const {
@@ -9059,6 +9118,8 @@ TypeResults TypeAnalysis::analyzeFunctionAtStep(const FnTypeInfo &fn) {
     llvm::errs() << "analyzing function " << fn.Function->getName();
     if (memoryRetry != 0)
       llvm::errs() << " at memory retry step " << memoryRetry;
+    if (byByte)
+      llvm::errs() << " byte by byte";
     llvm::errs() << "\n";
     for (auto &pair : fn.Arguments) {
       llvm::errs() << " + knowndata: ";
@@ -9504,7 +9565,10 @@ void TypeAnalysis::clear() {
     analyses.clear();
   retriedQueries.clear();
   abandonedQueries.clear();
+  attempt = 0;
   memoryRetry = 0;
+  byByte = false;
+  tookPart = false;
   retryPending = false;
   pointeeNamingTBAA.clear();
 }
