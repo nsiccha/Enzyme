@@ -222,7 +222,7 @@ entry:
 
 ; CHECK: define internal void @diffeargument(
 ; CHECK: call { { double, double } } @diffepart({ double, double } %{{.*}}, double %{{.*}})
-; CHECK: call { double } @diffesquare(double %v, { double, double } %{{.*}})
+; CHECK: call { double } @diffesquare{{[.0-9]*}}(double %v, { double, double } %{{.*}})
 
 ; CHECK: define internal void @differebuilt(
 ; CHECK: call {{.*}} @{{augmented_|diffe}}rebuild(ptr %x, ptr %"x'"
