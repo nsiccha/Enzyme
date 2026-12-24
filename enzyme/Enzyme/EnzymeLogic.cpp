@@ -3856,7 +3856,10 @@ void calculateUnusedValuesInFunction(
                 return false;
             }
 
-            bool writeOnlyNoCapture = true;
+            // The differentiated call takes undef for an argument it only
+            // writes to. An intrinsic that is kept, such as a masked store,
+            // is the original one and still writes there.
+            bool writeOnlyNoCapture = !isa<IntrinsicInst>(CI);
             if (shouldDisableNoWrite(CI)) {
               writeOnlyNoCapture = false;
             }
