@@ -2838,12 +2838,13 @@ public:
                    iv->getInsertedValueOperand()->getType()) +
                7) /
               8;
-        // An inserted aggregate can hold a number behind another value.
+        // What is inserted can hold a number beside something else: an
+        // aggregate, or a vector whose other elements are zero, which counts as
+        // Anything as a whole.
         auto inserted = iv->getInsertedValueOperand();
         auto it = TR.intType(size0, inserted, iv, gutils, /*err*/ nullptr);
         if (it.isFloat() || !it.isKnown() ||
-            (inserted->getType()->isAggregateType() &&
-             TR.anyFloat(inserted, /*anythingIsFloat*/ false))) {
+            TR.anyFloat(inserted, /*anythingIsFloat*/ false)) {
           floatingInsertion = true;
           break;
         }

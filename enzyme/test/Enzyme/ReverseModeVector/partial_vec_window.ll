@@ -38,7 +38,7 @@ entry:
 ; CHECK:   %"vec'de" = alloca [2 x <2 x float>]
 ; CHECK:   %"call'de" = alloca [2 x %ret2v]
 ; CHECK:   %"x'de" = alloca [2 x float]
-; CHECK:   %call_augmented = call [2 x %ret2v] @augmented_make(float %x)
+; CHECK:   call void @augmented_make(float %x)
 ; CHECK:   %"tmp'ipa" = alloca <2 x float>
 ; CHECK:   %"tmp'ipa1" = alloca <2 x float>
 ; CHECK:   %[[D0:.+]] = extractvalue [2 x float] %differeturn, 0
@@ -56,5 +56,6 @@ entry:
 ; CHECK:   %[[LANE0:.+]] = extractelement <2 x float> %[[LANE0V]], i32 0
 ; CHECK:   %[[LANE1V:.+]] = extractvalue [2 x <2 x float>] %[[PACK]], 1
 ; CHECK:   %[[LANE1:.+]] = extractelement <2 x float> %[[LANE1V]], i32 0
-; CHECK:   %[[MAKE:.+]] = call { [2 x float] } @diffe2make(float %x)
+; CHECK:   %[[ADJ:.+]] = load [2 x %ret2v], {{.*}}%"call'de"
+; CHECK:   %[[MAKE:.+]] = call { [2 x float] } @diffe2make(float %x, [2 x %ret2v] %[[ADJ]])
 ; CHECK:   ret { [2 x float] }
