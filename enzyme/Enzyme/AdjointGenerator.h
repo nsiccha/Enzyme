@@ -9461,9 +9461,12 @@ public:
 
     // An argument that MixedArgumentSplitter did not split: the callee is only
     // known when the program runs, or the argument holds a number in a vector
-    // of integers, for example.
-    if (Mode == DerivativeMode::ReverseModeGradient ||
-        Mode == DerivativeMode::ReverseModeCombined) {
+    // of integers, for example. A custom rule decides itself what it does with
+    // the number.
+    bool hasRule = called && (hasMetadata(called, "enzyme_augment") ||
+                              hasMetadata(called, "enzyme_gradient"));
+    if (!hasRule && (Mode == DerivativeMode::ReverseModeGradient ||
+                     Mode == DerivativeMode::ReverseModeCombined)) {
       for (auto &arg : call.args()) {
         auto type = gutils->getDiffeType(arg, /*foreignFunction*/ !called ||
                                                   called->empty());
