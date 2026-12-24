@@ -2701,15 +2701,25 @@ static inline llvm::Value *checkedDiv(ZeroMode mode, llvm::IRBuilder<> &B,
 }
 
 /// Bits of the integer value V that are zero by construction, whatever the
-/// values of its operands: the high bits of a zext and the low bits of a shl by
-/// a constant. The shadow of V is computed by the same zext or shl of the
-/// shadow of the operand, so these bits are zero in the shadow as well. Returns
-/// an empty mask otherwise.
-static inline llvm::APInt structurallyZeroBits(const llvm::Value *V) {
+/// values of its operands: the high bits of a zext, the low bits of a shl by a
+/// constant, those of a constant, and those of both values of a select (up to
+/// `depth` selects, as nested ones may share their values). The
+/// shadow of V is zero or computed by the same operation from the shadow of the
+/// operand, so these bits are zero in the shadow as well. Returns an empty mask
+/// otherwise.
+static inline llvm::APInt structurallyZeroBits(const llvm::Value *V,
+                                               unsigned depth = 4) {
   auto IT = llvm::dyn_cast<llvm::IntegerType>(V->getType());
   if (!IT)
     return llvm::APInt();
   unsigned bits = IT->getBitWidth();
+  if (auto CI = llvm::dyn_cast<llvm::ConstantInt>(V))
+    return ~CI->getValue();
+  if (auto SI = llvm::dyn_cast<llvm::SelectInst>(V))
+    return depth == 0
+               ? llvm::APInt(bits, 0)
+               : structurallyZeroBits(SI->getTrueValue(), depth - 1) &
+                     structurallyZeroBits(SI->getFalseValue(), depth - 1);
   if (auto ZE = llvm::dyn_cast<llvm::ZExtInst>(V)) {
     unsigned from = ZE->getOperand(0)->getType()->getScalarSizeInBits();
     return llvm::APInt::getHighBitsSet(bits, bits - from);
