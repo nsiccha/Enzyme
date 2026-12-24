@@ -1576,6 +1576,135 @@ void floatingPointParts(Type *T, std::vector<unsigned> &path,
   }
 }
 
+void integerParts(Type *T, std::vector<unsigned> &path,
+                  SmallVectorImpl<std::vector<unsigned>> &parts) {
+  // No number has fewer than 16 bits.
+  if (T->isIntOrIntVectorTy()) {
+    if (!isa<ScalableVectorType>(T) && T->getPrimitiveSizeInBits() >= 16)
+      parts.push_back(path);
+    return;
+  }
+  if (!T->isAggregateType())
+    return;
+  auto AT = dyn_cast<ArrayType>(T);
+  unsigned count =
+      AT ? AT->getNumElements() : cast<StructType>(T)->getNumElements();
+  for (unsigned i = 0; i < count; i++) {
+    path.push_back(i);
+    integerParts(AT ? AT->getElementType()
+                    : cast<StructType>(T)->getElementType(i),
+                 path, parts);
+    path.pop_back();
+  }
+}
+
+APInt bitsOfKnownType(const TypeTree &TT, Type *T, ArrayRef<unsigned> path,
+                      bool numbers, const DataLayout &DL) {
+  size_t offset = 0;
+  for (auto i : path) {
+    if (auto ST = dyn_cast<StructType>(T)) {
+      offset += (size_t)DL.getStructLayout(ST)->getElementOffset(i);
+      T = ST->getElementType(i);
+    } else {
+      T = cast<ArrayType>(T)->getElementType();
+      offset += i * (size_t)DL.getTypeAllocSize(T);
+    }
+  }
+  unsigned size = DL.getTypeSizeInBits(T).getKnownMinValue();
+  APInt bits(size, 0);
+  for (unsigned start = 0; start < size; start += 8) {
+    auto CT = TT[{(int)(offset + start / 8)}];
+    unsigned length = 0;
+    if (auto FT = CT.isFloat())
+      length = numbers ? DL.getTypeSizeInBits(FT).getKnownMinValue() : 0;
+    else if (CT == BaseType::Integer)
+      length = numbers ? 0 : 8;
+    bits.setBits(start, std::min(size, start + length));
+  }
+  // The order of the bytes in the bits is the one of little-endian targets.
+  if (DL.isBigEndian() && !bits.isAllOnes())
+    return numbers && !bits.isZero() ? APInt::getAllOnes(size) : APInt(size, 0);
+  return bits;
+}
+
+APInt bitsMovedBy(const Instruction &I, unsigned operand, const APInt &bits,
+                  const DataLayout &DL) {
+  // These also move aggregates, of which `bits` is a part.
+  if (isa<PHINode>(I) || isa<FreezeInst>(I))
+    return bits;
+  if (isa<SelectInst>(I))
+    return operand == 0 ? APInt(bits.getBitWidth(), 0) : bits;
+
+  unsigned size = DL.getTypeSizeInBits(I.getType()).getKnownMinValue();
+  APInt all = APInt::getAllOnes(size), none(size, 0);
+  bool little = DL.isLittleEndian();
+
+  if (auto EEI = dyn_cast<ExtractElementInst>(&I)) {
+    if (operand != 0)
+      return none;
+    auto index = dyn_cast<ConstantInt>(EEI->getIndexOperand());
+    if (!little || !index || !index->getValue().ult(bits.getBitWidth() / size))
+      return all;
+    return bits.extractBits(size, index->getZExtValue() * size);
+  }
+  if (auto IEI = dyn_cast<InsertElementInst>(&I)) {
+    if (operand == 2)
+      return none;
+    unsigned lane = I.getType()->getScalarSizeInBits();
+    auto index = dyn_cast<ConstantInt>(IEI->getOperand(2));
+    if (!little || !index || !index->getValue().ult(size / lane))
+      return all;
+    unsigned start = index->getZExtValue() * lane;
+    if (operand == 1)
+      return bits.zext(size).shl(start);
+    return bits & ~APInt::getBitsSet(size, start, start + lane);
+  }
+
+  if (!I.getOperand(operand)->getType()->isIntOrIntVectorTy())
+    return all;
+  bool scalar = I.getType()->isIntegerTy();
+  if (auto CI = dyn_cast<CastInst>(&I)) {
+    switch (CI->getOpcode()) {
+    case Instruction::BitCast:
+      return little ? bits : all;
+    case Instruction::Trunc:
+      return scalar ? bits.trunc(size) : all;
+    case Instruction::ZExt:
+      return scalar ? bits.zext(size) : all;
+    case Instruction::SExt:
+      return scalar ? bits.sext(size) : all;
+    default:
+      return none;
+    }
+  }
+  if (auto BO = dyn_cast<BinaryOperator>(&I)) {
+    auto other = dyn_cast<ConstantInt>(BO->getOperand(1 - operand));
+    switch (BO->getOpcode()) {
+    case Instruction::And:
+      return other ? bits & other->getValue() : bits;
+    case Instruction::Or:
+    case Instruction::Xor:
+      return bits;
+    case Instruction::Shl:
+    case Instruction::LShr:
+    case Instruction::AShr: {
+      if (operand == 1)
+        return none;
+      if (!other || !other->getValue().ult(size))
+        return all;
+      unsigned amount = other->getZExtValue();
+      if (BO->getOpcode() == Instruction::Shl)
+        return bits.shl(amount);
+      return BO->getOpcode() == Instruction::LShr ? bits.lshr(amount)
+                                                  : bits.ashr(amount);
+    }
+    default:
+      return all;
+    }
+  }
+  return I.getType()->isIntOrIntVectorTy() ? all : none;
+}
+
 void setUnknownFloats(TypeTree &TT, Type *T, const DataLayout &DL,
                       size_t offset) {
   if (!holdsFloatingPoint(T) || isa<ScalableVectorType>(T))

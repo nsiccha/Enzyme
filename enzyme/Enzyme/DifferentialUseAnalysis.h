@@ -783,6 +783,22 @@ bool holdsFloatingPoint(llvm::Type *T);
 void floatingPointParts(llvm::Type *T, std::vector<unsigned> &path,
                         llvm::SmallVectorImpl<std::vector<unsigned>> &parts);
 
+//! The same for each integer in `T`, which may hold the bits of a number.
+void integerParts(llvm::Type *T, std::vector<unsigned> &path,
+                  llvm::SmallVectorImpl<std::vector<unsigned>> &parts);
+
+//! The bits of the part at `path` of a value of type `T` that belong to a
+//! floating-point number (`numbers`) or to an integer according to `TT`.
+llvm::APInt bitsOfKnownType(const TypeTree &TT, llvm::Type *T,
+                            llvm::ArrayRef<unsigned> path, bool numbers,
+                            const llvm::DataLayout &DL);
+
+//! The bits of the result of `I` that may come from `bits` of its operand
+//! number `operand`. None if `I` uses the value of an integer, for example as
+//! an index or in a conversion to a number, instead of its bits.
+llvm::APInt bitsMovedBy(const llvm::Instruction &I, unsigned operand,
+                        const llvm::APInt &bits, const llvm::DataLayout &DL);
+
 //! Gives each floating-point value in `T`, which lies at `offset`, its LLVM
 //! type where `TT` does not know its type.
 void setUnknownFloats(TypeTree &TT, llvm::Type *T, const llvm::DataLayout &DL,

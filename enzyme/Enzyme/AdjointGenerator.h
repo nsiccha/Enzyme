@@ -7039,45 +7039,84 @@ public:
   /// Whether a number in the result of `call` is used and may be active. Each
   /// number is followed on its own to where it is stored, passed or returned.
   /// If this function returns it, the callers of this function decide.
+  ///
+  /// An integer may hold a number, too: C returns a small struct of a float and
+  /// an int as one integer. Its bits are followed. They hold a number if they
+  /// become one, or if type analysis says so where they are stored, passed or
+  /// returned.
   bool usesActiveNumberOf(llvm::CallInst &call) {
     using namespace llvm;
+    if (gutils->isConstantValue(&call))
+      return false;
     typedef std::vector<unsigned> Path;
+    typedef std::pair<Instruction *, Path> Part;
+    auto &DL = call.getModule()->getDataLayout();
     SmallVector<Path, 2> numbers;
     Path start;
     floatingPointParts(call.getType(), start, numbers);
-    SmallVector<std::pair<Instruction *, Path>, 4> todo;
-    for (auto &number : numbers)
-      todo.emplace_back(&call, number);
-    std::set<std::pair<Instruction *, Path>> seen;
+    integerParts(call.getType(), start, numbers);
+    SmallVector<std::pair<Part, APInt>, 4> todo;
+    for (auto &number : numbers) {
+      Type *T = ExtractValueInst::getIndexedType(call.getType(), number);
+      todo.emplace_back(
+          Part(&call, number),
+          APInt::getAllOnes(DL.getTypeSizeInBits(T).getKnownMinValue()));
+    }
+    std::map<Part, APInt> seen;
     while (!todo.empty()) {
-      auto part = todo.pop_back_val();
-      auto cur = part.first;
-      const Path &path = part.second;
-      if (gutils->isConstantValue(cur) || !seen.insert(part).second)
+      auto item = todo.pop_back_val();
+      auto cur = item.first.first;
+      const Path &path = item.first.second;
+      APInt bits = item.second;
+      bool isInteger = ExtractValueInst::getIndexedType(cur->getType(), path)
+                           ->isIntOrIntVectorTy();
+      // Whether an integer is active says nothing about a number in its bits.
+      if (isInteger)
+        bits &= ~bitsOfKnownType(TR.query(cur), cur->getType(), path,
+                                 /*numbers*/ false, DL);
+      else if (gutils->isConstantValue(cur))
         continue;
+      auto &known =
+          seen.emplace(item.first, APInt(bits.getBitWidth(), 0)).first->second;
+      bits &= ~known;
+      if (bits.isZero())
+        continue;
+      known |= bits;
+      bool holdsNumber =
+          !isInteger ||
+          bits.intersects(bitsOfKnownType(TR.query(cur), cur->getType(), path,
+                                          /*numbers*/ true, DL));
       for (auto &U : cur->uses()) {
         auto I = cast<Instruction>(U.getUser());
         if (auto EVI = dyn_cast<ExtractValueInst>(I)) {
           if (isWithin(path, EVI->getIndices()))
             todo.emplace_back(
-                I, Path(path.begin() + EVI->getNumIndices(), path.end()));
+                Part(I, Path(path.begin() + EVI->getNumIndices(), path.end())),
+                bits);
         } else if (auto IVI = dyn_cast<InsertValueInst>(I)) {
           if (U.getOperandNo() ==
               InsertValueInst::getInsertedValueOperandIndex()) {
             Path inserted(IVI->idx_begin(), IVI->idx_end());
             inserted.insert(inserted.end(), path.begin(), path.end());
-            todo.emplace_back(I, inserted);
+            todo.emplace_back(Part(I, inserted), bits);
           } else if (!isWithin(path, IVI->getIndices())) {
-            todo.emplace_back(I, path);
+            todo.emplace_back(Part(I, path), bits);
           }
         } else if (isa<FreezeInst>(I) || isa<PHINode>(I) ||
                    isa<SelectInst>(I) || isa<UnaryOperator>(I) ||
                    isa<BinaryOperator>(I) || isa<FPExtInst>(I) ||
                    isa<FPTruncInst>(I) || isa<ExtractElementInst>(I) ||
                    isa<InsertElementInst>(I) || isa<ShuffleVectorInst>(I) ||
+                   (isInteger && isa<CastInst>(I)) ||
                    (isa<IntrinsicInst>(I) && !I->mayReadOrWriteMemory() &&
-                    I->getType()->isFPOrFPVectorTy())) {
-          todo.emplace_back(I, path);
+                    (isInteger || I->getType()->isFPOrFPVectorTy()))) {
+          APInt moved = bitsMovedBy(*I, U.getOperandNo(), bits, DL);
+          if (!moved.isZero())
+            todo.emplace_back(Part(I, path), moved);
+        } else if (!holdsNumber || (isInteger && takesNoAdjoint(I, cur))) {
+          // If such an integer is passed to a call that gives it a shadow,
+          // there is no adjoint to hand on to `call`.
+          continue;
         } else if (isa<ReturnInst>(I)) {
           if (retType == DIFFE_TYPE::OUT_DIFF)
             return true;
@@ -7088,6 +7127,16 @@ public:
       }
     }
     return false;
+  }
+
+  /// Whether `I` is a call that takes `arg` as an argument without an adjoint.
+  bool takesNoAdjoint(llvm::Instruction *I, llvm::Value *arg) {
+    auto call = llvm::dyn_cast<llvm::CallInst>(I);
+    if (!call)
+      return false;
+    auto called = getFunctionFromCall(call);
+    return gutils->getDiffeType(arg, !called || called->empty()) !=
+           DIFFE_TYPE::OUT_DIFF;
   }
 
   /// Whether the part of an aggregate at `path` lies within the one at `outer`.
