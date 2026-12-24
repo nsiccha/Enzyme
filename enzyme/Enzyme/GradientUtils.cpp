@@ -7796,8 +7796,12 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
 
     auto ip = invertPointerM(arg->getOperand(0), bb, agg_look);
 
-    auto rule = [&bb, &arg, &newi, this](Value *ip) -> llvm::Value * {
-      if (ip == getNewFromOriginal(arg->getOperand(0)))
+    // If a call returns only a shadow, that shadow is registered as the call's
+    // new value, too, and is still no value of `arg`.
+    bool isConstant = isConstantValue(arg->getOperand(0));
+    auto rule = [&bb, &arg, &newi, isConstant,
+                 this](Value *ip) -> llvm::Value * {
+      if (isConstant && ip == getNewFromOriginal(arg->getOperand(0)))
         return newi;
       return bb.CreateExtractValue(ip, arg->getIndices(),
                                    arg->getName() + "'ipev");
