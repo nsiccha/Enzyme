@@ -1576,6 +1576,38 @@ void floatingPointParts(Type *T, std::vector<unsigned> &path,
   }
 }
 
+void setUnknownFloats(TypeTree &TT, Type *T, const DataLayout &DL,
+                      size_t offset) {
+  if (!holdsFloatingPoint(T) || isa<ScalableVectorType>(T))
+    return;
+  if (auto ST = dyn_cast<StructType>(T)) {
+    auto SL = DL.getStructLayout(ST);
+    for (unsigned i = 0; i < ST->getNumElements(); i++)
+      setUnknownFloats(TT, ST->getElementType(i), DL,
+                       offset + (size_t)SL->getElementOffset(i));
+    return;
+  }
+  if (auto AT = dyn_cast<ArrayType>(T)) {
+    size_t size = DL.getTypeAllocSize(AT->getElementType());
+    for (size_t i = 0; i < AT->getNumElements(); i++)
+      setUnknownFloats(TT, AT->getElementType(), DL, offset + i * size);
+    return;
+  }
+  auto FT = T->getScalarType();
+  size_t size = (DL.getTypeSizeInBits(FT) + 7) / 8;
+  size_t count = 1;
+  if (auto VT = dyn_cast<FixedVectorType>(T))
+    count = VT->getNumElements();
+  for (size_t i = 0; i < count; i++) {
+    size_t start = offset + i * size;
+    bool known = false;
+    for (size_t j = start; j < start + size; j++)
+      known |= TT[{(int)j}].isKnown();
+    if (!known)
+      TT.insert({(int)start}, ConcreteType(FT));
+  }
+}
+
 // Whether Enzyme may have a rule for functions of this name, which then takes
 // the place of the derivative of the body, if the module defines one.
 static bool mayHaveRuleByName(StringRef name, const TargetLibraryInfo &TLI) {

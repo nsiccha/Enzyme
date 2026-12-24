@@ -6901,7 +6901,10 @@ void createInvertedTerminator(DiffeGradientUtils *gutils,
               7) /
              8;
 
-    const auto &PNtypeT = gutils->TR.query(orig);
+    auto PNtypeT = gutils->TR.query(orig);
+    if (orig->getType()->isAggregateType())
+      setUnknownFloats(PNtypeT, orig->getType(),
+                       gutils->newFunc->getParent()->getDataLayout());
     auto PNtype = PNtypeT[{-1}];
 
     // TODO remove explicit type check and only use PNtype

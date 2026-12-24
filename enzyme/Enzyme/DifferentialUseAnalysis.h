@@ -783,4 +783,9 @@ bool holdsFloatingPoint(llvm::Type *T);
 void floatingPointParts(llvm::Type *T, std::vector<unsigned> &path,
                         llvm::SmallVectorImpl<std::vector<unsigned>> &parts);
 
+//! Gives each floating-point value in `T`, which lies at `offset`, its LLVM
+//! type where `TT` does not know its type.
+void setUnknownFloats(TypeTree &TT, llvm::Type *T, const llvm::DataLayout &DL,
+                      size_t offset = 0);
+
 #endif

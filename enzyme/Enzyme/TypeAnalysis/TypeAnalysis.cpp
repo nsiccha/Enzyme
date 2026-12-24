@@ -9100,6 +9100,44 @@ bool TypeResults::anyFloat(StoreInst *SI, bool anythingIsFloat) const {
   return anyFloat(sval, anythingIsFloat);
 }
 
+// Whether the part of type `T` at `offset` of a value of type tree `q` may hold
+// a pointer. What is of unknown type may, unless it is a floating-point part of
+// an aggregate.
+static bool anyPointerAt(const TypeTree &q, Type *T, size_t offset,
+                         const DataLayout &DL, bool inAggregate = false) {
+  if (auto ST = dyn_cast<StructType>(T)) {
+    auto SL = DL.getStructLayout(ST);
+    for (unsigned i = 0; i < ST->getNumElements(); i++)
+      if (anyPointerAt(q, ST->getElementType(i),
+                       offset + (size_t)SL->getElementOffset(i), DL, true))
+        return true;
+    return false;
+  }
+  if (auto AT = dyn_cast<ArrayType>(T)) {
+    size_t size = DL.getTypeAllocSize(AT->getElementType());
+    for (size_t i = 0; i < AT->getNumElements(); i++)
+      if (anyPointerAt(q, AT->getElementType(), offset + i * size, DL, true))
+        return true;
+    return false;
+  }
+
+  bool isNumber = inAggregate && T->isFPOrFPVectorTy();
+  size_t end = offset + (DL.getTypeSizeInBits(T) + 7) / 8;
+  for (size_t i = offset; i < end;) {
+    auto dt = q[{(int)i}];
+    if (auto FT = dt.isFloat()) {
+      i += (DL.getTypeSizeInBits(FT) + 7) / 8;
+      continue;
+    }
+    if (dt == BaseType::Integer || (isNumber && dt != BaseType::Pointer)) {
+      i++;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 bool TypeResults::anyPointer(Value *val) const {
   assert(val);
   assert(val->getType());
@@ -9112,26 +9150,7 @@ bool TypeResults::anyPointer(Value *val) const {
     return false;
 
   auto &dl = analyzer->fntypeinfo.Function->getParent()->getDataLayout();
-  SmallSet<size_t, 8> offs;
-  size_t ObjSize = skippedBytes(offs, val->getType(), dl);
-
-  for (size_t i = 0; i < ObjSize;) {
-    dt = q[{(int)i}];
-    if (dt == BaseType::Integer) {
-      i++;
-      continue;
-    }
-    if (auto FT = dt.isFloat()) {
-      i += (dl.getTypeSizeInBits(FT) + 7) / 8;
-      continue;
-    }
-    if (offs.count(i)) {
-      i++;
-      continue;
-    }
-    return true;
-  }
-  return false;
+  return anyPointerAt(q, val->getType(), 0, dl);
 }
 
 void TypeResults::dump(llvm::raw_ostream &ss) const { analyzer->dump(ss); }

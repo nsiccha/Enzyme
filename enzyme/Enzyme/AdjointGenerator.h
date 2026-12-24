@@ -2719,6 +2719,8 @@ public:
 
         unsigned start = 0;
         auto vd = TR.queryOrTrueType(&EVI);
+        setUnknownFloats(vd, EVI.getType(),
+                         gutils->newFunc->getParent()->getDataLayout());
 
         while (1) {
           unsigned nextStart = storeSize;
@@ -2836,9 +2838,12 @@ public:
                    iv->getInsertedValueOperand()->getType()) +
                7) /
               8;
-        auto it = TR.intType(size0, iv->getInsertedValueOperand(), iv, gutils,
-                             /*err*/ nullptr);
-        if (it.isFloat() || !it.isKnown()) {
+        // An inserted aggregate can hold a number behind another value.
+        auto inserted = iv->getInsertedValueOperand();
+        auto it = TR.intType(size0, inserted, iv, gutils, /*err*/ nullptr);
+        if (it.isFloat() || !it.isKnown() ||
+            (inserted->getType()->isAggregateType() &&
+             TR.anyFloat(inserted, /*anythingIsFloat*/ false))) {
           floatingInsertion = true;
           break;
         }
@@ -2890,6 +2895,7 @@ public:
         Value *dindex = nullptr;
 
         auto &dl = gutils->newFunc->getParent()->getDataLayout();
+        setUnknownFloats(TT, orig_inserted->getType(), dl);
         while (1) {
           unsigned nextStart = size0;
 
@@ -2973,6 +2979,7 @@ public:
           TT = TypeTree::fromTrueTypeMD(MD, size1, dl);
         else
           TT = TR.queryOrTrueType(orig_agg);
+        setUnknownFloats(TT, orig_agg->getType(), dl);
 
         unsigned start = 0;
 
@@ -9275,6 +9282,28 @@ public:
       }
 
       return;
+    }
+
+    // The result holds a number beside a pointer. If only the number is used,
+    // it is differentiated like a result without a pointer. The derivative of a
+    // function cannot return a shadow and take an adjoint for the same result.
+    if (called &&
+        (Mode == DerivativeMode::ReverseModePrimal ||
+         Mode == DerivativeMode::ReverseModeGradient ||
+         Mode == DerivativeMode::ReverseModeCombined) &&
+        subretType != DIFFE_TYPE::OUT_DIFF && usesActiveNumberOf(call)) {
+      if (subretType == DIFFE_TYPE::CONSTANT) {
+        subretType = DIFFE_TYPE::OUT_DIFF;
+      } else if (Mode != DerivativeMode::ReverseModePrimal) {
+        IRBuilder<> Builder2(&call);
+        getReverseBuilder(Builder2);
+        std::string s;
+        llvm::raw_string_ostream ss(s);
+        ss << "No derivative available for the number in the result of a call "
+              "whose pointer is used, too: "
+           << call;
+        EmitNoDerivativeError(ss.str(), call, gutils, Builder2);
+      }
     }
 
     return recursivelyHandleSubfunction(

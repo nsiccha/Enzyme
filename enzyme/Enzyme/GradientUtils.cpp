@@ -5904,14 +5904,7 @@ DIFFE_TYPE GradientUtils::getReturnDiffeType(llvm::Value *orig,
         subretType = DIFFE_TYPE::CONSTANT;
       }
     } else {
-      // A number of unknown type counts as a pointer, for example in a pair.
-      // The reverse of a function called through a pointer decides by the type
-      // (GetOrCreateShadowFunction).
-      auto CB = dyn_cast<CallBase>(orig);
-      bool isNumbers = orig->getType()->isFPOrFPVectorTy() ||
-                       (CB && !getFunctionFromCall(CB) &&
-                        isOnlyFloatingPoint(orig->getType()));
-      if (!isNumbers && TR.anyPointer(orig)) {
+      if (!orig->getType()->isFPOrFPVectorTy() && TR.anyPointer(orig)) {
         if (DifferentialUseAnalysis::is_value_needed_in_reverse<
                 QueryType::Shadow>(this, orig, cmode, notForAnalysis)) {
           subretType = DIFFE_TYPE::DUP_ARG;
@@ -7342,7 +7335,11 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
   if (mode != DerivativeMode::ForwardMode &&
       mode != DerivativeMode::ForwardModeError &&
       mode != DerivativeMode::ForwardModeSplit) {
-    if (TT.allFloat(oval, DL)) {
+    // Numbers are differentiated by their adjoint. Their part of a shadow, for
+    // example if they are stored beside a pointer, is zero.
+    if (TT.allFloat(oval, DL) ||
+        ((isa<CallBase>(oval) || isa<Argument>(oval)) &&
+         isOnlyFloatingPoint(oval->getType()) && !TR.anyPointer(oval))) {
       return Constant::getNullValue(getShadowType(oval->getType()));
     }
   }
