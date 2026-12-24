@@ -1012,7 +1012,9 @@ public:
 
     //! Store inverted pointer loads that need to be cached for use in reverse
     //! pass
-    if (TR.anyPointer(&I)) {
+    // A constant value has no placeholder. A shadow without its numbers may
+    // have been made for it already (invertPointerM).
+    if (TR.anyPointer(&I) && !gutils->isConstantValue(&I)) {
       auto found = gutils->invertedPointers.find(&I);
       if (found != gutils->invertedPointers.end()) {
         Instruction *placeholder = cast<Instruction>(&*found->second);
@@ -2336,9 +2338,12 @@ public:
       for (Value *arm : {orig_op1, orig_op2}) {
         if (gutils->isConstantValue(arm))
           continue;
+        auto &DL = gutils->oldFunc->getParent()->getDataLayout();
         const TypeTree TT = TR.query(arm), result = TR.query(&SI);
-        for (int b = 0; b < (int)size; ++b) {
-          if (!TT[{b}].isFloat() || result[{b}].isKnown())
+        for (unsigned b = 0, next; b < size; b = next) {
+          Type *number = TT[{(int)b}].isFloat();
+          next = b + (number ? DL.getTypeStoreSize(number).getFixedValue() : 1);
+          if (!number || result[{(int)b}].isKnown())
             continue;
           std::string str;
           raw_string_ostream ss(str);

@@ -7979,7 +7979,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
     Value *ifval = nullptr;
     {
       auto fval = arg->getFalseValue();
-      if (!runtimeActivity && TT[{-1}].isPossiblePointer() &&
+      if (!runtimeActivity && TT.anyPointer(fval, DL) &&
           !isa<UndefValue>(fval) && !isa<ConstantPointerNull>(fval) &&
           !isa<ConstantAggregateZero>(fval) && isConstantValue(fval)) {
         std::string str;
@@ -8353,7 +8353,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
           Value *preval = phi->getIncomingValue(j);
 
           Value *val = nullptr;
-          if (!runtimeActivity && TT[{-1}].isPossiblePointer() &&
+          if (!runtimeActivity && TT.anyPointer(preval, DL) &&
               !isa<UndefValue>(preval) && !isa<ConstantPointerNull>(preval) &&
               isConstantValue(preval)) {
             std::string str;
@@ -8428,7 +8428,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
           Value *preval = phi->getIncomingValue(i);
 
           Value *val = nullptr;
-          if (!runtimeActivity && TT[{-1}].isPossiblePointer() &&
+          if (!runtimeActivity && TT.anyPointer(preval, DL) &&
               !isa<UndefValue>(preval) && !isa<ConstantPointerNull>(preval) &&
               isConstantValue(preval)) {
             std::string str;
@@ -11658,6 +11658,8 @@ void GradientUtils::forceAugmentedReturns() {
         continue;
 
       if (isa<LoadInst>(inst)) {
+        if (isConstantValue(inst))
+          continue;
         IRBuilder<> BuilderZ(inst);
         getForwardBuilder(BuilderZ);
 #if LLVM_VERSION_MAJOR >= 18

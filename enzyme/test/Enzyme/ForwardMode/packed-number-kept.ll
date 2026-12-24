@@ -107,6 +107,20 @@ entry:
   ret void
 }
 
+; h ^ 1 with a flag that is written in the code
+define void @literal(ptr %x, ptr %out) {
+entry:
+  %vp = getelementptr i8, ptr %x, i64 4
+  %vf = load float, ptr %vp, align 4
+  %vi = bitcast float %vf to i32
+  %vz = zext i32 %vi to i64
+  %vs = shl nuw i64 %vz, 32
+  %h = or i64 %vs, 6
+  %k = xor i64 %h, 1
+  store i64 %k, ptr %out, align 4
+  ret void
+}
+
 ; Puts 7 into @dx, and 0 elsewhere
 define internal void @prepare() noinline {
 entry:
@@ -148,9 +162,13 @@ entry:
   call void @prepare()
   call void (...) @__enzyme_fwddiff(ptr @flipped, metadata !"enzyme_dup", ptr @x, ptr @dx, metadata !"enzyme_dup", ptr @out, ptr @dout)
   %flipped = call i32 @wrong()
+  call void @prepare()
+  call void (...) @__enzyme_fwddiff(ptr @literal, metadata !"enzyme_dup", ptr @x, ptr @dx, metadata !"enzyme_dup", ptr @out, ptr @dout)
+  %literal = call i32 @wrong()
   %r0 = add i32 %larger, %set
   %r1 = add i32 %r0, %cleared
   %r2 = add i32 %r1, %flipped
-  %r = add i32 %r2, %limited
+  %r3 = add i32 %r2, %literal
+  %r = add i32 %r3, %limited
   ret i32 %r
 }

@@ -2526,6 +2526,10 @@ void TypeAnalyzer::visitCmpInst(CmpInst &cmp) {
       Value *op = cmp.getOperand(i);
       if (holdsNumberBeside(dl, op->getType(), getAnalysis(op)))
         continue;
+      // Nor, byte by byte, about one of which nothing is known yet (byByte).
+      if (interprocedural.byByte && op->getType()->isIntegerTy() &&
+          !isa<Constant>(op) && !getAnalysis(op).isKnown())
+        continue;
       updateAnalysis(
           op,
           TypeTree(getAnalysis(cmp.getOperand(1 - i)).Inner0().PurgeAnything())
