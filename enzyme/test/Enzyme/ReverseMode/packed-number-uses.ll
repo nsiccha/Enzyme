@@ -3,13 +3,15 @@
 ; An integer that a function returns holds the count and the number of a C
 ; struct { int n; float v; }. An index computed from the count does not make the
 ; number an integer, a masked store of both hands the adjoint of the number back,
-; a selection against zero of which only the count is used keeps the two apart,
-; and a constant one can go into an aggregate. The program returns how many of the gradients are wrong.
+; a selection against zero or a sum of which only the count is used keeps the two
+; apart, llvm.expect passes the number on, and a constant one can go into an
+; aggregate. The program returns how many of the gradients are wrong.
 target datalayout = "e-m:e-i64:64-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-linux-gnu"
 
 declare double @__enzyme_autodiff(...)
 declare void @llvm.masked.store.v2i32.p0(<2 x i32>, ptr, i32, <2 x i1>)
+declare i64 @llvm.expect.i64(i64, i64)
 
 @x = internal global [3 x float] [float 3.000000e+00, float 5.000000e+00, float 1.000000e+00]
 @dx = internal global [3 x float] zeroinitializer
@@ -72,6 +74,32 @@ entry:
   ret double %r
 }
 
+; ((x[2] > 0) + 1) * x[1]
+define double @added(ptr %x) {
+entry:
+  %h = call i64 @pack(ptr %x)
+  %k = add i64 %h, 1
+  %i = getelementptr float, ptr %x, i64 1
+  %v = load float, ptr %i, align 4
+  %t = trunc i64 %k to i32
+  %n = sitofp i32 %t to float
+  %m = fmul float %n, %v
+  %r = fpext float %m to double
+  ret double %r
+}
+
+; x[0] * x[0]
+define double @expected(ptr %x) {
+entry:
+  %h = call i64 @pack(ptr %x)
+  %k = call i64 @llvm.expect.i64(i64 %h, i64 0)
+  %u = lshr i64 %k, 32
+  %t = trunc i64 %u to i32
+  %v = bitcast i32 %t to float
+  %r = fpext float %v to double
+  ret double %r
+}
+
 ; 7 * 2 * x[1]
 define double @constant(ptr %x) {
 entry:
@@ -127,8 +155,14 @@ entry:
   %ws = call i32 @wrong(float 0.000000e+00, float 1.000000e+00)
   %k = call double (...) @__enzyme_autodiff(ptr @constant, ptr @x, ptr @dx)
   %wk = call i32 @wrong(float 0.000000e+00, float 1.400000e+01)
+  %a = call double (...) @__enzyme_autodiff(ptr @added, ptr @x, ptr @dx)
+  %wa = call i32 @wrong(float 0.000000e+00, float 2.000000e+00)
+  %e = call double (...) @__enzyme_autodiff(ptr @expected, ptr @x, ptr @dx)
+  %we = call i32 @wrong(float 6.000000e+00, float 0.000000e+00)
   %r0 = add i32 %wi, %wm
   %r1 = add i32 %r0, %ws
-  %r = add i32 %r1, %wk
+  %r2 = add i32 %r1, %wk
+  %r3 = add i32 %r2, %wa
+  %r = add i32 %r3, %we
   ret i32 %r
 }

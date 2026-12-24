@@ -6341,6 +6341,17 @@ Function *PreProcessCache::preprocessForClone(Function *F,
   NewF->addFnAttr(Attribute::MustProgress);
   setFullWillReturn(NewF);
 
+  // llvm.expect only says which value is likely and returns its argument. As a
+  // call without a derivative it would lose that of a number packed into it.
+  for (auto &I : llvm::make_early_inc_range(instructions(NewF))) {
+    auto II = dyn_cast<IntrinsicInst>(&I);
+    if (!II || (II->getIntrinsicID() != Intrinsic::expect &&
+                II->getIntrinsicID() != Intrinsic::expect_with_probability))
+      continue;
+    II->replaceAllUsesWith(II->getArgOperand(0));
+    II->eraseFromParent();
+  }
+
   if (EnzymePreopt) {
     if (EnzymeInline) {
       ForceRecursiveInlining(NewF, /*Limit*/ EnzymeInlineCount);

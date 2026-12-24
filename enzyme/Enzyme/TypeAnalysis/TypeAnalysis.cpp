@@ -4198,10 +4198,14 @@ void TypeAnalyzer::visitSelectInst(SelectInst &I) {
               auto isInt = [](ConcreteType CT) {
                 return CT == BaseType::Integer || CT == BaseType::Anything;
               };
+              // From memoryRetry step 1 a byte without a type may be part of
+              // one.
+              bool strict = interprocedural.memoryRetry >= 1;
               bool holdsNumber = false;
               if (I.getType()->isIntegerTy())
                 for (int i = 0; i < size; ++i)
-                  holdsNumber |= T[{i}].isFloat() || F[{i}].isFloat();
+                  holdsNumber |= T[{i}].isFloat() || F[{i}].isFloat() ||
+                                 (strict && (!isInt(T[{i}]) || !isInt(F[{i}])));
               if (!holdsNumber)
                 vd = TypeTree(BaseType::Integer).Only(-1, &I);
               for (int i = 0; holdsNumber && i < size; ++i) {
@@ -4961,6 +4965,10 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
       if (!hasOneType(dl, T, RHS))
         AnalysisRHS = TypeTree();
     }
+    // Nor is it that of the operands, but only from memoryRetry step 1 is a
+    // byte without a type taken for something else.
+    if (interprocedural.memoryRetry >= 1 && !hasOneType(dl, T, Ret))
+      AnalysisRet = TypeTree();
 
     // LLVM hoists the part `offset - src` of an overlap check
     // `dst - src + offset < size` out of a loop. That part holds an address

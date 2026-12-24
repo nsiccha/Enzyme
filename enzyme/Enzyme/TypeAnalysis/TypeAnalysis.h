@@ -527,7 +527,9 @@ public:
   /// analysis; from step 1, storing a value records in memory only what kind
   /// each stored byte holds (a float, an integer, a pointer) and not what a
   /// pointer stored there points to; at step 2, loading a value exchanges
-  /// only that with memory too.
+  /// only that with memory too. From step 1, the type of the first bytes of an
+  /// integer also says nothing about bytes whose type is not known: they may
+  /// hold a number packed beside it.
   unsigned memoryRetry = 0;
 
   /// Whether an analysis under way raised a conflict that a later step may
