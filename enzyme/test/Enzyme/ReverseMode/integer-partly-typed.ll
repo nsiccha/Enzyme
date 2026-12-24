@@ -102,7 +102,7 @@ entry:
   ret double %r
 }
 
-; int(c) * v * x[0] * x[1], where the bits of v are widened, and c is added
+; int(c) * v * x[0] * x[1], where the bits of v are widened, or 0, and c is added
 define double @key(ptr %x) {
 entry:
   %x1p = getelementptr double, ptr %x, i64 1
@@ -117,7 +117,15 @@ entry:
   %b = bitcast float %v to i32
   %z = zext i32 %b to i64
   %a = zext i32 %c to i64
-  %k = add i64 %z, %a
+  %p = icmp eq i32 %c, 0
+  br i1 %p, label %none, label %sum
+
+none:
+  br label %sum
+
+sum:
+  %h = phi i64 [ %z, %entry ], [ 0, %none ]
+  %k = add i64 %h, %a
   %m = call ptr @malloc(i64 8)
   store i64 %k, ptr %m, align 8, !tbaa !0
   %r0 = fmul double %x0, %e

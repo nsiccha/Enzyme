@@ -49,6 +49,7 @@
 #include "llvm/IR/InstIterator.h"
 
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/KnownBits.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -5121,9 +5122,10 @@ void TypeAnalyzer::checkPackedNumbers() {
     int size = dl.getTypeSizeInBits(V.getType()) / 8;
     // A float that is widened with zeros has its type in all bytes.
     auto isZero = [&](int at, int bytes) {
-      return V.getType()->isIntegerTy() && structurallyZeroBits(&V)
-                                               .extractBits(8 * bytes, 8 * at)
-                                               .isAllOnes();
+      return V.getType()->isIntegerTy() &&
+             (structurallyZeroBits(&V) | computeKnownBits(&V, dl).Zero)
+                 .extractBits(8 * bytes, 8 * at)
+                 .isAllOnes();
     };
     for (int at = 0; at < size;) {
       ConcreteType CT = found->second[{at}];
