@@ -1,8 +1,9 @@
 ; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme" -S | FileCheck %s; fi
 
-; The call is marked as an inactive instruction, although what it returns is
-; used. Nothing flows through such a call, so its reverse does not get the
-; shadow of x, which it would add to (inactive-call-argument-shadow.ll).
+; The call is marked as an inactive instruction, although the numbers it returns
+; are used. Its reverse adds to the shadow of x, so it gets that shadow, as in
+; inactive-call-argument-shadow.ll. The tangent flows through the call in forward
+; mode, too.
 target datalayout = "e-m:e-i64:64-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-linux-gnu"
 
@@ -38,5 +39,5 @@ entry:
 !0 = !{}
 
 ; CHECK: define internal void @diffef(
-; CHECK-NOT: call void @diffescaled(ptr %x, ptr %"x'"
+; CHECK: call void @diffescaled(ptr %x, ptr %"x'", { ptr, ptr } %{{.*}})
 ; CHECK: ret void

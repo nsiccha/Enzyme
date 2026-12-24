@@ -61,6 +61,12 @@ StringMap<std::function<bool(const CallInst *, const GradientUtils *,
                              const Value *, bool, DerivativeMode, bool &)>>
     customDiffUseHandlers;
 
+static bool allocationNeededInReverse(const GradientUtils *gutils,
+                                      CallBase &call, QueryType qtype,
+                                      const Value *val);
+
+static bool hasRuleInstead(const CallBase &call, const TargetLibraryInfo &TLI);
+
 bool DifferentialUseAnalysis::is_use_directly_needed_in_reverse(
     const GradientUtils *gutils, const Value *val, DerivativeMode mode,
     const Instruction *user,
@@ -813,19 +819,23 @@ bool DifferentialUseAnalysis::is_use_directly_needed_in_reverse(
         return true;
       }
 
-      // The reverse of a call that is an inactive instruction is still called
-      // if the shadow of what the call returns is used, with the shadows of
-      // its arguments. The other modes ask for that shadow below. This cannot
-      // recurse, as it asks whether the forward pass uses the shadow.
-      if (!inst_cv && mode == DerivativeMode::ReverseModeGradient) {
-        if (auto CB = dyn_cast<CallBase>(const_cast<Instruction *>(user))) {
-          if (inactiveCallUsesShadowsInReverse(gutils, *CB)) {
-            if (EnzymePrintDiffUse)
-              llvm::errs() << " Need: shadow of " << *val
-                           << " in reverse of inactive call " << *user << "\n";
-            return true;
-          }
-        }
+      // The augmented primal and the reverse of a call that is an inactive
+      // instruction are still called, with the shadows of its arguments, if the
+      // shadow of what the call returns is used or to free what the callee
+      // allocates. For the forward pass, the use of the returned shadow is
+      // asked for below.
+      auto CB = dyn_cast<CallBase>(const_cast<Instruction *>(user));
+      bool forward = mode == DerivativeMode::ReverseModePrimal ||
+                     mode == DerivativeMode::ReverseModeCombined;
+      if (!inst_cv && CB && !hasRuleInstead(*CB, gutils->TLI) &&
+          ((forward && allocationNeededInReverse(gutils, *CB, qtype, val)) ||
+           (mode == DerivativeMode::ReverseModeGradient &&
+            inactiveCallMayUseShadowsInReverse(gutils, *CB) &&
+            !callShouldNotUseDerivative(gutils, *CB, qtype, val)))) {
+        if (EnzymePrintDiffUse)
+          llvm::errs() << " Need: shadow of " << *val << " for inactive call "
+                       << *user << "\n";
+        return true;
       }
     }
 
@@ -1278,6 +1288,167 @@ void DifferentialUseAnalysis::minCut(const DataLayout &DL, LoopInfo &OrigLI,
   return;
 }
 
+// The search of allocationNeededInReverse, which remembers its answers.
+static bool findAllocationNeededInReverse(const GradientUtils *gutils,
+                                          CallBase &call, QueryType qtype,
+                                          const Value *val) {
+  // if there is an escaping allocation, which is deduced needed in
+  // reverse pass, we need to do the recursive procedure to perform the
+  // free.
+  bool escapingNeededAllocation = false;
+
+  // First, some calls may be marked, non escaping. If that's the case, we
+  // can avoid unnecessary work.
+  if (!isNoEscapingAllocation(&call)) {
+
+    // If the function being called has a definition, check if any of the
+    // subcalls can allocate.
+    if (auto F = getFunctionFromCall(&call)) {
+      SmallVector<Function *, 1> todo = {F};
+      SmallPtrSet<Function *, 1> done;
+      bool seenAllocation = false;
+      while (todo.size() && !seenAllocation) {
+        auto cur = todo.pop_back_val();
+        if (done.count(cur))
+          continue;
+        done.insert(cur);
+        // assume empty functions allocate.
+        if (cur->empty()) {
+          // unless they are marked
+          if (isNoEscapingAllocation(cur))
+            continue;
+          seenAllocation = true;
+          break;
+        }
+        auto UR = getGuaranteedUnreachable(cur);
+        for (auto &BB : *cur) {
+          if (UR.count(&BB))
+            continue;
+          for (auto &I : BB)
+            if (auto CB = dyn_cast<CallBase>(&I)) {
+              if (isNoEscapingAllocation(CB))
+                continue;
+              if (isAllocationCall(CB, gutils->TLI)) {
+                seenAllocation = true;
+                goto finish;
+              }
+              if (auto F = getFunctionFromCall(CB)) {
+                todo.push_back(F);
+                continue;
+              }
+              // Conservatively assume indirect functions allocate.
+              seenAllocation = true;
+              goto finish;
+            }
+        }
+      finish:;
+        if (!seenAllocation)
+          goto doneEscapeCheck;
+      }
+
+      // Next, test if any allocation could be stored into one of the
+      // arguments.
+      for (unsigned i = 0; i < call.arg_size(); ++i) {
+        Value *a = call.getOperand(i);
+
+        if (EnzymeJuliaAddrLoad && isSpecialPtr(a->getType()))
+          continue;
+
+        if (!gutils->TR.anyPointer(a))
+          continue;
+
+        const auto &vd = gutils->TR.query(a);
+
+        if (!vd[{-1, -1}].isPossiblePointer())
+          continue;
+
+        if (isReadOnly(&call, i))
+          continue;
+
+        // An allocation could only be needed in the reverse pass if it
+        // escapes into an argument. However, is the parameter by which it
+        // escapes could capture the pointer, the rest of Enzyme's caching
+        // mechanisms cannot assume that the allocation itself is
+        // reloadable, since it may have been captured and overwritten
+        // elsewhere.
+        // TODO: this justification will need revisiting in the future as
+        // the caching algorithm becomes increasingly sophisticated.
+        if (!isNoCapture(&call, i))
+          continue;
+
+        escapingNeededAllocation = true;
+        goto doneEscapeCheck;
+        break;
+      }
+
+      // Finally, test if the return is a potential pointer, and needed for
+      // the reverse pass.
+      if (EnzymeGlobalActivity) {
+        escapingNeededAllocation = true;
+        goto doneEscapeCheck;
+      }
+
+      // Not a pointer
+      if (!gutils->TR.anyPointer(&call)) {
+        goto doneEscapeCheck;
+      }
+      // GC'd pointer, not needed to be explicitly free'd
+      if (EnzymeJuliaAddrLoad && isSpecialPtr(call.getType())) {
+        goto doneEscapeCheck;
+      }
+
+      std::map<UsageKey, bool> CacheResults =
+          gutils->populateSeenFromKnownRecompute();
+      // to avoid an infinite loop, we assume this is needed by
+      // marking the query that led us.
+      if (val)
+        CacheResults[UsageKey(val, qtype)] = true;
+
+      auto found = gutils->knownRecomputeHeuristic.find(&call);
+      if (found != gutils->knownRecomputeHeuristic.end()) {
+        if (!found->second) {
+          CacheResults.erase(UsageKey(&call, QueryType::Primal));
+          escapingNeededAllocation =
+              DifferentialUseAnalysis::is_value_needed_in_reverse<
+                  QueryType::Primal>(gutils, &call,
+                                     DerivativeMode::ReverseModeGradient,
+                                     CacheResults, gutils->notForAnalysis);
+        }
+      } else {
+        escapingNeededAllocation =
+            DifferentialUseAnalysis::is_value_needed_in_reverse<
+                QueryType::Primal>(gutils, &call,
+                                   DerivativeMode::ReverseModeGradient,
+                                   CacheResults, gutils->notForAnalysis);
+      }
+    }
+  }
+
+doneEscapeCheck:;
+  return escapingNeededAllocation;
+}
+
+// Whether the reverse of the inactive `call` has to run to free what the callee
+// allocates. This can depend on the calls that use the result, for which the
+// search asks the same. The answers are kept until the first question is
+// answered: a call that is asked for again, as its result is used in a loop,
+// counts as needed, and no answer is searched for twice.
+static bool allocationNeededInReverse(const GradientUtils *gutils,
+                                      CallBase &call, QueryType qtype,
+                                      const Value *val) {
+  auto &answers = gutils->allocationNeededAnswers;
+  auto known = answers.try_emplace(&call, true);
+  if (!known.second)
+    return known.first->second;
+  bool first = answers.size() == 1;
+  bool needed = findAllocationNeededInReverse(gutils, call, qtype, val);
+  if (first)
+    answers.clear();
+  else
+    answers[&call] = needed;
+  return needed;
+}
+
 bool DifferentialUseAnalysis::callShouldNotUseDerivative(
     const GradientUtils *gutils, CallBase &call, QueryType qtype,
     const Value *val) {
@@ -1291,144 +1462,9 @@ bool DifferentialUseAnalysis::callShouldNotUseDerivative(
       gutils->isConstantInstruction(&call) &&
       (gutils->isConstantValue(&call) || !shadowReturnUsed);
   if (useConstantFallback && gutils->mode != DerivativeMode::ForwardMode &&
-      gutils->mode != DerivativeMode::ForwardModeError) {
-
-    // if there is an escaping allocation, which is deduced needed in
-    // reverse pass, we need to do the recursive procedure to perform the
-    // free.
-    bool escapingNeededAllocation = false;
-
-    // First, some calls may be marked, non escaping. If that's the case, we
-    // can avoid unnecessary work.
-    if (!isNoEscapingAllocation(&call)) {
-
-      // If the function being called has a definition, check if any of the
-      // subcalls can allocate.
-      if (auto F = getFunctionFromCall(&call)) {
-        SmallVector<Function *, 1> todo = {F};
-        SmallPtrSet<Function *, 1> done;
-        bool seenAllocation = false;
-        while (todo.size() && !seenAllocation) {
-          auto cur = todo.pop_back_val();
-          if (done.count(cur))
-            continue;
-          done.insert(cur);
-          // assume empty functions allocate.
-          if (cur->empty()) {
-            // unless they are marked
-            if (isNoEscapingAllocation(cur))
-              continue;
-            seenAllocation = true;
-            break;
-          }
-          auto UR = getGuaranteedUnreachable(cur);
-          for (auto &BB : *cur) {
-            if (UR.count(&BB))
-              continue;
-            for (auto &I : BB)
-              if (auto CB = dyn_cast<CallBase>(&I)) {
-                if (isNoEscapingAllocation(CB))
-                  continue;
-                if (isAllocationCall(CB, gutils->TLI)) {
-                  seenAllocation = true;
-                  goto finish;
-                }
-                if (auto F = getFunctionFromCall(CB)) {
-                  todo.push_back(F);
-                  continue;
-                }
-                // Conservatively assume indirect functions allocate.
-                seenAllocation = true;
-                goto finish;
-              }
-          }
-        finish:;
-          if (!seenAllocation)
-            goto doneEscapeCheck;
-        }
-
-        // Next, test if any allocation could be stored into one of the
-        // arguments.
-        for (unsigned i = 0; i < call.arg_size(); ++i) {
-          Value *a = call.getOperand(i);
-
-          if (EnzymeJuliaAddrLoad && isSpecialPtr(a->getType()))
-            continue;
-
-          if (!gutils->TR.anyPointer(a))
-            continue;
-
-          const auto &vd = gutils->TR.query(a);
-
-          if (!vd[{-1, -1}].isPossiblePointer())
-            continue;
-
-          if (isReadOnly(&call, i))
-            continue;
-
-          // An allocation could only be needed in the reverse pass if it
-          // escapes into an argument. However, is the parameter by which it
-          // escapes could capture the pointer, the rest of Enzyme's caching
-          // mechanisms cannot assume that the allocation itself is
-          // reloadable, since it may have been captured and overwritten
-          // elsewhere.
-          // TODO: this justification will need revisiting in the future as
-          // the caching algorithm becomes increasingly sophisticated.
-          if (!isNoCapture(&call, i))
-            continue;
-
-          escapingNeededAllocation = true;
-          goto doneEscapeCheck;
-          break;
-        }
-
-        // Finally, test if the return is a potential pointer, and needed for
-        // the reverse pass.
-        if (EnzymeGlobalActivity) {
-          escapingNeededAllocation = true;
-          goto doneEscapeCheck;
-        }
-
-        // Not a pointer
-        if (!gutils->TR.anyPointer(&call)) {
-          goto doneEscapeCheck;
-        }
-        // GC'd pointer, not needed to be explicitly free'd
-        if (EnzymeJuliaAddrLoad && isSpecialPtr(call.getType())) {
-          goto doneEscapeCheck;
-        }
-
-        std::map<UsageKey, bool> CacheResults =
-            gutils->populateSeenFromKnownRecompute();
-        // to avoid an infinite loop, we assume this is needed by
-        // marking the query that led us.
-        if (val)
-          CacheResults[UsageKey(val, qtype)] = true;
-
-        auto found = gutils->knownRecomputeHeuristic.find(&call);
-        if (found != gutils->knownRecomputeHeuristic.end()) {
-          if (!found->second) {
-            CacheResults.erase(UsageKey(&call, QueryType::Primal));
-            escapingNeededAllocation =
-                DifferentialUseAnalysis::is_value_needed_in_reverse<
-                    QueryType::Primal>(gutils, &call,
-                                       DerivativeMode::ReverseModeGradient,
-                                       CacheResults, gutils->notForAnalysis);
-          }
-        } else {
-          escapingNeededAllocation =
-              DifferentialUseAnalysis::is_value_needed_in_reverse<
-                  QueryType::Primal>(gutils, &call,
-                                     DerivativeMode::ReverseModeGradient,
-                                     CacheResults, gutils->notForAnalysis);
-        }
-      }
-    }
-
-  doneEscapeCheck:;
-    if (escapingNeededAllocation)
-      useConstantFallback = false;
-  }
+      gutils->mode != DerivativeMode::ForwardModeError &&
+      allocationNeededInReverse(gutils, call, qtype, val))
+    useConstantFallback = false;
   return useConstantFallback;
 }
 
@@ -1470,31 +1506,26 @@ static bool mayUseShadowsInReverse(const CallBase &call,
   return false;
 }
 
-bool DifferentialUseAnalysis::inactiveCallUsesShadowsInReverse(
-    const GradientUtils *gutils, CallBase &call) {
-  if (!gutils->isConstantInstruction(&call) || gutils->isConstantValue(&call))
-    return false;
-  // The user says that nothing flows through this call, whatever it returns.
-  if (hasMetadata(&call, "enzyme_inactive_inst") ||
-      call.hasFnAttr("enzyme_inactive_inst"))
-    return false;
-  // Without a body, the name stands for a rule, which takes care of the
-  // shadows. With one, as many functions of the C++ library have, it is
-  // differentiated like any other.
+// Whether a rule takes care of the shadows in place of the derivative of the
+// function that `call` runs. Without a body, the name stands for a rule. With
+// one, as many functions of the C++ library have, the function is
+// differentiated like any other, unless a rule was registered for it.
+static bool hasRuleInstead(const CallBase &call, const TargetLibraryInfo &TLI) {
+  auto name = getFuncNameFromCall(&call);
+  if (customCallHandlers.count(name))
+    return true;
   auto F = getFunctionFromCall(&call);
-  if ((!F || F->empty()) &&
-      mayHaveRuleByName(getFuncNameFromCall(&call), gutils->TLI))
+  return (!F || F->empty()) && mayHaveRuleByName(name, TLI);
+}
+
+bool DifferentialUseAnalysis::inactiveCallMayUseShadowsInReverse(
+    const GradientUtils *gutils, CallBase &call) {
+  if (!gutils->isConstantInstruction(&call) ||
+      hasRuleInstead(call, gutils->TLI))
     return false;
   // The shadows are right for any callee, but not every callee needs them.
   unsigned budget = 1000;
-  if (!mayUseShadowsInReverse(call, gutils->TLI, budget))
-    return false;
-  bool shadowReturnUsed = false;
-  auto smode = gutils->mode;
-  if (smode == DerivativeMode::ReverseModeGradient)
-    smode = DerivativeMode::ReverseModePrimal;
-  (void)gutils->getReturnDiffeType(&call, nullptr, &shadowReturnUsed, smode);
-  return shadowReturnUsed;
+  return mayUseShadowsInReverse(call, gutils->TLI, budget);
 }
 
 bool isOnlyFloatingPoint(Type *T) {

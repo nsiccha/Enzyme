@@ -764,11 +764,11 @@ bool callShouldNotUseDerivative(const GradientUtils *gutils,
                                 llvm::CallBase &orig, QueryType qtype,
                                 const llvm::Value *val);
 
-//! Whether `call` is an inactive instruction whose reverse gets the shadows of
-//! its arguments, because the shadow of what it returns is used. It does not
-//! get them if the callee only loads pointers and stores nothing.
-bool inactiveCallUsesShadowsInReverse(const GradientUtils *gutils,
-                                      llvm::CallBase &call);
+//! Whether `call` is an inactive instruction whose reverse, if it is called at
+//! all, may use the shadows of the arguments. It does not if the callee only
+//! loads pointers and stores nothing.
+bool inactiveCallMayUseShadowsInReverse(const GradientUtils *gutils,
+                                        llvm::CallBase &call);
 
 }; // namespace DifferentialUseAnalysis
 
