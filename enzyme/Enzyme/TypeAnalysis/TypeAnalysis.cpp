@@ -4191,7 +4191,25 @@ void TypeAnalyzer::visitSelectInst(SelectInst &I) {
           if ((t == BaseType::Integer || t == BaseType::Anything) &&
               (f == BaseType::Integer || f == BaseType::Anything)) {
             if (mustRemainInteger(&I)) {
-              vd = TypeTree(BaseType::Integer).Only(-1, &I);
+              // A number packed beside the integer stays one.
+              int size = (DL.getTypeSizeInBits(I.getType()) + 7) / 8;
+              const TypeTree &T = getAnalysis(I.getTrueValue());
+              const TypeTree &F = getAnalysis(I.getFalseValue());
+              auto isInt = [](ConcreteType CT) {
+                return CT == BaseType::Integer || CT == BaseType::Anything;
+              };
+              bool holdsNumber = false;
+              if (I.getType()->isIntegerTy())
+                for (int i = 0; i < size; ++i)
+                  holdsNumber |= T[{i}].isFloat() || F[{i}].isFloat();
+              if (!holdsNumber)
+                vd = TypeTree(BaseType::Integer).Only(-1, &I);
+              for (int i = 0; holdsNumber && i < size; ++i) {
+                if (!isInt(T[{i}]) || !isInt(F[{i}]))
+                  continue;
+                vd.remove({i});
+                vd.insert({i}, BaseType::Integer);
+              }
             }
           }
         }
@@ -4741,6 +4759,26 @@ static Type *packedFloatLanes(const DataLayout &dl, Type *T,
   }
 }
 
+/// Whether the type of the first byte of an integer is that of all its bytes,
+/// as far as it is known at all.
+static bool hasOneType(const DataLayout &dl, Type *T, const TypeTree &TT) {
+  if (!T || !T->isIntegerTy() || TT[{-1}].isKnown())
+    return true;
+  ConcreteType first = TT[{0}];
+  if (!first.isKnown())
+    return true;
+  int size = (dl.getTypeSizeInBits(T) + 7) / 8;
+  int step = 1;
+  if (auto FT = first.isFloat())
+    step = (dl.getTypeSizeInBits(FT) + 7) / 8;
+  else if (first == BaseType::Pointer)
+    step = dl.getPointerSize();
+  for (int i = step; i < size; i += step)
+    if (TT[{i}] != first)
+      return false;
+  return true;
+}
+
 /// The type of an integer whose bytes an or or a shift by a constant only moves
 /// around, as where a { float, int } is packed into an i64 with zext, shl and
 /// or, and its int taken out again with lshr. The parts differ in type, so each
@@ -4914,6 +4952,15 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
     auto AnalysisLHS = LHS.Data0();
     auto AnalysisRHS = RHS.Data0();
     auto AnalysisRet = Ret.Data0();
+
+    // The type of the first byte is not that of the sum if the operand holds a
+    // number beside something else.
+    if (Opcode == BinaryOperator::Add || Opcode == BinaryOperator::Sub) {
+      if (!hasOneType(dl, T, LHS))
+        AnalysisLHS = TypeTree();
+      if (!hasOneType(dl, T, RHS))
+        AnalysisRHS = TypeTree();
+    }
 
     // LLVM hoists the part `offset - src` of an overlap check
     // `dst - src + offset < size` out of a loop. That part holds an address

@@ -2845,15 +2845,16 @@ public:
         // aggregate, or a vector whose other elements are zero, which counts as
         // Anything as a whole. A constant one receives no adjoint.
         auto inserted = iv->getInsertedValueOperand();
-        if (!gutils->isConstantValue(inserted) &&
-            TR.anyFloat(inserted, /*anythingIsFloat*/ false)) {
-          floatingInsertion = true;
-          break;
-        }
-        auto it = TR.intType(size0, inserted, iv, gutils, /*err*/ nullptr);
-        if (it.isFloat() || !it.isKnown()) {
-          floatingInsertion = true;
-          break;
+        if (!gutils->isConstantValue(inserted)) {
+          if (TR.anyFloat(inserted, /*anythingIsFloat*/ false)) {
+            floatingInsertion = true;
+            break;
+          }
+          auto it = TR.intType(size0, inserted, iv, gutils, /*err*/ nullptr);
+          if (it.isFloat() || !it.isKnown()) {
+            floatingInsertion = true;
+            break;
+          }
         }
         Value *val = iv->getAggregateOperand();
         if (gutils->isConstantValue(val))
