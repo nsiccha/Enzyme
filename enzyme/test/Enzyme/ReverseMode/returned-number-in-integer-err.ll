@@ -42,4 +42,4 @@ entry:
   ret double %r
 }
 
-; CHECK: cannot find shadow for   %m = fmul float %v, %v
+; CHECK: No derivative available for the result of an indirect call, which holds more than floating-point numbers
