@@ -2328,6 +2328,26 @@ public:
                   orig_op1->getType()) +
               7) /
              8;
+
+    // A selection between an integer that holds a number and a value of unknown
+    // type has no type either. What uses it may drop the adjoint of the number
+    // without a message.
+    if (SI.getType()->isIntegerTy())
+      for (Value *arm : {orig_op1, orig_op2}) {
+        if (gutils->isConstantValue(arm))
+          continue;
+        const TypeTree TT = TR.query(arm), result = TR.query(&SI);
+        for (int b = 0; b < (int)size; ++b) {
+          if (!TT[{b}].isFloat() || result[{b}].isKnown())
+            continue;
+          std::string str;
+          raw_string_ostream ss(str);
+          ss << "Cannot deduce type of selection " << SI
+             << ", which may hold the number at byte " << b << " of " << *arm;
+          EmitNoTypeError(ss.str(), SI, gutils, Builder2);
+          return;
+        }
+      }
     // Required loopy phi = [in, BO, BO, ..., BO]
     //  1) phi is only used in this B0
     //  2) BO dominates all latches
@@ -7281,19 +7301,36 @@ public:
       return -1;
     auto &DL = gutils->oldFunc->getParent()->getDataLayout();
     unsigned bits = DL.getTypeSizeInBits(BO.getType());
+    if (bits % 8 != 0)
+      return -1;
+    const TypeTree result = TR.query(&BO);
     for (int i = 0; i < 2; ++i) {
       auto CI = dyn_cast<ConstantInt>(BO.getOperand(1 - i));
-      if (!CI || bits % 8 != 0)
+      if (!CI)
         continue;
       Value *x = BO.getOperand(i);
       const TypeTree TT = TR.query(x);
-      Type *FT = TR.addingType(bits / 8, x);
-      if (!FT || bits % DL.getTypeSizeInBits(FT) != 0)
-        continue;
       APInt changed =
           opcode == Instruction::And ? ~CI->getValue() : CI->getValue();
-      if (changed.isSubsetOf(bitsOfKnownType(TT, x->getType(), {},
-                                             /*numbers*/ false, DL)))
+      if (!changed.isSubsetOf(bitsOfKnownType(TT, x->getType(), {},
+                                              /*numbers*/ false, DL)))
+        continue;
+      // Where the type of the result is not known, what uses it may drop the
+      // adjoint without a message.
+      Type *number = nullptr;
+      bool known = true;
+      for (unsigned b = 0; b < bits / 8 && known;) {
+        ConcreteType CT = TT[{(int)b}], RT = result[{(int)b}];
+        known = CT.isKnown() && RT.isKnown();
+        unsigned size = CT == BaseType::Pointer ? DL.getPointerSize() : 1;
+        if (Type *FT = CT.isFloat()) {
+          known &= RT == CT && (!number || number == FT);
+          number = FT;
+          size = (DL.getTypeSizeInBits(FT) + 7) / 8;
+        }
+        b += size;
+      }
+      if (known && number && bits % DL.getTypeSizeInBits(number) == 0)
         return i;
     }
     return -1;

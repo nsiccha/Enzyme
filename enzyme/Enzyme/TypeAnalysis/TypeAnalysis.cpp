@@ -2512,20 +2512,26 @@ void TypeAnalyzer::visitConstantExpr(ConstantExpr &CE) {
   I->eraseFromParent();
 }
 
+static bool holdsNumberBeside(const DataLayout &dl, Type *T,
+                              const TypeTree &TT);
+
 void TypeAnalyzer::visitCmpInst(CmpInst &cmp) {
   // No directionality check needed as always true
   updateAnalysis(&cmp, TypeTree(BaseType::Integer).Only(-1, &cmp), &cmp);
   if (direction & UP) {
-    updateAnalysis(
-        cmp.getOperand(0),
-        TypeTree(getAnalysis(cmp.getOperand(1)).Inner0().PurgeAnything())
-            .Only(-1, &cmp),
-        &cmp);
-    updateAnalysis(
-        cmp.getOperand(1),
-        TypeTree(getAnalysis(cmp.getOperand(0)).Inner0().PurgeAnything())
-            .Only(-1, &cmp),
-        &cmp);
+    // What the first byte of the other operand holds says nothing about an
+    // integer that is known to hold a number beside other values.
+    auto &dl = fntypeinfo.Function->getParent()->getDataLayout();
+    for (int i = 0; i < 2; ++i) {
+      Value *op = cmp.getOperand(i);
+      if (holdsNumberBeside(dl, op->getType(), getAnalysis(op)))
+        continue;
+      updateAnalysis(
+          op,
+          TypeTree(getAnalysis(cmp.getOperand(1 - i)).Inner0().PurgeAnything())
+              .Only(-1, &cmp),
+          &cmp);
+    }
   }
 }
 
@@ -4106,9 +4112,6 @@ void TypeAnalyzer::visitBitCastInst(BitCastInst &I) {
     updateAnalysis(I.getOperand(0), getAnalysis(&I), &I);
 }
 
-static bool holdsNumberBeside(const DataLayout &dl, Type *T,
-                              const TypeTree &TT);
-
 void TypeAnalyzer::visitSelectInst(SelectInst &I) {
   if (direction & UP) {
     auto Data = getAnalysis(&I).PurgeAnything();
@@ -5187,12 +5190,9 @@ void TypeAnalyzer::checkPackedNumbers() {
       if (!leaves)
         continue;
       const TypeTree &TT = getAnalysis(V);
-      // Nothing is known of a selection between the number and a value of
-      // unknown type. A store of it would drop the adjoint without a message.
-      bool drops = isa<StoreInst>(I) && isa<SelectInst>(V);
       bool lost = false;
       for (int b = at; b < at + size; ++b)
-        lost |= isIntegerByte(TT[{b}]) || (drops && !TT[{b}].isKnown());
+        lost |= isIntegerByte(TT[{b}]);
       if (!lost)
         continue;
       interprocedural.tookPart = true;
