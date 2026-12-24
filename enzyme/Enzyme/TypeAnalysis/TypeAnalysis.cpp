@@ -4816,6 +4816,22 @@ static ByteTypes compareBytes(const DataLayout &dl, Type *T,
   return result;
 }
 
+/// Whether all that is known of an integer is that some of its bytes are zero.
+/// That says nothing about the others.
+static bool onlyZerosKnown(const DataLayout &dl, Type *T, const TypeTree &TT) {
+  if (!T || !T->isIntegerTy() || TT[{-1}].isKnown())
+    return false;
+  int size = (dl.getTypeSizeInBits(T) + 7) / 8;
+  bool unknown = false;
+  for (int i = 0; i < size; ++i) {
+    ConcreteType CT = TT[{i}];
+    if (CT.isKnown() && CT != BaseType::Anything)
+      return false;
+    unknown |= !CT.isKnown();
+  }
+  return unknown;
+}
+
 /// Where a byte of the result of an operator comes from: an operand, or one of
 /// these, and its place there
 using ByteSource = std::pair<int, int>;
@@ -5103,10 +5119,16 @@ void TypeAnalyzer::checkPackedNumbers() {
     if (found == analysis.end())
       return;
     int size = dl.getTypeSizeInBits(V.getType()) / 8;
+    // A float that is widened with zeros has its type in all bytes.
+    auto isZero = [&](int at, int bytes) {
+      return V.getType()->isIntegerTy() && structurallyZeroBits(&V)
+                                               .extractBits(8 * bytes, 8 * at)
+                                               .isAllOnes();
+    };
     for (int at = 0; at < size;) {
       ConcreteType CT = found->second[{at}];
       int bytes = bytesOfType(dl, CT);
-      if (CT.isFloat() && at + bytes <= size)
+      if (CT.isFloat() && at + bytes <= size && !isZero(at, bytes))
         numbers.insert({&V, {at, bytes}});
       at += bytes;
     }
@@ -5248,6 +5270,12 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
     auto AnalysisLHS = LHS.Data0();
     auto AnalysisRHS = RHS.Data0();
     auto AnalysisRet = Ret.Data0();
+    if (onlyZerosKnown(dl, T, LHS))
+      AnalysisLHS = TypeTree();
+    if (onlyZerosKnown(dl, T, RHS))
+      AnalysisRHS = TypeTree();
+    if (onlyZerosKnown(dl, T, Ret))
+      AnalysisRet = TypeTree();
 
     if (Opcode == BinaryOperator::Add || Opcode == BinaryOperator::Sub) {
       if (!takesFirst(dl, T, LHS))

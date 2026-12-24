@@ -102,6 +102,30 @@ entry:
   ret double %r
 }
 
+; int(c) * v * x[0] * x[1], where the bits of v are widened, and c is added
+define double @key(ptr %x) {
+entry:
+  %x1p = getelementptr double, ptr %x, i64 1
+  %cp = getelementptr double, ptr %x, i64 2
+  %vp = getelementptr float, ptr %cp, i64 1
+  %x0 = load double, ptr %x, align 8
+  %x1 = load double, ptr %x1p, align 8
+  %c = load i32, ptr %cp, align 8
+  %e = sitofp i32 %c to double
+  %v = load float, ptr %vp, align 4
+  %w = fpext float %v to double
+  %b = bitcast float %v to i32
+  %z = zext i32 %b to i64
+  %a = zext i32 %c to i64
+  %k = add i64 %z, %a
+  %m = call ptr @malloc(i64 8)
+  store i64 %k, ptr %m, align 8, !tbaa !0
+  %r0 = fmul double %x0, %e
+  %r1 = fmul double %r0, %w
+  %r = fmul double %r1, %x1
+  ret double %r
+}
+
 ; Whether the gradient differs from { 10, 6 }. Clears it.
 define internal i32 @wrong() noinline {
 entry:
@@ -126,8 +150,16 @@ entry:
   %wc = call i32 @wrong()
   %h = call double (...) @__enzyme_autodiff(ptr @hash, ptr @y, ptr @dx)
   %wh = call i32 @wrong()
+  %k = call double (...) @__enzyme_autodiff(ptr @key, ptr @y, ptr @dx)
+  %wk = call i32 @wrong()
   %wab = add i32 %wa, %wb
   %wch = add i32 %wc, %wh
-  %r = add i32 %wab, %wch
+  %w4 = add i32 %wab, %wch
+  %r = add i32 %w4, %wk
   ret i32 %r
 }
+
+!0 = !{!1, !1, i64 0}
+!1 = !{!"long", !2, i64 0}
+!2 = !{!"omnipotent char", !3, i64 0}
+!3 = !{!"Simple C/C++ TBAA"}
