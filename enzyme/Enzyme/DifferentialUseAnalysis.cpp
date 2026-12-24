@@ -33,7 +33,9 @@
 #include "Utils.h"
 
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instruction.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/IntrinsicsX86.h"
 
 #include "llvm/ADT/ArrayRef.h"
@@ -810,6 +812,21 @@ bool DifferentialUseAnalysis::is_use_directly_needed_in_reverse(
                        << " in reverse as shadow inst " << *user << "\n";
         return true;
       }
+
+      // The reverse of a call that is an inactive instruction is still called
+      // if the shadow of what the call returns is used, with the shadows of
+      // its arguments. The other modes ask for that shadow below. This cannot
+      // recurse, as it asks whether the forward pass uses the shadow.
+      if (!inst_cv && mode == DerivativeMode::ReverseModeGradient) {
+        if (auto CB = dyn_cast<CallBase>(const_cast<Instruction *>(user))) {
+          if (inactiveCallUsesShadowsInReverse(gutils, *CB)) {
+            if (EnzymePrintDiffUse)
+              llvm::errs() << " Need: shadow of " << *val
+                           << " in reverse of inactive call " << *user << "\n";
+            return true;
+          }
+        }
+      }
     }
 
     // Now the remaining instructions are inactive, however note that
@@ -1413,6 +1430,71 @@ bool DifferentialUseAnalysis::callShouldNotUseDerivative(
       useConstantFallback = false;
   }
   return useConstantFallback;
+}
+
+static bool mayHaveRuleByName(StringRef name, const TargetLibraryInfo &TLI);
+
+// Whether the reverse of the function that `call` runs may use the shadow of an
+// argument. It does not if the function loads nothing but pointers, stores
+// nothing and calls only functions like that: it then reads no number whose
+// derivative its reverse could add to a shadow. This gives up after looking at
+// `budget` instructions, which also ends a recursion.
+static bool mayUseShadowsInReverse(const CallBase &call,
+                                   const TargetLibraryInfo &TLI,
+                                   unsigned &budget) {
+  auto F = getFunctionFromCall(&call);
+  if (!F || F->empty() || hasCustomRuleMetadata(F) ||
+      mayHaveRuleByName(getFuncNameFromCall(&call), TLI))
+    return true;
+  // What is marked as active is differentiated whatever it does.
+  for (auto mark : {"enzyme_active", "enzyme_active_inst", "enzyme_active_val"})
+    if (call.hasFnAttr(mark) || hasMetadata(&call, mark))
+      return true;
+  for (auto &I : instructions(*F)) {
+    if (I.isDebugOrPseudoInst())
+      continue;
+    if (budget == 0)
+      return true;
+    --budget;
+    if (auto CB = dyn_cast<CallBase>(&I)) {
+      if (auto II = dyn_cast<IntrinsicInst>(CB))
+        if (II->isLifetimeStartOrEnd() || II->isAssumeLikeIntrinsic())
+          continue;
+      if (mayUseShadowsInReverse(*CB, TLI, budget))
+        return true;
+    } else if (I.mayWriteToMemory() ||
+               (I.mayReadFromMemory() && !I.getType()->isPointerTy())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool DifferentialUseAnalysis::inactiveCallUsesShadowsInReverse(
+    const GradientUtils *gutils, CallBase &call) {
+  if (!gutils->isConstantInstruction(&call) || gutils->isConstantValue(&call))
+    return false;
+  // The user says that nothing flows through this call, whatever it returns.
+  if (hasMetadata(&call, "enzyme_inactive_inst") ||
+      call.hasFnAttr("enzyme_inactive_inst"))
+    return false;
+  // Without a body, the name stands for a rule, which takes care of the
+  // shadows. With one, as many functions of the C++ library have, it is
+  // differentiated like any other.
+  auto F = getFunctionFromCall(&call);
+  if ((!F || F->empty()) &&
+      mayHaveRuleByName(getFuncNameFromCall(&call), gutils->TLI))
+    return false;
+  // The shadows are right for any callee, but not every callee needs them.
+  unsigned budget = 1000;
+  if (!mayUseShadowsInReverse(call, gutils->TLI, budget))
+    return false;
+  bool shadowReturnUsed = false;
+  auto smode = gutils->mode;
+  if (smode == DerivativeMode::ReverseModeGradient)
+    smode = DerivativeMode::ReverseModePrimal;
+  (void)gutils->getReturnDiffeType(&call, nullptr, &shadowReturnUsed, smode);
+  return shadowReturnUsed;
 }
 
 // Whether T holds floating-point values and nothing else.

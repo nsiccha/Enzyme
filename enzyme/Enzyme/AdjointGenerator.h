@@ -7647,9 +7647,14 @@ public:
 
           Value *darg = nullptr;
 
+          // A call that is an inactive instruction gets here if the shadow of
+          // what it returns is used. Its reverse adds to the shadows of its
+          // arguments, if only zeros.
           if (((writeOnlyNoCapture && TR.query(call.getArgOperand(
                                           i))[{-1, -1}] == BaseType::Pointer) ||
-               gutils->isConstantInstruction(&call)) &&
+               (gutils->isConstantInstruction(&call) &&
+                !DifferentialUseAnalysis::inactiveCallUsesShadowsInReverse(
+                    gutils, call))) &&
               !replaceFunction) {
             darg = getUndefinedValueForType(
                 M, gutils->getShadowType(argi->getType()));
