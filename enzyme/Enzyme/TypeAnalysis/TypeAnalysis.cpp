@@ -4106,6 +4106,9 @@ void TypeAnalyzer::visitBitCastInst(BitCastInst &I) {
     updateAnalysis(I.getOperand(0), getAnalysis(&I), &I);
 }
 
+static bool holdsNumberBeside(const DataLayout &dl, Type *T,
+                              const TypeTree &TT);
+
 void TypeAnalyzer::visitSelectInst(SelectInst &I) {
   if (direction & UP) {
     auto Data = getAnalysis(&I).PurgeAnything();
@@ -4180,6 +4183,17 @@ void TypeAnalyzer::visitSelectInst(SelectInst &I) {
         if (isa<Constant>(Arms[i]) &&
             IsAnythingEverywhere(getAnalysis(Arms[i])))
           vd |= OutermostEntries(getAnalysis(Arms[1 - i]).PurgeAnything());
+    }
+    // So has an integer that holds a number beside other values: a zero, as in
+    // the larger of the integer and 0, is valid as each of them.
+    if (I.getType()->isIntegerTy()) {
+      Value *Arms[2] = {I.getTrueValue(), I.getFalseValue()};
+      for (int i = 0; i < 2; ++i) {
+        TypeTree TT = getAnalysis(Arms[1 - i]);
+        if (IsAnythingEverywhere(getAnalysis(Arms[i])) &&
+            holdsNumberBeside(DL, I.getType(), TT))
+          vd |= OutermostEntries(TT);
+      }
     }
     if (I.getType()->isIntOrIntVectorTy()) {
       auto getIntType = [&](Value *v) {
@@ -4817,6 +4831,18 @@ static ByteTypes compareBytes(const DataLayout &dl, Type *T,
   return result;
 }
 
+/// Whether an integer holds a number beside values of another type
+static bool holdsNumberBeside(const DataLayout &dl, Type *T,
+                              const TypeTree &TT) {
+  if (compareBytes(dl, T, TT) != ByteTypes::Differ)
+    return false;
+  int size = (dl.getTypeSizeInBits(T) + 7) / 8;
+  for (int i = 0; i < size; ++i)
+    if (TT[{i}].isFloat())
+      return true;
+  return false;
+}
+
 /// Whether all that is known of an integer is that some of its bytes are zero.
 /// That says nothing about the others.
 static bool onlyZerosKnown(const DataLayout &dl, Type *T, const TypeTree &TT) {
@@ -5161,9 +5187,12 @@ void TypeAnalyzer::checkPackedNumbers() {
       if (!leaves)
         continue;
       const TypeTree &TT = getAnalysis(V);
+      // Nothing is known of a selection between the number and a value of
+      // unknown type. A store of it would drop the adjoint without a message.
+      bool drops = isa<StoreInst>(I) && isa<SelectInst>(V);
       bool lost = false;
       for (int b = at; b < at + size; ++b)
-        lost |= isIntegerByte(TT[{b}]);
+        lost |= isIntegerByte(TT[{b}]) || (drops && !TT[{b}].isKnown());
       if (!lost)
         continue;
       interprocedural.tookPart = true;

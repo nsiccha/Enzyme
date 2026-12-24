@@ -3332,6 +3332,24 @@ public:
 
     Type *addingType = BO.getType();
 
+    int number = keepsNumberIn(BO);
+    if (number != -1) {
+      setDiffe(&BO, Constant::getNullValue(gutils->getShadowType(BO.getType())),
+               Builder2);
+      Value *x = BO.getOperand(number);
+      if (!gutils->isConstantValue(x)) {
+        auto &DL = gutils->oldFunc->getParent()->getDataLayout();
+        auto integers = bitsOfKnownType(TR.query(x), x->getType(), {},
+                                        /*numbers*/ false, DL);
+        MaskFloatLanes rule{Builder2,
+                            ConstantInt::get(BO.getContext(), ~integers)};
+        size_t size = (DL.getTypeSizeInBits(x->getType()) + 7) / 8;
+        addToDiffe(x, applyChainRule(x->getType(), Builder2, rule, idiff),
+                   Builder2, TR.addingType(size, x));
+      }
+      return;
+    }
+
     switch (BO.getOpcode()) {
     case Instruction::LShr: {
       if (!gutils->isConstantValue(orig_op0)) {
@@ -3719,6 +3737,23 @@ public:
 
     bool constantval0 = gutils->isConstantValue(orig_op0);
     bool constantval1 = gutils->isConstantValue(orig_op1);
+
+    // The shadow has the integers beside the number, too.
+    int number = keepsNumberIn(BO);
+    if (number != -1) {
+      Value *x = BO.getOperand(number);
+      auto rule = [&](Value *d) {
+        return Builder2.CreateBinOp(BO.getOpcode(), d,
+                                    BO.getOperand(1 - number));
+      };
+      setDiffe(&BO,
+               gutils->isConstantValue(x)
+                   ? Constant::getNullValue(gutils->getShadowType(BO.getType()))
+                   : applyChainRule(BO.getType(), Builder2, rule,
+                                    diffe(x, Builder2)),
+               Builder2);
+      return;
+    }
 
     switch (BO.getOpcode()) {
     case Instruction::And: {
@@ -7231,6 +7266,37 @@ public:
       }
     }
     return false;
+  }
+
+  /// Which operand of `BO` is an integer that holds a number, if `BO` is an
+  /// and, or, or xor with a constant that only changes the integers beside the
+  /// number, as where a flag in a C struct of an int and a float is set, and -1
+  /// otherwise. The result holds the same number.
+  int keepsNumberIn(llvm::BinaryOperator &BO) {
+    using namespace llvm;
+    auto opcode = BO.getOpcode();
+    if (!BO.getType()->isIntegerTy() ||
+        (opcode != Instruction::And && opcode != Instruction::Or &&
+         opcode != Instruction::Xor))
+      return -1;
+    auto &DL = gutils->oldFunc->getParent()->getDataLayout();
+    unsigned bits = DL.getTypeSizeInBits(BO.getType());
+    for (int i = 0; i < 2; ++i) {
+      auto CI = dyn_cast<ConstantInt>(BO.getOperand(1 - i));
+      if (!CI || bits % 8 != 0)
+        continue;
+      Value *x = BO.getOperand(i);
+      const TypeTree TT = TR.query(x);
+      Type *FT = TR.addingType(bits / 8, x);
+      if (!FT || bits % DL.getTypeSizeInBits(FT) != 0)
+        continue;
+      APInt changed =
+          opcode == Instruction::And ? ~CI->getValue() : CI->getValue();
+      if (changed.isSubsetOf(bitsOfKnownType(TT, x->getType(), {},
+                                             /*numbers*/ false, DL)))
+        return i;
+    }
+    return -1;
   }
 
   /// Whether `I` is a call that takes `arg` as an argument without an adjoint.
