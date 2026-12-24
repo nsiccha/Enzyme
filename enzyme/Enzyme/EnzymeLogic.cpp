@@ -4771,6 +4771,162 @@ bool legalCombinedForwardReverse(
   return true;
 }
 
+/// What the finished body of a derivative does with the address in one of its
+/// arguments.
+struct DerivativeArgumentUse {
+  bool captured = false;
+  bool accessed = false;
+};
+
+/// Follow argument A of the derivative that gutils has finished. For a primal
+/// argument, the instructions that come from the original function are taken to
+/// keep the promise which that function makes about the argument. recursive is
+/// a placeholder for the derivative in calls to itself, if there is one.
+static DerivativeArgumentUse
+useOfDerivativeArgument(Argument *A, bool primal, GradientUtils *gutils,
+                        const SmallPtrSetImpl<const Value *> &taped,
+                        const Function *recursive) {
+  DerivativeArgumentUse res;
+  SmallPtrSet<const Value *, 8> seen = {A};
+  SmallVector<Value *, 8> todo = {A};
+  while (!todo.empty() && !(res.captured && res.accessed)) {
+    Value *V = todo.pop_back_val();
+    // The tape outlives the forward pass.
+    if (taped.count(V))
+      res.captured = true;
+    for (Use &U : V->uses()) {
+      auto I = cast<Instruction>(U.getUser());
+      if (isPointerArithmeticInst(I) || isa<SelectInst>(I) ||
+          isa<FreezeInst>(I)) {
+        if (seen.insert(I).second)
+          todo.push_back(I);
+        continue;
+      }
+      if (isa<CmpInst>(I))
+        continue;
+      if (isa<LoadInst>(I) || isa<AnyMemIntrinsic>(I)) {
+        res.accessed = true;
+        continue;
+      }
+
+      auto CB = dyn_cast<CallBase>(I);
+      if (primal) {
+        // The derivative of a call may have taken the place of the call, but it
+        // calls another function, or one of another type if that is computed.
+        auto orig = gutils->isOriginal(I);
+        bool sameCall = !CB;
+        if (auto origCall = CB ? dyn_cast_or_null<CallBase>(orig) : nullptr)
+          sameCall =
+              isa<Constant>(origCall->getCalledOperand())
+                  ? origCall->getCalledOperand() == CB->getCalledOperand()
+                  : !isa<Constant>(CB->getCalledOperand()) &&
+                        origCall->getFunctionType() == CB->getFunctionType();
+        if (orig && sameCall) {
+          res.accessed = true;
+          continue;
+        }
+      }
+
+      if (CB) {
+        if (CB->isBundleOperand(&U)) {
+          // Garbage collector roots are only kept alive during the call.
+          if (CB->getOperandBundleForOperand(U.getOperandNo()).getTagName() ==
+              "jl_roots")
+            continue;
+          return {true, true};
+        }
+        if (!CB->isArgOperand(&U))
+          return {true, true};
+        unsigned op = CB->getArgOperandNo(&U);
+        auto F = getFunctionFromCall(CB);
+        if (F && (F == gutils->newFunc || F == recursive) &&
+            op == A->getArgNo())
+          continue;
+        auto name = getFuncNameFromCall(CB);
+        if (isJuliaWriteBarrier(name) || name == "llvm.julia.gc_preserve_begin")
+          continue;
+        if (!isReadNone(CB, op))
+          res.accessed = true;
+        if (!isNoCapture(CB, op) && !isDeallocationCall(CB, gutils->TLI))
+          res.captured = true;
+        else if (getArgumentAliasingToReturnedPointer(
+                     CB, /*MustPreserveNullness*/ false) == V &&
+                 seen.insert(CB).second)
+          todo.push_back(CB);
+        continue;
+      }
+
+      // Accessing memory at the address does not capture it.
+      res.accessed = true;
+      if (isa<StoreInst>(I) &&
+          U.getOperandNo() == StoreInst::getPointerOperandIndex())
+        continue;
+      if (isa<AtomicRMWInst>(I) &&
+          U.getOperandNo() == AtomicRMWInst::getPointerOperandIndex())
+        continue;
+      if (isa<AtomicCmpXchgInst>(I) &&
+          U.getOperandNo() == AtomicCmpXchgInst::getPointerOperandIndex())
+        continue;
+      res.captured = true;
+    }
+  }
+  return res;
+}
+
+/// The original function may promise not to capture the address in an argument,
+/// or not to access memory through it. Give the arguments of its derivative the
+/// attribute if the finished derivative keeps the promise too. It need not: it
+/// may keep an address in its tape, and a custom rule may do so or use a shadow
+/// whose primal the function ignores. LLVM would then delete stores that the
+/// reverse pass makes through such an address, or those it reads from it.
+///
+/// A derivative that is still being generated has no such attribute, so
+/// mutually recursive derivatives do not rely on a promise not yet checked.
+static void restoreArgumentPromises(GradientUtils *gutils,
+                                    ArrayRef<DIFFE_TYPE> constant_args,
+                                    const Function *recursive = nullptr) {
+#if LLVM_VERSION_MAJOR >= 20
+  const auto noCapture = Attribute::Captures;
+#else
+  const auto noCapture = Attribute::NoCapture;
+#endif
+  SmallPtrSet<const Value *, 8> taped;
+  for (const auto &V : gutils->getTapeValues())
+    if (V)
+      taped.insert(V);
+
+  assert(constant_args.size() == gutils->oldFunc->arg_size());
+  auto newArg = gutils->newFunc->arg_begin();
+  for (Argument &arg : gutils->oldFunc->args()) {
+    auto ty = constant_args[arg.getArgNo()];
+    Argument *primal = &*newArg++;
+    Argument *shadow = ty == DIFFE_TYPE::DUP_ARG || ty == DIFFE_TYPE::DUP_NONEED
+                           ? &*newArg++
+                           : nullptr;
+    // The shadows of a batch are passed as an array, not as a pointer.
+    if (gutils->getWidth() != 1)
+      shadow = nullptr;
+
+    const Attribute noCaptureAttr =
+        gutils->oldFunc->getParamAttribute(arg.getArgNo(), noCapture);
+    const bool capturesNone = noCaptureAttr.isValid();
+    const bool accessesNone = arg.hasAttribute(Attribute::ReadNone);
+    if (capturesNone && !useOfDerivativeArgument(primal, /*primal*/ true,
+                                                 gutils, taped, recursive)
+                             .captured)
+      primal->addAttr(noCaptureAttr);
+    if (shadow && (capturesNone || accessesNone)) {
+      auto use = useOfDerivativeArgument(shadow, /*primal*/ false, gutils,
+                                         taped, recursive);
+      if (capturesNone && !use.captured)
+        shadow->addAttr(noCaptureAttr);
+      // Whoever has the address of a captured shadow may access the memory.
+      if (accessesNone && !use.captured && !use.accessed)
+        shadow->addAttr(Attribute::ReadNone);
+    }
+  }
+}
+
 void clearFunctionAttributes(Function *f) {
   for (Argument &Arg : f->args()) {
     if (Arg.hasAttribute(Attribute::Returned))
@@ -6413,6 +6569,8 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
 
   gutils->eraseFictiousPHIs();
   gutils->separateProgramFromCaches();
+
+  restoreArgumentPromises(gutils, constant_args);
 
   if (llvm::verifyFunction(*gutils->newFunc, &llvm::errs())) {
     llvm::errs() << *gutils->oldFunc << "\n";
@@ -8867,6 +9025,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
   }
   cleanupInversionAllocs(gutils, entry);
   clearFunctionAttributes(gutils->newFunc);
+  restoreArgumentPromises(gutils, key.constant_args, prevFunction);
 
   if (llvm::verifyFunction(*gutils->newFunc, &llvm::errs())) {
     llvm::errs() << *gutils->oldFunc << "\n";
@@ -9411,6 +9570,7 @@ Function *EnzymeLogic::CreateForwardDiff(
 
   cleanupInversionAllocs(gutils, entry);
   clearFunctionAttributes(gutils->newFunc);
+  restoreArgumentPromises(gutils, constant_args);
 
   if (llvm::verifyFunction(*gutils->newFunc, &llvm::errs())) {
     llvm::errs() << *gutils->oldFunc << "\n";

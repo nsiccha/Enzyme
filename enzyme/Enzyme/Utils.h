@@ -3224,6 +3224,12 @@ get_blas_row(llvm::IRBuilder<> &B, llvm::ArrayRef<llvm::Value *> trans,
 
 // Parameter attributes from the original function/call that
 // we should preserve on the primal of the derivative code.
+// That the function does not capture a pointer says nothing about its
+// derivative, which may keep the address in its tape or hand it to a custom
+// rule that does.
+// restoreArgumentPromises gives the attribute to the arguments for which the
+// finished derivative keeps that promise. A derivative that is being called has
+// it on its own arguments.
 static inline llvm::Attribute::AttrKind PrimalParamAttrsToPreserve[] = {
   llvm::Attribute::AttrKind::ReadOnly,
   llvm::Attribute::AttrKind::WriteOnly,
@@ -3245,17 +3251,15 @@ static inline llvm::Attribute::AttrKind PrimalParamAttrsToPreserve[] = {
   llvm::Attribute::AttrKind::NoFree,
   llvm::Attribute::AttrKind::Alignment,
   llvm::Attribute::AttrKind::StackAlignment,
-#if LLVM_VERSION_MAJOR >= 20
-  llvm::Attribute::AttrKind::Captures,
-#else
-  llvm::Attribute::AttrKind::NoCapture,
-#endif
   llvm::Attribute::AttrKind::ReadNone
 };
 
 // Parameter attributes from the original function/call that
 // we should preserve on the shadow of the derivative code.
 // Note that this will not occur on vectore > 1.
+// As for the primal, that no address is captured is left out, and so is that
+// no memory is accessed (ReadNone): a custom rule may use the shadow of an
+// argument that the function itself does not look at.
 static inline llvm::Attribute::AttrKind ShadowParamAttrsToPreserve[] = {
   llvm::Attribute::AttrKind::ZExt,
   llvm::Attribute::AttrKind::SExt,
@@ -3265,12 +3269,6 @@ static inline llvm::Attribute::AttrKind ShadowParamAttrsToPreserve[] = {
   llvm::Attribute::AttrKind::NoFree,
   llvm::Attribute::AttrKind::Alignment,
   llvm::Attribute::AttrKind::StackAlignment,
-#if LLVM_VERSION_MAJOR >= 20
-  llvm::Attribute::AttrKind::Captures,
-#else
-  llvm::Attribute::AttrKind::NoCapture,
-#endif
-  llvm::Attribute::AttrKind::ReadNone,
 };
 #ifdef __clang__
 #pragma clang diagnostic pop
