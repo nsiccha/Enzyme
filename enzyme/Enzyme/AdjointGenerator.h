@@ -7214,6 +7214,9 @@ public:
         if (!isWriteOnly(&call, i)) {
           writeOnlyNoCapture = false;
         }
+        if (writeOnlyNoCapture && mayWriteToUntracedAddress(&call, i)) {
+          writeOnlyNoCapture = false;
+        }
         if (!isReadOnly(&call, i)) {
           readOnly = false;
         }
@@ -7532,15 +7535,18 @@ public:
       nowrite_shadows.push_back(false);
 
       // The reverse of the callee does not need the primal of a pointer the
-      // callee only writes through and does not capture. With runtime activity
-      // it does: it compares a pointer argument with its shadow before it uses
-      // what a store or a memory intrinsic left at the shadow, so an undefined
-      // primal would decide that comparison. This is the condition under which
-      // DifferentialUseAnalysis does not keep the primal of such an argument.
+      // callee only writes through and does not capture, provided that it can
+      // tell which writes those are (see mayWriteToUntracedAddress). With
+      // runtime activity it does need it: it compares a pointer argument with
+      // its shadow before it uses what a store or a memory intrinsic left at
+      // the shadow, so an undefined primal would decide that comparison. This
+      // is the condition under which DifferentialUseAnalysis does not keep the
+      // primal of such an argument.
       bool primalWriteOnlyNoCapture =
           writeOnlyNoCapture &&
           (!gutils->runtimeActivity ||
-           gutils->isConstantValue(call.getArgOperand(i)));
+           gutils->isConstantValue(call.getArgOperand(i))) &&
+          !mayWriteToUntracedAddress(&call, i);
 
       // Keep the existing passed value if coming from outside.
       if (readNoneNoCapture ||

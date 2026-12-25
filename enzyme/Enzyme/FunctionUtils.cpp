@@ -2083,8 +2083,6 @@ bool isReturnLikeParam(const CallBase &CB, unsigned argno) {
   return false;
 }
 
-// returns if newly changed, subject to the pending calls
-
 // Whether a derivative of F comes from a custom rule rather than from F's
 // body: one registered by a frontend (Enzyme.jl marks the function
 // enzyme_math=enzyme_custom) or through metadata
@@ -2104,6 +2102,115 @@ static bool mayReadThroughCustomRule(Function &F, unsigned argno) {
   return !isReturnLikeParam(F, argno);
 }
 
+bool mayHoldAddress(Type *T, unsigned Bits) {
+  if (T->isVoidTy() || T->isFPOrFPVectorTy())
+    return false;
+  if (T->isIntOrIntVectorTy() && !isa<ScalableVectorType>(T))
+    return T->getPrimitiveSizeInBits().getFixedValue() >= Bits;
+  if (auto AT = dyn_cast<ArrayType>(T))
+    return mayHoldAddress(AT->getElementType(), Bits);
+  if (auto ST = dyn_cast<StructType>(T))
+    return any_of(ST->elements(),
+                  [&](Type *E) { return mayHoldAddress(E, Bits); });
+  return true;
+}
+
+// Where a copy of an address of Bits bits that is operand idx of a call may be
+// once the call returns: in its result, or in memory that the callee wrote.
+static void getOperandCopies(CallBase *CB, unsigned idx, unsigned Bits,
+                             bool &inResult, bool &inMemory) {
+  // A result that aliases nothing is not the address of the operand's memory.
+  const bool room = mayHoldAddress(CB->getType(), Bits) && !isNoAlias(CB);
+  // Some results are known to be based on the operand, whatever the call says
+  // about capturing it.
+  inResult = room && getBaseObject(CB) == getBaseObject(CB->getArgOperand(idx));
+  inMemory = false;
+  // An intrinsic such as llvm.ptrmask only hands the address back.
+  if (isNoCapture(CB, idx) ||
+      isIntrinsicReturningPointerAliasingArgumentWithoutCapturing(
+          CB, /*MustPreserveNullness*/ false))
+    return;
+
+  bool result = room;
+  // The caller cannot load a copy from inaccessible memory, which is all that
+  // an allocator writes.
+  bool memory = !isReadOnly(CB) && !CB->onlyAccessesInaccessibleMemory();
+#if LLVM_VERSION_MAJOR >= 16
+  auto ME = CB->getMemoryEffects();
+  memory &= isModSet(ME.getModRef(MemoryEffects::Location::ArgMem)) ||
+            isModSet(ME.getModRef(MemoryEffects::Location::Other));
+#endif
+#if LLVM_VERSION_MAJOR > 20
+  // An address without its provenance cannot be used to access memory.
+  auto CI = CB->getCaptureInfo(idx);
+  result &= capturesAnyProvenance(CI.getRetComponents());
+  memory &= capturesAnyProvenance(CI.getOtherComponents());
+#endif
+  inResult |= result;
+  inMemory = memory;
+}
+
+static bool mayWriteToUntracedAddress(Argument *A,
+                                      SmallPtrSetImpl<Argument *> &visited) {
+  if (!visited.insert(A).second)
+    return false;
+  const unsigned addressBits =
+      A->getParent()->getParent()->getDataLayout().getPointerTypeSizeInBits(
+          A->getType());
+  SmallVector<Value *, 4> todo = {A};
+  SmallPtrSet<Value *, 4> seen;
+  while (!todo.empty()) {
+    auto cur = todo.pop_back_val();
+    if (!seen.insert(cur).second)
+      continue;
+    const bool traced = getBaseObject(cur) == A;
+    for (auto &U : cur->uses()) {
+      auto I = cast<Instruction>(U.getUser());
+      if (isa<LoadInst>(I) || isa<CmpInst>(I))
+        continue;
+      if (isPointerArithmeticInst(I) || isa<SelectInst>(I)) {
+        todo.push_back(I);
+        continue;
+      }
+      if (auto CB = dyn_cast<CallBase>(I);
+          CB && !isa<MemIntrinsic>(I) && U.getOperandNo() < CB->arg_size()) {
+        const unsigned idx = U.getOperandNo();
+        if (getBaseObject(CB) == A) {
+          todo.push_back(CB);
+        } else {
+          bool inResult, inMemory;
+          getOperandCopies(CB, idx, addressBits, inResult, inMemory);
+          if (inResult || inMemory)
+            return true;
+        }
+        if (isReadOnly(CB, idx))
+          continue;
+        if (!traced)
+          return true;
+        if (auto F = getFunctionFromCall(CB))
+          if (!F->empty() && idx < F->arg_size() &&
+              mayWriteToUntracedAddress(F->getArg(idx), visited))
+            return true;
+        continue;
+      }
+      auto SI = dyn_cast<StoreInst>(I);
+      if (!traced || (SI && SI->getValueOperand() == cur))
+        return true;
+    }
+  }
+  return false;
+}
+
+bool mayWriteToUntracedAddress(const CallBase *CB, unsigned idx) {
+  auto F = getFunctionFromCall(CB);
+  if (!F || F->empty() || idx >= F->arg_size() ||
+      !F->getArg(idx)->getType()->isPointerTy())
+    return false;
+  SmallPtrSet<Argument *, 4> visited;
+  return mayWriteToUntracedAddress(F->getArg(idx), visited);
+}
+
+// returns if newly changed, subject to the pending calls
 bool DetectPointerArgOfFn(llvm::Function &F,
                           SmallPtrSetImpl<Function *> &calls_todo) {
   if (F.empty())
@@ -2119,6 +2226,9 @@ bool DetectPointerArgOfFn(llvm::Function &F,
     bool captured = false;
     bool read = false;
     bool written = false;
+
+    const unsigned addressBits =
+        F.getParent()->getDataLayout().getPointerTypeSizeInBits(arg.getType());
 
     AttributeList Attrs = arg.getParent()->getAttributes();
 
@@ -2221,6 +2331,28 @@ bool DetectPointerArgOfFn(llvm::Function &F,
             if (F2)
               calls_todo.insert(F2);
           }
+
+          // The attributes of the operand only cover what the callee does. What
+          // F does through a copy of the address that the callee handed back
+          // is an access through the argument as well.
+          bool inResult, inMemory;
+          getOperandCopies(CB, U.getOperandNo(), addressBits, inResult,
+                           inMemory);
+          if (inResult)
+            todo.push_back(CB);
+          if (inMemory) {
+            // Any later load may find the copy.
+            read = true;
+            written = true;
+          }
+          if ((inResult || inMemory) && F2)
+            calls_todo.insert(F2);
+          continue;
+        }
+        if (auto EV = dyn_cast<ExtractValueInst>(I)) {
+          // From the aggregate that a call returned.
+          if (mayHoldAddress(EV->getType(), addressBits))
+            todo.push_back(EV);
           continue;
         }
 

@@ -75,6 +75,19 @@ extern llvm::cl::opt<bool> EnzymeAlwaysInlineDiff;
 // an error, or write to inaccesible memory.
 bool DetectReadonlyOrThrow(llvm::Module &M);
 
+/// Whether a value of type \p T has room for an address of \p Bits bits. An
+/// address is not expected in floating point numbers or in narrower integers.
+bool mayHoldAddress(llvm::Type *T, unsigned Bits);
+
+/// Whether the callee of \p CB, or a function it hands operand \p idx on to,
+/// may write through that operand at an address that getBaseObject does not
+/// trace back to the parameter, such as one that another call returned. A
+/// derivative of the callee keeps these writes even where it leaves out the
+/// writes to a parameter whose primal is not needed. The primal of such an
+/// operand must therefore be a valid address, also if the callee only writes
+/// through it.
+bool mayWriteToUntracedAddress(const llvm::CallBase *CB, unsigned idx);
+
 namespace llvm {
 class PassBuilder;
 }

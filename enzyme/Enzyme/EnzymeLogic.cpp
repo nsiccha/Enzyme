@@ -3558,6 +3558,10 @@ void calculateUnusedValuesInFunction(
                     writeOnlyNoCapture = false;
                     break;
                   }
+                  if (mayWriteToUntracedAddress(CI, i)) {
+                    writeOnlyNoCapture = false;
+                    break;
+                  }
                 }
               }
               // Don't need the primal argument if it is write only and
@@ -3870,6 +3874,10 @@ void calculateUnusedValuesInFunction(
                   break;
                 }
                 if (!isWriteOnly(CI, i)) {
+                  writeOnlyNoCapture = false;
+                  break;
+                }
+                if (mayWriteToUntracedAddress(CI, i)) {
                   writeOnlyNoCapture = false;
                   break;
                 }
