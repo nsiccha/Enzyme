@@ -6621,7 +6621,7 @@ public:
                 .shadowReturnUsed = false,
                 .mode = DerivativeMode::ReverseModeGradient,
                 .width = gutils->getWidth(),
-                .freeMemory = true,
+                .freeMemory = shouldFree(),
                 .AtomicAdd = true,
                 .additionalType = tape ? getUnqual(tape->getType()) : nullptr,
                 .forceAnonymousTape = false,
@@ -8195,8 +8195,7 @@ public:
       if (fnandtapetype && fnandtapetype->tapeType &&
           (Mode == DerivativeMode::ReverseModeCombined ||
            Mode == DerivativeMode::ReverseModeGradient ||
-           Mode == DerivativeMode::ForwardModeSplit) &&
-          shouldFree()) {
+           Mode == DerivativeMode::ForwardModeSplit)) {
         assert(tape);
         // Loading a large tape here turns it into one SSA value per field,
         // each of which must be cached and merged with a phi on every path to
@@ -8223,13 +8222,15 @@ public:
               truetape->setMetadata("enzyme_truetype",
                                     fnandtapetype->tapeTrueType);
 
-            CreateDealloc(BuilderZ, tape);
+            if (shouldFree())
+              CreateDealloc(BuilderZ, tape);
             tape = truetape;
           } else {
-            // Defer loading and freeing the heap-allocated tape until the
-            // reverse call site (Builder2) so that only the tape pointer is
-            // carried across the forward-to-reverse boundary, avoiding caching
-            // or spilling the full tape struct value.
+            // Defer loading (and freeing, when shouldFree()) the
+            // heap-allocated tape until the reverse call site (Builder2) so
+            // that only the tape pointer is carried across the
+            // forward-to-reverse boundary, avoiding caching or spilling the
+            // full tape struct value.
             deferredTapeType = fnandtapetype->tapeType;
           }
         }
@@ -8299,19 +8300,26 @@ public:
         }
       }
 
+      // In combined mode the callee's forward and reverse passes execute
+      // back-to-back within one call, so nothing in the caller can overwrite
+      // memory between them (matching Enzyme.cpp's top-level setup).
+      const bool isCombined = subMode == DerivativeMode::ReverseModeCombined;
+      const uint8_t laterWrites = isCombined ? 0 : subsequent_calls_may_write;
       newcalled = gutils->Logic.CreatePrimalAndGradient(
           RequestContext(&call, &Builder2),
           (ReverseCacheKey){
               .todiff = cast<Function>(called),
               .retType = subretType,
               .constant_args = argsInverted,
-              .subsequent_calls_may_write = subsequent_calls_may_write,
-              .overwritten_args = overwritten_args,
+              .subsequent_calls_may_write = laterWrites,
+              .overwritten_args =
+                  isCombined ? std::vector<bool>(overwritten_args.size(), false)
+                             : overwritten_args,
               .returnUsed = replaceFunction && subretused,
               .shadowReturnUsed = shadowReturnUsed && replaceFunction,
               .mode = subMode,
               .width = gutils->getWidth(),
-              .freeMemory = true,
+              .freeMemory = isCombined || shouldFree(),
               .AtomicAdd = gutils->AtomicAdd,
               .additionalType =
                   tape ? (deferredTapeType ? deferredTapeType : tape->getType())
@@ -8320,8 +8328,7 @@ public:
               .typeInfo = nextTypeInfo,
               .runtimeActivity = gutils->runtimeActivity,
               .strongZero = gutils->strongZero,
-              .subsequent_write_tags =
-                  subsequentWriteTags(call, subsequent_calls_may_write),
+              .subsequent_write_tags = subsequentWriteTags(call, laterWrites),
               .disjointViews = disjointViews(call),
               .constantOriginArgs = constantOriginArgs(call),
               .constantOriginFields = constantOriginFields(call)},
@@ -8383,7 +8390,8 @@ public:
         auto truetape = Builder2.CreateLoad(deferredTapeType, tapep, "tapeld");
         if (subdata->tapeTrueType)
           truetape->setMetadata("enzyme_truetype", subdata->tapeTrueType);
-        CreateDealloc(Builder2, ntape);
+        if (shouldFree())
+          CreateDealloc(Builder2, ntape);
         ntape = truetape;
       }
       args.push_back(ntape);

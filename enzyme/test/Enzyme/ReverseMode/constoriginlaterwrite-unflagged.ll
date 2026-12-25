@@ -48,18 +48,23 @@ exit:
   ret double %s.next
 }
 
+; Squaring the result keeps the calls split: the derivative of the square needs
+; %r before the reverse pass of the call, which could otherwise run together
+; with its forward pass, before the store.
 define double @activestore(double** %xp, double %w, i64 %n, double* %out) {
 entry:
   %r = call double @dot(double** %xp, double %w, i64 %n)
   store double %r, double* %out, align 8, !tbaa !6
-  ret double %r
+  %sq = fmul double %r, %r
+  ret double %sq
 }
 
 define double @directactivestore(double* %x, double %w, i64 %n, double* %out) {
 entry:
   %r = call double @dotdirect(double* %x, double %w, i64 %n)
   store double %r, double* %out, align 8, !tbaa !6
-  ret double %r
+  %sq = fmul double %r, %r
+  ret double %sq
 }
 
 define void @test(double** %xp, double %w, i64 %n, double* %out, double* %dout, double* %x) {

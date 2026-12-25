@@ -67,12 +67,15 @@ entry:
 }
 
 ; A later store of a differentiable value into %out, which may alias **%xp as
-; far as alias analysis can tell.
+; far as alias analysis can tell. Squaring the result keeps the call split:
+; the derivative of the square needs %r before the reverse pass of the call,
+; which could otherwise run together with its forward pass, before the store.
 define double @activestore(double** %xp, double %w, i64 %n, double* %out) {
 entry:
   %r = call double @dot(double** %xp, double %w, i64 %n)
   store double %r, double* %out, align 8, !tbaa !6
-  ret double %r
+  %sq = fmul double %r, %r
+  ret double %sq
 }
 
 ; A later call that stores a differentiable value into %out.
@@ -97,7 +100,8 @@ entry:
   %r = call double @dot(double** %xp, double %w, i64 %n)
   %flag = load atomic i8*, i8** @poll monotonic, align 8
   store double %r, double* %out, align 8, !tbaa !6
-  ret double %r
+  %sq = fmul double %r, %r
+  ret double %sq
 }
 
 ; A later store of a constant into %out.
@@ -198,7 +202,8 @@ define double @directactivestore(double* %x, double %w, i64 %n, double* %out) {
 entry:
   %r = call double @dotdirect(double* %x, double %w, i64 %n)
   store double %r, double* %out, align 8, !tbaa !6
-  ret double %r
+  %sq = fmul double %r, %r
+  ret double %sq
 }
 
 ; The same with a later store of a constant.

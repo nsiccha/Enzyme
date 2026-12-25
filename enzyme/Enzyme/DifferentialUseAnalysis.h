@@ -34,6 +34,7 @@
 
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Instruction.h"
+#include "llvm/Support/Compiler.h"
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
@@ -157,6 +158,7 @@ public:
     return found;
   }
   iterator end() { return entries.end(); }
+  size_t count(const UsageKey &key) { return find(key) != end(); }
   bool &operator[](const UsageKey &key) { return entries[key]; }
   void erase(const UsageKey &key) {
     entries.erase(key);
@@ -168,16 +170,30 @@ public:
   }
 };
 
+/// Whether `user` is a phi of a loop header which cannot be recomputed in the
+/// reverse pass, and `val` is the value an iteration of that loop computes for
+/// the next one.
+bool isBackedgeOfNonRecomputableLoopPHI(const GradientUtils *gutils,
+                                        const llvm::Instruction *user,
+                                        const llvm::Value *val);
+
+/// `CachedPHIs` denotes that the caller itself asks about (or treats as
+/// available, such as the canonical induction variable) each loop phi which
+/// cannot be recomputed in the reverse pass, and caches it or what it is needed
+/// for.
+///
 /// `seen` is a std::map<UsageKey, bool> or a SettledUses.
-template <QueryType VT, bool OneLevel = false, typename SeenT>
+template <QueryType VT, bool OneLevel = false, bool CachedPHIs = false,
+          typename SeenT>
 inline bool is_value_needed_in_reverse(
     const GradientUtils *gutils, const llvm::Value *inst, DerivativeMode mode,
     SeenT &seen,
     const llvm::SmallPtrSetImpl<llvm::BasicBlock *> &oldUnreachable,
     UseCycleState *cs = nullptr);
 
-template <QueryType VT, bool OneLevel = false, typename SeenT>
-__attribute__((always_inline)) inline bool is_value_needed_in_reverse_impl(
+template <QueryType VT, bool OneLevel = false, bool CachedPHIs = false,
+          typename SeenT>
+LLVM_ATTRIBUTE_ALWAYS_INLINE bool is_value_needed_in_reverse_impl(
     const GradientUtils *gutils, const llvm::Value *inst, DerivativeMode mode,
     SeenT &seen,
     const llvm::SmallPtrSetImpl<llvm::BasicBlock *> &oldUnreachable,
@@ -369,9 +385,19 @@ __attribute__((always_inline)) inline bool is_value_needed_in_reverse_impl(
       }
     }
 
+    // With `CachedPHIs`, a loop phi which cannot be recomputed is never
+    // recomputed from `inst`, the value of its previous iteration. Do not
+    // start the query of such a phi from here: it may reach back to a query
+    // still in progress, whose inductive `false` would then be recorded for
+    // the phi.
+    bool startsLoopPHIQuery =
+        CachedPHIs && isa<PHINode>(user) && !seen.count(UsageKey(user, VT)) &&
+        isBackedgeOfNonRecomputableLoopPHI(gutils, user, inst);
+
     // If a sub user needs, we need
-    if (!OneLevel && is_value_needed_in_reverse<VT>(gutils, user, mode, seen,
-                                                    oldUnreachable, &cs)) {
+    if (!OneLevel && !startsLoopPHIQuery &&
+        is_value_needed_in_reverse<VT, OneLevel, CachedPHIs>(
+            gutils, user, mode, seen, oldUnreachable, &cs)) {
       if (EnzymePrintDiffUse)
         llvm::errs() << " Need: " << to_string(VT) << "(" << mode << ") of "
                      << *inst << " in reverse as sub-need " << *user << "\n";
@@ -574,8 +600,8 @@ __attribute__((always_inline)) inline bool is_value_needed_in_reverse_impl(
         // directly say unused by induction instead of checking the final
         // loads.
         for (LoadInst *L : pair.second.loads)
-          if (is_value_needed_in_reverse<VT>(gutils, L, mode, seen,
-                                             oldUnreachable, &cs)) {
+          if (is_value_needed_in_reverse<VT, OneLevel, CachedPHIs>(
+                  gutils, L, mode, seen, oldUnreachable, &cs)) {
             if (EnzymePrintDiffUse)
               llvm::errs() << " Need: " << to_string(VT) << " of " << *inst
                            << " in reverse as rematload " << *L << '\n';
@@ -585,8 +611,8 @@ __attribute__((always_inline)) inline bool is_value_needed_in_reverse_impl(
           if (is_use_directly_needed_in_reverse(gutils, lpair.operand, mode,
                                                 lpair.loadCall, oldUnreachable,
                                                 QueryType::Primal) ||
-              is_value_needed_in_reverse<VT>(gutils, lpair.loadCall, mode, seen,
-                                             oldUnreachable, &cs)) {
+              is_value_needed_in_reverse<VT, OneLevel, CachedPHIs>(
+                  gutils, lpair.loadCall, mode, seen, oldUnreachable, &cs)) {
             if (EnzymePrintDiffUse)
               llvm::errs() << " Need: " << to_string(VT) << " of " << *inst
                            << " in reverse as rematloadcall " << *lpair.loadCall
@@ -594,8 +620,8 @@ __attribute__((always_inline)) inline bool is_value_needed_in_reverse_impl(
             return seen[idx] = true;
           }
 
-        if (is_value_needed_in_reverse<VT>(gutils, pair.first, mode, seen,
-                                           oldUnreachable, &cs)) {
+        if (is_value_needed_in_reverse<VT, OneLevel, CachedPHIs>(
+                gutils, pair.first, mode, seen, oldUnreachable, &cs)) {
           if (EnzymePrintDiffUse)
             llvm::errs() << " Need: " << to_string(VT) << " of " << *inst
                          << " in reverse as rematalloc " << *pair.first << '\n';
@@ -607,7 +633,7 @@ __attribute__((always_inline)) inline bool is_value_needed_in_reverse_impl(
   return false;
 }
 
-template <QueryType VT, bool OneLevel, typename SeenT>
+template <QueryType VT, bool OneLevel, bool CachedPHIs, typename SeenT>
 inline bool is_value_needed_in_reverse(
     const GradientUtils *gutils, const llvm::Value *inst, DerivativeMode mode,
     SeenT &seen,
@@ -642,7 +668,7 @@ inline bool is_value_needed_in_reverse(
   cs->consultedProvisional = false;
   size_t mark = cs->tentative.size();
 
-  bool needed = is_value_needed_in_reverse_impl<VT, OneLevel>(
+  bool needed = is_value_needed_in_reverse_impl<VT, OneLevel, CachedPHIs>(
       gutils, inst, mode, seen, oldUnreachable, *cs);
 
   if (Provisional)
@@ -731,7 +757,7 @@ void minCut(const llvm::DataLayout &DL, llvm::LoopInfo &OrigLI,
             llvm::SetVector<llvm::Value *> &MinReq, const GradientUtils *gutils,
             llvm::TargetLibraryInfo &TLI);
 
-__attribute__((always_inline)) static inline void
+LLVM_ATTRIBUTE_ALWAYS_INLINE static void
 forEachDirectInsertUser(llvm::function_ref<void(llvm::Instruction *)> f,
                         const GradientUtils *gutils, llvm::Instruction *IVI,
                         llvm::Value *val, bool useCheck) {
@@ -772,7 +798,7 @@ forEachDirectInsertUser(llvm::function_ref<void(llvm::Instruction *)> f,
   }
 }
 
-__attribute__((always_inline)) static inline void
+LLVM_ATTRIBUTE_ALWAYS_INLINE static void
 forEachDifferentialUser(llvm::function_ref<void(llvm::Value *)> f,
                         const GradientUtils *gutils, llvm::Value *V,
                         bool useCheck = false) {

@@ -37,6 +37,7 @@
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/PointerUnion.h"
 #include "llvm/ADT/SCCIterator.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/IR/Constant.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalValue.h"
@@ -4349,6 +4350,21 @@ bool shouldAugmentCall(CallInst *op, const GradientUtils *gutils) {
   return modifyPrimal;
 }
 
+/// Whether a write to Loc in the loop L writes memory in every iteration which
+/// it writes in no other: L is not within another loop and the address advances
+/// in each iteration by a constant of at least the size written.
+static bool writesOtherMemoryEachIteration(ScalarEvolution &SE, const Loop *L,
+                                           const MemoryLocation &Loc) {
+  if (L->getParentLoop() || !Loc.Size.hasValue())
+    return false;
+  auto AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(const_cast<Value *>(Loc.Ptr)));
+  if (!AR || AR->getLoop() != L)
+    return false;
+  auto Step = dyn_cast<SCEVConstant>(AR->getStepRecurrence(SE));
+  uint64_t Size = Loc.Size.getValue();
+  return Step && Step->getAPInt().abs().uge(Size);
+}
+
 bool legalCombinedForwardReverse(
     CallInst *origop,
     const std::map<ReturnInst *, StoreInst *> &replacedReturns,
@@ -4559,18 +4575,47 @@ bool legalCombinedForwardReverse(
   // Check if any of the unmoved operations will make it illegal to move the
   // instruction
 
+  const Loop *origLoop = gutils->OrigLI->getLoopFor(origop->getParent());
+
   for (auto inst : usetree) {
-    if (!inst->mayReadFromMemory())
+    if (!inst->mayReadOrWriteMemory())
       continue;
+    auto instLoc = getWriteLocation(inst);
     allFollowersOf(inst, [&](Instruction *post) {
       if (unnecessaryInstructions.count(post)) {
         return false;
       }
       if (!post->mayWriteToMemory())
         return false;
-      if (writesToMemoryReadBy(&gutils->TR, *gutils->OrigAA, gutils->TLI,
+      // A store or memory intrinsic which is moved after the call as well
+      // stays after inst, as long as the call is not in a loop: only writes in
+      // the block of the call are moved (see [nonspec] below).
+      if (usetree.count(post) && getWriteLocation(post) &&
+          !gutils->OrigLI->getLoopFor(origop->getParent()))
+        return false;
+      // post may not write memory which inst, moved after it, reads.
+      bool conflict =
+          inst->mayReadFromMemory() &&
+          writesToMemoryReadBy(&gutils->TR, *gutils->OrigAA, gutils->TLI,
                                /*maybeReader*/ inst,
-                               /*maybeWriter*/ post)) {
+                               /*maybeWriter*/ post);
+      // Nor memory which inst writes, unless post is moved along with it and
+      // the two stay in order. The reverse pass runs the iterations of a loop
+      // backwards, so there that only holds for inst and itself, when it
+      // writes other memory in every iteration.
+      bool inOrder = origLoop ? post == inst && instLoc &&
+                                    writesOtherMemoryEachIteration(
+                                        *gutils->OrigSE, origLoop, *instLoc)
+                              : usetree.count(post) != 0;
+      if (!conflict && inst->mayWriteToMemory() && !inOrder) {
+        if (instLoc)
+          conflict = writesToMemoryReadBy(*gutils->OrigAA, gutils->TLI,
+                                          *instLoc, post);
+        else if (auto postLoc = getWriteLocation(post))
+          conflict = writesToMemoryReadBy(*gutils->OrigAA, gutils->TLI,
+                                          *postLoc, inst);
+      }
+      if (conflict) {
         if (EnzymePrintPerf) {
           if (called)
             llvm::errs() << " [mem] failed to replace function "
@@ -4590,38 +4635,42 @@ bool legalCombinedForwardReverse(
       break;
   }
 
-  allFollowersOf(origop, [&](Instruction *post) {
-    if (unnecessaryInstructions.count(post))
-      return false;
-    if (!origop->mayWriteToMemory() && !origop->mayReadFromMemory())
-      return false;
-    if (auto CI = dyn_cast<CallInst>(post)) {
-      bool noFree = false;
-      noFree |= CI->hasFnAttr(Attribute::NoFree);
-      auto called = getFunctionFromCall(CI);
-      StringRef funcName = getFuncNameFromCall(CI);
-      if (funcName == "llvm.trap")
-        noFree = true;
-      if (!noFree && called) {
-        noFree |= called->hasFnAttribute(Attribute::NoFree);
-      }
-      if (!noFree) {
-        if (EnzymePrintPerf) {
-          if (called)
-            llvm::errs() << " [freeing] failed to replace function "
-                         << (called->getName()) << " due to freeing " << *post
-                         << " usetree: " << *origop << "\n";
-          else
-            llvm::errs() << " [freeing] failed to replace function "
-                         << (*calledValue) << " due to freeing " << *post
-                         << " usetree: " << *origop << "\n";
-        }
-        legal = false;
-        return true;
-      }
-    }
+  if (!legal)
     return false;
-  });
+
+  if (llvm::any_of(usetree, [&](Instruction *I) {
+        return !unnecessaryInstructions.count(I) && I->mayReadOrWriteMemory();
+      }))
+    allFollowersOf(origop, [&](Instruction *post) {
+      if (unnecessaryInstructions.count(post))
+        return false;
+      if (auto CI = dyn_cast<CallInst>(post)) {
+        bool noFree = false;
+        noFree |= CI->hasFnAttr(Attribute::NoFree);
+        auto called = getFunctionFromCall(CI);
+        StringRef funcName = getFuncNameFromCall(CI);
+        if (funcName == "llvm.trap")
+          noFree = true;
+        if (!noFree && called) {
+          noFree |= called->hasFnAttribute(Attribute::NoFree);
+        }
+        if (!noFree) {
+          if (EnzymePrintPerf) {
+            if (called)
+              llvm::errs() << " [freeing] failed to replace function "
+                           << (called->getName()) << " due to freeing " << *post
+                           << " usetree: " << *origop << "\n";
+            else
+              llvm::errs() << " [freeing] failed to replace function "
+                           << (*calledValue) << " due to freeing " << *post
+                           << " usetree: " << *origop << "\n";
+          }
+          legal = false;
+          return true;
+        }
+      }
+      return false;
+    });
 
   if (!legal)
     return false;
@@ -9312,12 +9361,10 @@ Function *EnzymeLogic::CreateForwardDiff(
       Value *additionalValue = v;
       assert(augmenteddata);
 
-      // TODO VERIFY THIS
-      // A program's tape is always a pointer to memory that holds the tape. Its
-      // type does not tell the two apart if the tape is one pointer itself.
-      if (augmenteddata->tapeType &&
-          (augmenteddata->programTape ||
-           augmenteddata->tapeType != additionalValue->getType())) {
+      // `tapeType` is only recorded for a tape kept in memory, which the
+      // argument then points to. Comparing types misses a single-pointer tape
+      // (with opaque pointers, or with `i8*` under typed pointers).
+      if (augmenteddata->tapeType) {
         IRBuilder<> BuilderZ(gutils->inversionAllocs);
         if (!augmenteddata->tapeType->isEmptyTy()) {
           auto tapep = BuilderZ.CreatePointerCast(

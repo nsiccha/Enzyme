@@ -57,8 +57,11 @@ define void @gradient(ptr %pool, ptr %x, ptr %dx, ptr %out, ptr %dout, i64 %n) {
 ; CHECK-NOT: @__enzyme_pool2_free(
 ; CHECK: {{^}}}
 
-; The reverse pass frees nothing.
+; The reverse pass frees the shadow of the buffer, which it allocated itself,
+; and nothing that the program or the augmented pass handed it.
 ; CHECK-LABEL: define internal void @diffekeep_square(
-; CHECK: call noalias nonnull ptr @__enzyme_pool2_alloc(i64 %bytes)
+; CHECK: %[[BUFSHADOW:[^ ]+]] = call noalias nonnull ptr @__enzyme_pool2_alloc(i64 %bytes)
+; CHECK-NOT: free(
+; CHECK: call void @__enzyme_pool2_free(ptr nonnull %[[BUFSHADOW]])
 ; CHECK-NOT: free(
 ; CHECK: {{^}}}

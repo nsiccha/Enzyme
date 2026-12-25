@@ -8,6 +8,8 @@
 ; checked input %arg, so what @reader reads through it can be read again in
 ; the reverse pass. From @loss_local it holds %h, a buffer of @loss_local that
 ; the disjointness check does not cover, so @reader must save what it read.
+; @mid squares the double it reads back, so its derivative needs that double
+; before the reverse pass of @reader, which keeps the two passes apart.
 
 declare noalias nonnull ptr @malloc(i64)
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
@@ -30,7 +32,8 @@ define internal double @mid(ptr nocapture readonly %roots, double %m) noinline n
   %r = call double @reader(ptr nocapture readonly %local, double %m)
   store double %r, ptr %y
   %v = load double, ptr %y
-  ret double %v
+  %v2 = fmul double %v, %v
+  ret double %v2
 }
 
 define double @loss(ptr nocapture readonly %arg, ptr %y, double %m) {

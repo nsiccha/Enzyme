@@ -901,8 +901,6 @@ CallInst *DiffeGradientUtils::freeCache(BasicBlock *forwardPreheader,
                                         ConstantInt *byteSizeOfType,
                                         Value *storeInto, MDNode *InvariantMD,
                                         Type *packedType) {
-  if (!FreeMemory)
-    return nullptr;
   // Split Forward runs in the order of the program and has no reverse blocks.
   // It is done with the cache where it leaves the loop, and `storeInto`, which
   // is computed before the loop, still holds the cache's address there.

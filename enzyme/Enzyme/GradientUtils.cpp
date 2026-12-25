@@ -1446,6 +1446,38 @@ void GradientUtils::inheritCaches(BasicBlock *from, BasicBlock *to) {
     lookedUp.insert(pair);
 }
 
+/// Mark an Enzyme-emitted (non-primal) call to a pointer-free, non-strictfp,
+/// external memory-free libm function as readnone and nounwind at the call site
+/// only, leaving the callee declaration and primal calls untouched.
+static void markEmittedLibMCall(CallInst *CI) {
+  if (CI->isStrictFP() || CI->getType()->isPointerTy())
+    return;
+  for (const Value *A : CI->args())
+    if (A->getType()->isPointerTy())
+      return;
+  auto *F = getFunctionFromCall(CI);
+  if (!F || !F->empty() || F->isIntrinsic() || F->isVarArg() ||
+      F->hasFnAttribute(Attribute::StrictFP))
+    return;
+  if (!isMemFreeLibMFunction(getFuncNameFromCall(CI)))
+    return;
+  if (!CI->doesNotAccessMemory()) {
+#if LLVM_VERSION_MAJOR >= 16
+    CI->setOnlyReadsMemory();
+    CI->setOnlyWritesMemory();
+#else
+    CI->removeFnAttr(Attribute::ReadOnly);
+    CI->removeFnAttr(Attribute::WriteOnly);
+    CI->removeFnAttr(Attribute::ArgMemOnly);
+    CI->removeFnAttr(Attribute::InaccessibleMemOnly);
+    CI->removeFnAttr(Attribute::InaccessibleMemOrArgMemOnly);
+    CI->addFnAttr(Attribute::ReadNone);
+#endif
+  }
+  if (!CI->doesNotThrow())
+    CI->addFnAttr(Attribute::NoUnwind);
+}
+
 Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
                               const ValueToValueMapTy &available,
                               UnwrapMode unwrapMode, BasicBlock *scope,
@@ -2194,6 +2226,7 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
     toreturn->setAttributes(op->getAttributes());
     toreturn->setCallingConv(op->getCallingConv());
     toreturn->setTailCallKind(op->getTailCallKind());
+    markEmittedLibMCall(toreturn);
     if (toreturn->getParent()->getParent() == op->getParent()->getParent())
       toreturn->setDebugLoc(getNewFromOriginal(op->getDebugLoc()));
     else
@@ -11375,8 +11408,9 @@ void GradientUtils::computeMinCache() {
       for (Instruction &I : BB) {
         if (!legalRecompute(&I, Available2, nullptr)) {
           if (DifferentialUseAnalysis::is_value_needed_in_reverse<
-                  QueryType::Primal>(this, &I, minCutMode, FullSeen,
-                                     notForAnalysis)) {
+                  QueryType::Primal, /*OneLevel*/ false,
+                  /*CachedPHIs*/ true>(this, &I, minCutMode, FullSeen,
+                                       notForAnalysis)) {
             bool oneneed = DifferentialUseAnalysis::is_value_needed_in_reverse<
                 QueryType::Primal,
                 /*OneLevel*/ true>(this, &I, minCutMode, OneLevelSeen,
@@ -11435,8 +11469,9 @@ void GradientUtils::computeMinCache() {
           if (entry.second)
             ExactSeen.insert(entry);
       if (!DifferentialUseAnalysis::is_value_needed_in_reverse<
-              QueryType::Primal>(this, V, minCutMode, ExactSeen,
-                                 notForAnalysis))
+              QueryType::Primal, /*OneLevel*/ false,
+              /*CachedPHIs*/ true>(this, V, minCutMode, ExactSeen,
+                                   notForAnalysis))
         return false;
       for (auto it = ExactSeen.begin(); it != ExactSeen.end();) {
         if (it->second) {
@@ -11455,7 +11490,8 @@ void GradientUtils::computeMinCache() {
       if (Intermediates.count(V))
         continue;
       bool multiLevel = DifferentialUseAnalysis::is_value_needed_in_reverse<
-          QueryType::Primal>(this, V, minCutMode, FullSeen, notForAnalysis);
+          QueryType::Primal, /*OneLevel*/ false,
+          /*CachedPHIs*/ true>(this, V, minCutMode, FullSeen, notForAnalysis);
       if (!multiLevel && fromRematerializable(V))
         multiLevel = neededFromScratch(V);
       if (!multiLevel) {

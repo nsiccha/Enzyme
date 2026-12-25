@@ -4031,7 +4031,8 @@ bool AdjointGenerator::handleKnownCallDerivatives(
         }
       endAnti:;
         if (((Mode == DerivativeMode::ReverseModeCombined && shouldFree()) ||
-             (Mode == DerivativeMode::ReverseModeGradient && shouldFree()) ||
+             (Mode == DerivativeMode::ReverseModeGradient &&
+              (shouldFree() || backwardsShadow)) ||
              (Mode == DerivativeMode::ForwardModeSplit && shouldFree())) &&
             !isAlloca && !isGCAlloc)
           for (auto place : getDerivativeFreePlaces(gutils, Mode, call)) {

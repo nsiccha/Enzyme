@@ -7811,28 +7811,10 @@ static bool writesToMemoryReadBy(const TypeResults *TR, llvm::AAResults &AA,
       return false;
   }
 
-  if (auto si = dyn_cast<StoreInst>(maybeWriter)) {
-    auto loc = widenLocationIfLoopVarying(MemoryLocation::get(si), maybeReader);
+  if (auto loc = getWriteLocation(maybeWriter)) {
+    auto wide = widenLocationIfLoopVarying(*loc, maybeReader);
     return isRefSet(
-        getModRefInfo(AA, maybeReader, maybeReaderLoc, loc.Ptr, loc.Size));
-  }
-  if (auto rmw = dyn_cast<AtomicRMWInst>(maybeWriter)) {
-    auto loc =
-        widenLocationIfLoopVarying(MemoryLocation::get(rmw), maybeReader);
-    return isRefSet(
-        getModRefInfo(AA, maybeReader, maybeReaderLoc, loc.Ptr, loc.Size));
-  }
-  if (auto xch = dyn_cast<AtomicCmpXchgInst>(maybeWriter)) {
-    auto loc =
-        widenLocationIfLoopVarying(MemoryLocation::get(xch), maybeReader);
-    return isRefSet(
-        getModRefInfo(AA, maybeReader, maybeReaderLoc, loc.Ptr, loc.Size));
-  }
-  if (auto mti = dyn_cast<MemIntrinsic>(maybeWriter)) {
-    auto loc = widenLocationIfLoopVarying(MemoryLocation::getForDest(mti),
-                                          maybeReader);
-    return isRefSet(
-        getModRefInfo(AA, maybeReader, maybeReaderLoc, loc.Ptr, loc.Size));
+        getModRefInfo(AA, maybeReader, maybeReaderLoc, wide.Ptr, wide.Size));
   }
 
   if (!maybeReader ||
