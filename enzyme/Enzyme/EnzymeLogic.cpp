@@ -4150,6 +4150,22 @@ static bool customReverseReturnFits(const DataLayout &DL, Type *Found,
   return true;
 }
 
+/// Store \p V, which a custom rule returned, and read the same bytes as a
+/// \p To, which is how the C ABI built it from the struct in the source.
+static Value *reinterpretReturn(IRBuilder<> &B, const DataLayout &DL, Value *V,
+                                Type *To) {
+  Type *From = V->getType();
+  auto AI = B.CreateAlloca((uint64_t)DL.getTypeAllocSize(From) >=
+                                   (uint64_t)DL.getTypeAllocSize(To)
+                               ? From
+                               : To);
+  AI->setAlignment(
+      std::max(DL.getPrefTypeAlign(From), DL.getPrefTypeAlign(To)));
+  unsigned AS = AI->getType()->getPointerAddressSpace();
+  B.CreateStore(V, B.CreatePointerCast(AI, getPointerType(From, AS)));
+  return B.CreateLoad(To, B.CreatePointerCast(AI, getPointerType(To, AS)));
+}
+
 /// How a custom reverse pass takes the tape its custom augmented forward pass
 /// returned. Written in C or C++, both passes use one struct type for the tape,
 /// and the C ABI returns it in one form and passes it in another, holding the
@@ -5382,6 +5398,210 @@ static void coalesceTapeSlots(const GradientUtils *gutils,
       pair.second = slotOf[pair.second];
 }
 
+// The attributes of parameter `i` that decide where its argument is passed,
+// such as `byval` for a struct that the caller copies to the stack. If a call
+// and the function it calls disagree on them, the function reads its argument
+// from a place where the call did not put it.
+static SmallVector<Attribute, 2> getPassingAttributes(const AttributeList &AL,
+                                                      unsigned i) {
+  SmallVector<Attribute, 2> attrs;
+  for (auto kind :
+       {Attribute::ByVal, Attribute::ByRef, Attribute::InReg, Attribute::ZExt,
+        Attribute::SExt, Attribute::Nest, Attribute::SwiftSelf,
+        Attribute::SwiftAsync, Attribute::SwiftError})
+    if (AL.hasParamAttr(i, kind))
+      attrs.push_back(AL.getParamAttr(i, kind));
+  if ((AL.hasParamAttr(i, Attribute::ByVal) ||
+       AL.hasParamAttr(i, Attribute::ByRef)) &&
+      AL.hasParamAttr(i, Attribute::Alignment))
+    attrs.push_back(AL.getParamAttr(i, Attribute::Alignment));
+  return attrs;
+}
+
+// Call a pass of a custom rule, or a wrapper of one, from a wrapper.
+static CallInst *createCustomRuleCall(IRBuilder<> &B, Function *F,
+                                      ArrayRef<Value *> args) {
+  auto cal = B.CreateCall(F, args);
+  cal->setCallingConv(F->getCallingConv());
+  auto AL = F->getAttributes();
+  for (unsigned i = 0; i < F->arg_size(); i++) {
+    for (auto attr : getPassingAttributes(AL, i))
+      cal->addParamAttr(i, attr);
+    if (AL.hasParamAttr(i, Attribute::StructRet))
+      cal->addParamAttr(i, AL.getParamAttr(i, Attribute::StructRet));
+  }
+  return cal;
+}
+
+// Let the wrapper `NewF` take its arguments as `F` does, which has the same
+// parameters and possibly one more, through which it returns a struct.
+static void takeArgumentsLike(Function *NewF, Function *F) {
+  auto AL = F->getAttributes();
+  unsigned at = 0;
+  for (unsigned i = 0; i < F->arg_size() && at < NewF->arg_size(); i++) {
+    if (F->arg_size() != NewF->arg_size() &&
+        AL.hasParamAttr(i, Attribute::StructRet))
+      continue;
+    for (auto attr : getPassingAttributes(AL, i))
+      NewF->addParamAttr(at, attr);
+    at++;
+  }
+}
+
+// The same for the wrapper `NewF` of a derivative of `todiff`, which takes the
+// shadow of a duplicated argument after the argument. A caller passes the
+// arguments of `todiff` as it did before.
+static void takeArgumentsLike(Function *NewF, Function *todiff,
+                              ArrayRef<DIFFE_TYPE> constant_args) {
+  auto AL = todiff->getAttributes();
+  unsigned at = 0;
+  for (unsigned i = 0; i < constant_args.size(); i++) {
+    for (auto attr : getPassingAttributes(AL, i))
+      NewF->addParamAttr(at, attr);
+    at += constant_args[i] == DIFFE_TYPE::DUP_ARG ||
+                  constant_args[i] == DIFFE_TYPE::DUP_NONEED
+              ? 2
+              : 1;
+  }
+}
+
+std::pair<Function *, Function *> EnzymeLogic::CreateAnonymousRulePasses(
+    Function *todiff, const AugmentedReturn &aug, Function *rev, Type *tapeType,
+    ArrayRef<DIFFE_TYPE> constant_args, DIFFE_TYPE retType, bool returnUsed,
+    bool shadowReturnUsed) {
+  auto &C = todiff->getContext();
+  auto M = todiff->getParent();
+  auto anonymous = getInt8PtrTy(C);
+  auto pass = [&](Type *RT, ArrayRef<Type *> params, const char *name) {
+    auto F = Function::Create(
+        FunctionType::get(RT, params, todiff->getFunctionType()->isVarArg()),
+        Function::LinkageTypes::InternalLinkage, name + todiff->getName(), M);
+    takeArgumentsLike(F, todiff, constant_args);
+    BasicBlock::Create(C, "entry", F);
+    return F;
+  };
+  // An argument passed by value is gone when the reverse pass runs, unless the
+  // augmented pass keeps a copy: its place among the parameters and its type.
+  SmallVector<std::pair<unsigned, Type *>, 1> copies;
+  {
+    unsigned at = 0;
+    for (unsigned i = 0; i < constant_args.size(); i++) {
+      if (auto T = todiff->getParamByValType(i))
+        copies.push_back({at, T});
+      at += constant_args[i] == DIFFE_TYPE::DUP_ARG ||
+                    constant_args[i] == DIFFE_TYPE::DUP_NONEED
+                ? 2
+                : 1;
+    }
+  }
+  // The memory that holds the tape and then the copies. Null if nothing is
+  // copied and the tape is a pointer or there is none.
+  StructType *kept = nullptr;
+  const bool hasTape = tapeType && !tapeType->isEmptyTy();
+  if (!copies.empty() || (hasTape && !tapeType->isPointerTy())) {
+    SmallVector<Type *, 2> fields = {hasTape ? tapeType : StructType::get(C)};
+    for (auto &copy : copies)
+      fields.push_back(copy.second);
+    kept = StructType::get(C, fields);
+  }
+  auto &DL = M->getDataLayout();
+  // What the augmented pass of the rule returns in place `which`.
+  auto part = [&](IRBuilder<> &B, Value *all,
+                  AugmentedStruct which) -> Value * {
+    auto found = aug.returns.find(which);
+    if (found == aug.returns.end())
+      return nullptr;
+    return found->second == -1
+               ? all
+               : B.CreateExtractValue(all, {(unsigned)found->second});
+  };
+
+  SmallVector<Type *, 3> results = {anonymous};
+  SmallVector<AugmentedStruct, 2> used;
+  if (returnUsed) {
+    results.push_back(todiff->getReturnType());
+    used.push_back(AugmentedStruct::Return);
+  }
+  if (shadowReturnUsed) {
+    results.push_back(todiff->getReturnType());
+    used.push_back(AugmentedStruct::DifferentialReturn);
+  }
+  for (auto which : used)
+    if (!aug.returns.count(which))
+      return {nullptr, nullptr};
+
+  Function *fwd = pass(StructType::get(C, results),
+                       aug.fn->getFunctionType()->params(), "anonaugment_");
+  {
+    IRBuilder<> B(&fwd->getEntryBlock());
+    SmallVector<Value *, 4> args;
+    for (auto &a : fwd->args())
+      args.push_back(&a);
+    Value *all = createCustomRuleCall(B, aug.fn, args);
+    Value *tape = part(B, all, AugmentedStruct::Tape);
+    if (kept) {
+      auto memory = CreateAllocation(B, kept, B.getInt64(1));
+      if (hasTape)
+        B.CreateStore(tape, B.CreateStructGEP(kept, memory, 0));
+      for (unsigned i = 0; i < copies.size(); i++)
+        B.CreateMemCpy(B.CreateStructGEP(kept, memory, i + 1), Align(1),
+                       fwd->getArg(copies[i].first), Align(1),
+                       DL.getTypeStoreSize(copies[i].second));
+      tape = B.CreatePointerCast(memory, anonymous);
+    } else if (hasTape)
+      tape = B.CreatePointerCast(tape, anonymous);
+    else
+      tape = ConstantPointerNull::get(anonymous);
+    Value *res =
+        B.CreateInsertValue(UndefValue::get(fwd->getReturnType()), tape, {0});
+    for (unsigned i = 0; i < used.size(); i++)
+      res = B.CreateInsertValue(res, part(B, all, used[i]), {i + 1});
+    B.CreateRet(res);
+  }
+
+  SmallVector<Type *, 4> params(rev->getFunctionType()->param_begin(),
+                                rev->getFunctionType()->param_end());
+  if (tapeType)
+    params.pop_back();
+  params.push_back(anonymous);
+  auto gradients = getDefaultFunctionTypeForGradient(todiff->getFunctionType(),
+                                                     retType, constant_args)
+                       .second;
+  Function *bwd = pass(StructType::get(C, gradients), params, "anongradient_");
+  {
+    IRBuilder<> B(&bwd->getEntryBlock());
+    SmallVector<Value *, 4> args;
+    for (auto &a : bwd->args())
+      args.push_back(&a);
+    Value *tape = args.pop_back_val();
+    if (kept) {
+      auto memory = B.CreatePointerCast(tape, getUnqual(kept));
+      if (hasTape)
+        tape = B.CreateLoad(tapeType, B.CreateStructGEP(kept, memory, 0));
+      for (unsigned i = 0; i < copies.size(); i++) {
+        auto copy = B.CreateAlloca(copies[i].second);
+        copy->setAlignment(
+            std::max(DL.getPrefTypeAlign(copies[i].second),
+                     bwd->getParamAlign(copies[i].first).valueOrOne()));
+        B.CreateMemCpy(copy, copy->getAlign(),
+                       B.CreateStructGEP(kept, memory, i + 1), Align(1),
+                       DL.getTypeStoreSize(copies[i].second));
+        args[copies[i].first] = copy;
+      }
+      CreateDealloc(B, memory);
+    } else if (hasTape)
+      tape = B.CreatePointerCast(tape, tapeType);
+    if (tapeType)
+      args.push_back(hasTape ? tape : UndefValue::get(tapeType));
+    auto cal = createCustomRuleCall(B, rev, args);
+    Value *res = UndefValue::get(bwd->getReturnType());
+    for (unsigned i = 0; i < gradients.size(); i++)
+      res = B.CreateInsertValue(res, B.CreateExtractValue(cal, {i}), {i});
+    B.CreateRet(res);
+  }
+  return {fwd, bwd};
+}
+
 //! return structtype if recursive function
 const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
     RequestContext context, Function *todiff, DIFFE_TYPE retType,
@@ -5588,6 +5808,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
       Function *NewF = Function::Create(
           FTy, Function::LinkageTypes::InternalLinkage,
           "fixaugment_" + todiff->getName(), todiff->getParent());
+      takeArgumentsLike(NewF, todiff, constant_args);
 
       BasicBlock *BB = BasicBlock::Create(NewF->getContext(), "entry", NewF);
       IRBuilder<> bb(BB);
@@ -5615,8 +5836,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
         arg++;
         act_idx++;
       }
-      auto cal = bb.CreateCall(aug.fn, fwdargs);
-      cal->setCallingConv(aug.fn->getCallingConv());
+      auto cal = createCustomRuleCall(bb, aug.fn, fwdargs);
 
       if (NewF->getReturnType()->isEmptyTy())
         bb.CreateRet(UndefValue::get(NewF->getReturnType()));
@@ -5661,6 +5881,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
       Function *NewF = Function::Create(
           FTy, Function::LinkageTypes::InternalLinkage,
           "fixaugment_" + foundcalled->getName(), foundcalled->getParent());
+      takeArgumentsLike(NewF, foundcalled);
 
       BasicBlock *BB = BasicBlock::Create(NewF->getContext(), "entry", NewF);
       IRBuilder<> bb(BB);
@@ -5677,8 +5898,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
         } else
           argVs.push_back(AI);
       }
-      auto cal = bb.CreateCall(foundcalled, argVs);
-      cal->setCallingConv(foundcalled->getCallingConv());
+      createCustomRuleCall(bb, foundcalled, argVs);
 
       Value *res = bb.CreateLoad(sretTy, AI);
       bb.CreateRet(res);
@@ -5748,6 +5968,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
           Function *NewF = Function::Create(
               FTy, Function::LinkageTypes::InternalLinkage,
               "fixaugment_" + foundcalled->getName(), foundcalled->getParent());
+          takeArgumentsLike(NewF, foundcalled);
 
           BasicBlock *BB =
               BasicBlock::Create(NewF->getContext(), "entry", NewF);
@@ -5759,8 +5980,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
             realidx++;
             argVs.push_back(&a);
           }
-          auto cal = bb.CreateCall(foundcalled, argVs);
-          cal->setCallingConv(foundcalled->getCallingConv());
+          auto cal = createCustomRuleCall(bb, foundcalled, argVs);
 
           Value *res = UndefValue::get(RT);
           res = bb.CreateInsertValue(res, bb.CreateExtractValue(cal, {0}), {0});
@@ -5828,6 +6048,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
           Function *NewF = Function::Create(
               FTy, Function::LinkageTypes::InternalLinkage,
               "fixaugment_" + foundcalled->getName(), foundcalled->getParent());
+          takeArgumentsLike(NewF, foundcalled);
 
           BasicBlock *BB =
               BasicBlock::Create(NewF->getContext(), "entry", NewF);
@@ -5839,8 +6060,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
             realidx++;
             argVs.push_back(&a);
           }
-          auto cal = bb.CreateCall(foundcalled, argVs);
-          cal->setCallingConv(foundcalled->getCallingConv());
+          auto cal = createCustomRuleCall(bb, foundcalled, argVs);
 
           Value *res = UndefValue::get(RT);
           res = bb.CreateInsertValue(res, bb.CreateExtractValue(cal, {0}), {0});
@@ -7507,6 +7727,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
       Function *NewF = Function::Create(
           FTy, Function::LinkageTypes::InternalLinkage,
           "fixgradient_" + key.todiff->getName(), key.todiff->getParent());
+      takeArgumentsLike(NewF, key.todiff, key.constant_args);
 
       size_t argnum = 0;
       for (Argument &Arg : NewF->args()) {
@@ -7532,8 +7753,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
         fwdargs.push_back(&a);
       if (key.retType == DIFFE_TYPE::OUT_DIFF)
         fwdargs.pop_back();
-      auto cal = bb.CreateCall(aug.fn, fwdargs);
-      cal->setCallingConv(aug.fn->getCallingConv());
+      auto cal = createCustomRuleCall(bb, aug.fn, fwdargs);
 
       Value *primal = nullptr;
       if (key.returnUsed) {
@@ -7611,8 +7831,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
           llvm::errs() << " + revarg: " << *arg << "\n";
         }
       }
-      auto revcal = bb.CreateCall(revfn, revargs);
-      revcal->setCallingConv(revfn->getCallingConv());
+      auto revcal = createCustomRuleCall(bb, revfn, revargs);
 
       if (primal) {
         Value *ret = bb.CreateInsertValue(UndefValue::get(FRetTy), primal, {0});
@@ -7670,6 +7889,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
         Function *NewF = Function::Create(
             FTy, Function::LinkageTypes::InternalLinkage,
             "fixgradient_" + foundcalled->getName(), foundcalled->getParent());
+        takeArgumentsLike(NewF, foundcalled);
 
         BasicBlock *BB = BasicBlock::Create(NewF->getContext(), "entry", NewF);
         IRBuilder<> bb(BB);
@@ -7688,8 +7908,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
             ++arg;
           }
         }
-        auto cal = bb.CreateCall(foundcalled, argVs);
-        cal->setCallingConv(foundcalled->getCallingConv());
+        createCustomRuleCall(bb, foundcalled, argVs);
         bb.CreateRet(bb.CreateLoad(sretTy, AI));
 
         key.todiff->setMetadata(
@@ -7810,6 +8029,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
       Function *NewF = Function::Create(
           FTy, Function::LinkageTypes::InternalLinkage,
           "fixgradient_" + key.todiff->getName(), key.todiff->getParent());
+      takeArgumentsLike(NewF, key.todiff, key.constant_args);
 
       BasicBlock *BB = BasicBlock::Create(NewF->getContext(), "entry", NewF);
       IRBuilder<> bb(BB);
@@ -7849,8 +8069,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
         pa++;
         arg++;
       }
-      auto cal = bb.CreateCall(revfn, revargs);
-      cal->setCallingConv(revfn->getCallingConv());
+      auto cal = createCustomRuleCall(bb, revfn, revargs);
 
       if (NewF->getReturnType()->isEmptyTy())
         bb.CreateRet(UndefValue::get(NewF->getReturnType()));
@@ -7949,10 +8168,9 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
         auto context2 = context;
         if (!context2.ip)
           context2.ip = &bb;
-        if (!EmitNoDerivativeError(ss.str(), key.todiff, context2)) {
-          assert(0 && "bad type for custom gradient");
-          llvm_unreachable("bad type for custom gradient");
-        }
+        if (!EmitNoDerivativeError(ss.str(), key.todiff, context2))
+          EmitFailure("NoDerivative", key.todiff->getSubprogram(), key.todiff,
+                      ss.str());
         if (!NewF->getReturnType()->isVoidTy())
           bb.CreateRet(UndefValue::get(NewF->getReturnType()));
         else
@@ -8102,8 +8320,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
         // if (!hasTape) {
         //  args.pop_back();
         //}
-        auto cal = bb.CreateCall(foundcalled, args);
-        cal->setCallingConv(foundcalled->getCallingConv());
+        auto cal = createCustomRuleCall(bb, foundcalled, args);
         if (wrongTape && tapeABI == CustomTapeABI::Indirect) {
           if (auto ByVal = foundcalled->getParamByValType(tapeArg))
             cal->addParamAttr(
@@ -8129,20 +8346,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
           break;
         }
         case RetFix::Reinterpret: {
-          // Store the returned value and read the gradients back from the
-          // same bytes, which is how the C ABI built it from the struct.
-          Type *Big = (uint64_t)RDL.getTypeAllocSize(FoundRetTy) >=
-                              (uint64_t)RDL.getTypeAllocSize(FRetTy)
-                          ? FoundRetTy
-                          : FRetTy;
-          auto AI = bb.CreateAlloca(Big);
-          AI->setAlignment(std::max(RDL.getPrefTypeAlign(FoundRetTy),
-                                    RDL.getPrefTypeAlign(FRetTy)));
-          unsigned AS = AI->getType()->getPointerAddressSpace();
-          bb.CreateStore(cal, bb.CreatePointerCast(
-                                  AI, getPointerType(FoundRetTy, AS)));
-          val = bb.CreateLoad(
-              FRetTy, bb.CreatePointerCast(AI, getPointerType(FRetTy, AS)));
+          val = reinterpretReturn(bb, RDL, cal, FRetTy);
           break;
         }
         }
@@ -8797,6 +9001,44 @@ Function *EnzymeLogic::CreateForwardDiff(
     auto gvemd = cast<ConstantAsMetadata>(md2->getOperand(0));
     auto foundcalled = cast<Function>(gvemd->getValue());
 
+    // A Forward rule returns the value and its derivatives as a struct. The C
+    // ABI may return a small one in registers in another form, such as one
+    // <2 x float> for two floats. Take such a rule through a function that
+    // returns the struct.
+    if (!todiff->getReturnType()->isVoidTy() &&
+        !foundcalled->getReturnType()->isVoidTy() &&
+        !foundcalled->getReturnType()->isStructTy()) {
+      Type *fields[] = {
+          todiff->getReturnType(),
+          GradientUtils::getShadowType(todiff->getReturnType(), width)};
+      auto &DL = todiff->getParent()->getDataLayout();
+      if (customReverseReturnFits(DL, foundcalled->getReturnType(), fields)) {
+        auto RT =
+            StructType::get(todiff->getContext(), ArrayRef<Type *>(fields));
+        Function *NewF = Function::Create(
+            FunctionType::get(RT, foundcalled->getFunctionType()->params(),
+                              foundcalled->getFunctionType()->isVarArg()),
+            Function::LinkageTypes::InternalLinkage,
+            "fixderivative_" + foundcalled->getName(), todiff->getParent());
+        takeArgumentsLike(NewF, foundcalled);
+        IRBuilder<> bb(BasicBlock::Create(NewF->getContext(), "entry", NewF));
+        SmallVector<Value *, 4> args;
+        for (auto &a : NewF->args())
+          args.push_back(&a);
+        bb.CreateRet(reinterpretReturn(
+            bb, DL, createCustomRuleCall(bb, foundcalled, args), RT));
+        foundcalled = NewF;
+        // Every later request for a derivative takes the same function.
+        todiff->setMetadata(
+            (mode == DerivativeMode::ForwardMode ||
+             mode == DerivativeMode::ForwardModeError)
+                ? "enzyme_derivative"
+                : "enzyme_splitderivative",
+            llvm::MDTuple::get(todiff->getContext(),
+                               {llvm::ValueAsMetadata::get(NewF)}));
+      }
+    }
+
     if ((foundcalled->getReturnType()->isVoidTy() ||
          retType != DIFFE_TYPE::CONSTANT) &&
         !hasconstant && returnUsed)
@@ -8812,6 +9054,7 @@ Function *EnzymeLogic::CreateForwardDiff(
         Function *NewF = Function::Create(
             FTy, Function::LinkageTypes::InternalLinkage,
             "fixderivative_" + todiff->getName(), todiff->getParent());
+        takeArgumentsLike(NewF, foundcalled);
         for (auto pair : llvm::zip(NewF->args(), foundcalled->args())) {
           std::get<0>(pair).setName(std::get<1>(pair).getName());
         }
@@ -8821,8 +9064,7 @@ Function *EnzymeLogic::CreateForwardDiff(
         SmallVector<Value *, 2> args;
         for (auto &a : NewF->args())
           args.push_back(&a);
-        auto cal = bb.CreateCall(foundcalled, args);
-        cal->setCallingConv(foundcalled->getCallingConv());
+        auto cal = createCustomRuleCall(bb, foundcalled, args);
 
         bb.CreateRet(bb.CreateExtractValue(cal, 1));
         return ForwardCachedFunctions[tup] = NewF;
@@ -8873,6 +9115,7 @@ Function *EnzymeLogic::CreateForwardDiff(
       Function *NewF = Function::Create(
           FTy, Function::LinkageTypes::InternalLinkage,
           "fixderivative_" + todiff->getName(), todiff->getParent());
+      takeArgumentsLike(NewF, todiff, constant_args);
 
       auto foundArg = NewF->arg_begin();
       SmallVector<Value *, 2> nextArgs;
@@ -8911,8 +9154,7 @@ Function *EnzymeLogic::CreateForwardDiff(
 
       BasicBlock *BB = BasicBlock::Create(NewF->getContext(), "entry", NewF);
       IRBuilder<> bb(BB);
-      auto cal = bb.CreateCall(foundcalled, nextArgs);
-      cal->setCallingConv(foundcalled->getCallingConv());
+      auto cal = createCustomRuleCall(bb, foundcalled, nextArgs);
 
       if (returnUsed && retType != DIFFE_TYPE::CONSTANT) {
         bb.CreateRet(cal);

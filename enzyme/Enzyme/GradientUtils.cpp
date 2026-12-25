@@ -6480,12 +6480,26 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
         !fn->getReturnType()->isEmptyTy() && !fn->getReturnType()->isVoidTy();
     bool shadowReturnUsed = returnUsed && (retType == DIFFE_TYPE::DUP_ARG ||
                                            retType == DIFFE_TYPE::DUP_NONEED);
+    // A custom rule has a tape of its own, or none.
+    const bool customRule =
+        hasMetadata(fn, "enzyme_augment") && hasMetadata(fn, "enzyme_gradient");
     auto &augdata = Logic.CreateAugmentedPrimal(
         context, fn, retType, /*constant_args*/ types, TA, returnUsed,
         shadowReturnUsed, type_args, subsequent_calls_may_write,
         overwritten_args, nowrite_shadows,
-        /*forceAnonymousTape*/ true, runtimeActivity, strongZero, width,
+        /*forceAnonymousTape*/ !customRule, runtimeActivity, strongZero, width,
         AtomicAdd);
+    Type *tapeType = getInt8PtrTy(fn->getContext());
+    if (customRule) {
+      tapeType = nullptr;
+      auto found = augdata.returns.find(AugmentedStruct::Tape);
+      if (found != augdata.returns.end()) {
+        tapeType = augdata.fn->getReturnType();
+        if (found->second != -1)
+          tapeType = cast<StructType>(tapeType)->getElementType(found->second);
+      }
+    }
+    Function *augmented = augdata.fn;
     Constant *newf = Logic.CreatePrimalAndGradient(
         context,
         (ReverseCacheKey){.todiff = fn,
@@ -6500,18 +6514,37 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
                           .width = width,
                           .freeMemory = true,
                           .AtomicAdd = AtomicAdd,
-                          .additionalType = getInt8PtrTy(fn->getContext()),
-                          .forceAnonymousTape = true,
+                          .additionalType = tapeType,
+                          .forceAnonymousTape = !customRule,
                           .typeInfo = type_args,
                           .runtimeActivity = runtimeActivity,
                           .strongZero = strongZero},
         TA,
         /*map*/ &augdata);
     assert(newf);
+    if (customRule) {
+      auto passes = Logic.CreateAnonymousRulePasses(
+          fn, augdata, cast<Function>(newf), tapeType, types, retType,
+          returnUsed, shadowReturnUsed);
+      if (!passes.first) {
+        std::string s;
+        llvm::raw_string_ostream ss(s);
+        ss << "Custom augmented forward pass for function " << fn->getName()
+           << ", which is called through a pointer, does not return the value"
+           << (shadowReturnUsed ? " and its shadow" : "") << ": it is "
+           << augdata.fn->getName() << " of type "
+           << *augdata.fn->getFunctionType() << "\n";
+        if (!EmitNoDerivativeError(ss.str(), fn, context))
+          EmitFailure("NoDerivative", fn->getSubprogram(), fn, ss.str());
+        return UndefValue::get(fn->getType());
+      }
+      augmented = passes.first;
+      newf = passes.second;
+    }
     auto cdata = ConstantStruct::get(
         StructType::get(newf->getContext(),
-                        {augdata.fn->getType(), newf->getType()}),
-        {augdata.fn, newf});
+                        {augmented->getType(), newf->getType()}),
+        {augmented, newf});
     std::string globalname = ("_enzyme_reverse_" + fn->getName() + "'").str();
     auto GV = fn->getParent()->getNamedValue(globalname);
 
