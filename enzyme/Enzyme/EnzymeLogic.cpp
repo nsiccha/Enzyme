@@ -2049,10 +2049,13 @@ struct CacheAnalysis {
   }
 
   // Whether the object ptr points into may be the object one of ptrs points
-  // into, at any offsets.
+  // into, at any offsets. An address passed as an integer, such as a Ptr before
+  // Julia 1.12, may point into any object. Alias analysis would say that it
+  // points into none.
   bool mayAliasAnyObject(Value *ptr, ArrayRef<Value *> ptrs) {
     for (auto other : ptrs)
-      if (!AA.isNoAlias(MemoryLocation::getBeforeOrAfter(ptr),
+      if (!other->getType()->isPointerTy() ||
+          !AA.isNoAlias(MemoryLocation::getBeforeOrAfter(ptr),
                         MemoryLocation::getBeforeOrAfter(other)))
         return true;
     return false;
