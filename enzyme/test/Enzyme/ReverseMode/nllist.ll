@@ -1,5 +1,6 @@
-; RUN: if [ %llvmver -lt 16 ]; then %opt < %s %loadEnzyme -enzyme-preopt=false -enzyme -mem2reg -gvn -adce -instcombine -instsimplify -early-cse -simplifycfg -correlated-propagation -adce -jump-threading -instsimplify -S | FileCheck %s; fi
-; RUN: %opt < %s %newLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,gvn,adce,instcombine,instsimplify,early-cse,%simplifycfg,correlated-propagation,adce,jump-threading,instsimplify)" -S | FileCheck %s
+; RUN: if [ %llvmver -lt 16 ]; then %opt < %s %loadEnzyme -enzyme-preopt=false -enzyme -mem2reg -gvn -adce -instcombine -instsimplify -early-cse -simplifycfg -correlated-propagation -adce -jump-threading -instsimplify -S | FileCheck %s --check-prefixes=CHECK,RELOAD; fi
+; RUN: if [ %llvmver -lt 18 ]; then %opt < %s %newLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,gvn,adce,instcombine,instsimplify,early-cse,%simplifycfg,correlated-propagation,adce,jump-threading,instsimplify)" -S | FileCheck %s --check-prefixes=CHECK,RELOAD; fi
+; RUN: if [ %llvmver -ge 18 ]; then %opt < %s %newLoadEnzyme -enzyme-preopt=false -passes="enzyme,function(mem2reg,gvn,adce,instcombine,instsimplify,early-cse,%simplifycfg,correlated-propagation,adce,jump-threading,instsimplify)" -S | FileCheck %s --check-prefixes=CHECK,HOIST; fi
 
 ; #include <stdlib.h>
 ; #include <stdio.h>
@@ -268,7 +269,9 @@ attributes #4 = { nounwind }
 ; CHECK-NEXT:   ret { double } %[[res]]
 
 ; CHECK: invertfor.body:
-; CHECK-NEXT:   call void @free(i8* nonnull %[[loadcall2p:.+]])
+; HOIST-NEXT:   call void @free(i8* nonnull %[[loadcall2p:.+]])
+; RELOAD-NEXT:   %[[loadcall2p:.+]] = load i8*, i8** %{{.+}}
+; RELOAD-NEXT:   call void @free(i8* nonnull %[[loadcall2p]])
 ; CHECK-NEXT:   %[[call2gep:.+]] = getelementptr inbounds i8*, i8** %call2_malloccache, i64 %[[antiiv:.+]]
 ; CHECK-NEXT:   %[[call2ptr:.+]] = load i8*, i8** %[[call2gep]]
 ; CHECK-NEXT:   call void @free(i8* %[[call2ptr]])
@@ -288,14 +291,17 @@ attributes #4 = { nounwind }
 ; CHECK: invertfor.cond.cleanup7:
 ; CHECK-NEXT:   %"x'de.0" = phi double [ 0.000000e+00, %[[invertforcondcleanup]] ], [ %[[faddloop]], %incinvertfor.body ]
 ; CHECK-NEXT:   %[[antiiv]] = phi i64 [ %n, %[[invertforcondcleanup]] ], [ %[[iv7sub]], %incinvertfor.body ]
-; CHECK-NEXT:   %[[midcall2pgep:.+]] = getelementptr inbounds i8*, i8** %"call2'mi_malloccache", i64 %[[antiiv]]
-; CHECK-NEXT:   %[[loadcall2p]] = load i8*, i8** %[[midcall2pgep]]
+; HOIST-NEXT:   %[[midcall2pgep:.+]] = getelementptr inbounds i8*, i8** %"call2'mi_malloccache", i64 %[[antiiv]]
+; HOIST-NEXT:   %[[loadcall2p]] = load i8*, i8** %[[midcall2pgep]]
 ; CHECK-NEXT:   br label %invertfor.body8
 
 ; CHECK: invertfor.body8:
 ; CHECK-NEXT:   %"x'de.1" = phi double [ %"x'de.0", %invertfor.cond.cleanup7 ], [ %[[faddloop]], %incinvertfor.body8 ]
 ; CHECK-NEXT:   %[[antiiv2:.+]] = phi i64 [ %times, %invertfor.cond.cleanup7 ], [ %[[idxsub:.+]], %incinvertfor.body8 ]
-; CHECK-NEXT:   %[[precast:.+]] = bitcast i8* %[[loadcall2p]] to double*
+; HOIST-NEXT:   %[[precast:.+]] = bitcast i8* %[[loadcall2p]] to double*
+; RELOAD-NEXT:   %[[midcall2pgep:.+]] = getelementptr inbounds i8*, i8** %"call2'mi_malloccache", i64 %[[antiiv]]
+; RELOAD-NEXT:   %[[midcall2pslot:.+]] = bitcast i8** %[[midcall2pgep]] to double**
+; RELOAD-NEXT:   %[[precast:.+]] = load double*, double** %[[midcall2pslot]]
 ; CHECK-NEXT:   %[[arrayidxipgi:.+]] = getelementptr inbounds double, double* %[[precast]], i64 %[[antiiv2]]
 ; CHECK-NEXT:   %[[looparray:.+]] = load double, double* %[[arrayidxipgi]]
 ; CHECK-NEXT:   store double 0.000000e+00, double* %[[arrayidxipgi]]

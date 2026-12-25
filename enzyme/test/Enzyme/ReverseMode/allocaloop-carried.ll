@@ -8,9 +8,9 @@
 ; CHECK-LABEL: define internal void @diffecarried(
 ; CHECK: loop:
 ; CHECK:   %"y'mi" = call {{.*}}ptr @malloc(i64 8)
-; CHECK:   store ptr %"y'mi", ptr {{.+}}, !invariant.group
+; CHECK:   store ptr %"y'mi", ptr {{.+}}
 ; CHECK: invertloop:
-; CHECK:   [[CACHED:%.+]] = load ptr, ptr {{.+}}, !invariant.group
+; CHECK:   [[CACHED:%.+]] = load ptr, ptr {{.+}}
 ; CHECK:   [[DY:%.+]] = load double, ptr [[CACHED]]
 ; CHECK:   store double 0.000000e+00, ptr [[CACHED]]
 define void @carried(ptr %x, i64 %n) {

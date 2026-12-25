@@ -88,7 +88,7 @@ declare double @__enzyme_autodiff(i8*, double*, double*, i64, double)
 ; CHECK-NEXT:   %ld_unwrap = load double, double* %gep_unwrap, align 8
 ; CHECK-NEXT:   %[[d0differeduce]] = fdiv fast double %4, %ld_unwrap
 ; CHECK-NEXT:   %[[i8:.+]] = getelementptr inbounds double, double* %reduce_malloccache, i64 %7
-; CHECK-NEXT:   %[[i9:.+]] = load double, double* %[[i8]], align 8, !invariant.group !{{[0-9]+}}
+; CHECK-NEXT:   %[[i9:.+]] = load double, double* %[[i8]], align 8
 ; CHECK-NEXT:   %[[div_unwrap:.+]] = fdiv {{(fast )?}}double %[[i9]], %ld_unwrap
 ; CHECK-NEXT:   %[[i10:.+]] = fmul fast double %[[d0differeduce]], %[[div_unwrap]]
 ; CHECK-NEXT:   %[[i11:.+]] = {{(fsub fast double \-?0.000000e\+00,|fneg fast double)}} %[[i10:.+]]

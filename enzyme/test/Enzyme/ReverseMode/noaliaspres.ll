@@ -68,7 +68,7 @@ exit:
 
 ; CHECK: invertloop:  
 ; CHECK-NEXT:   %"iv'ac.0" = phi i64 [ %[[i5:.+]], %incinvertloop ], [ 9, %loop ]
-; CHECK-NEXT:   %"out'il_phi_unwrap" = load double*, double** %"outp'", align 8, !alias.scope !35, !noalias !36
+; CHECK-NEXT:   %"out'il_phi_unwrap" = load double*, double** %"outp'", align 8, !alias.scope ![[MD35:[0-9]+]], !noalias ![[MD36:[0-9]+]]
 ; CHECK-NEXT:   %0 = load double, double* %"out'il_phi_unwrap", align 8, !alias.scope ![[scope18:[0-9]+]], !noalias ![[scope19:[0-9]+]]
 ; CHECK-NEXT:   store double 0.000000e+00, double* %"out'il_phi_unwrap", align 8, !alias.scope ![[scope18]], !noalias ![[scope19]]
 ; CHECK-NEXT:   %in_unwrap = load double*, double** %inp, align 8, !alias.scope ![[scope7]], !noalias ![[scope8]]
@@ -76,7 +76,7 @@ exit:
 ; CHECK-NEXT:   %[[m0diffev:.+]] = fmul fast double %0, %v_unwrap
 ; CHECK-NEXT:   %[[m1diffev:.+]] = fmul fast double %0, %v_unwrap
 ; CHECK-NEXT:   %[[i1:.+]] = fadd fast double %[[m0diffev]], %[[m1diffev]]
-; CHECK-NEXT:   %"in'il_phi_unwrap" = load double*, double** %"inp'", align 8, !alias.scope !39, !noalias !40
+; CHECK-NEXT:   %"in'il_phi_unwrap" = load double*, double** %"inp'", align 8, !alias.scope ![[MD39:[0-9]+]], !noalias ![[MD40:[0-9]+]]
 ; CHECK-NEXT:   %[[i2:.+]] = load double, double* %"in'il_phi_unwrap", align 8, !alias.scope ![[scope20:[0-9]+]], !noalias ![[scope23:[0-9]+]]
 ; CHECK-NEXT:   %[[i3:.+]] = fadd fast double %[[i2]], %[[i1]]
 ; CHECK-NEXT:   store double %[[i3]], double* %"in'il_phi_unwrap", align 8, !alias.scope ![[scope20]], !noalias ![[scope23]]

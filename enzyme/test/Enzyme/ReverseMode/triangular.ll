@@ -115,7 +115,7 @@ attributes #1 = { noinline nounwind uwtable }
 ; CHECK-NEXT:   %[[V18:.+]] = bitcast i8* %[[V17]] to double*
 ; CHECK-NEXT:   store double* %[[V18]], double** %call_groupmalloccache, align 8
 ; CHECK-NEXT:   %[[V19:.+]] = inttoptr i64 %call_groupused.0 to double*
-; CHECK-NEXT:   store double* %[[V19]], double** %[[V2]], align 8, !invariant.group ![[G0:[0-9]+]]
+; CHECK-NEXT:   store double* %[[V19]], double** %[[V2]], align 8
 ; CHECK-NEXT:   br label %for.body7
 
 ; CHECK: for.body7:
@@ -124,7 +124,7 @@ attributes #1 = { noinline nounwind uwtable }
 ; CHECK-NEXT:   %call = call fast double @augmented_get(double* %x, double* %"x'", i64 undef, i64 %iv1)
 ; CHECK-NEXT:   %[[V23:.+]] = add nuw i64 %call_groupused.0, %iv1
 ; CHECK-NEXT:   %[[V24:.+]] = getelementptr inbounds double, double* %[[V18]], i64 %[[V23]]
-; CHECK-NEXT:   store double %call, double* %[[V24]], align 8, !invariant.group ![[G1:[0-9]+]]
+; CHECK-NEXT:   store double %call, double* %[[V24]], align 8
 ; CHECK-NEXT:   %exitcond = icmp eq i64 %iv1, %iv
 ; CHECK-NEXT:   br i1 %exitcond, label %for.cond.cleanup6, label %for.body7
 
@@ -153,7 +153,7 @@ attributes #1 = { noinline nounwind uwtable }
 ; CHECK-NEXT:   %"iv1'ac.0" = phi i64 [ %"iv'ac.0", %invertfor.cond.cleanup6 ], [ %[[V40:.+]], %incinvertfor.body7 ]
 ; CHECK-NEXT:   %[[V34:.+]] = add nuw i64 %[[V32:.+]], %"iv1'ac.0"
 ; CHECK-NEXT:   %[[V35:.+]] = getelementptr inbounds double, double* %[[V33:.+]], i64 %[[V34]]
-; CHECK-NEXT:   %[[V36:.+]] = load double, double* %[[V35]], align 8, !invariant.group ![[G1]]
+; CHECK-NEXT:   %[[V36:.+]] = load double, double* %[[V35]], align 8
 ; CHECK-NEXT:   %[[V37:.+]] = fmul fast double %differeturn, %[[V36]]
 ; CHECK-NEXT:   %[[V38:.+]] = fadd fast double %[[V37]], %[[V37]]
 ; CHECK-NEXT:   call void @diffeget(double* %x, double* %"x'", i64 undef, i64 %"iv1'ac.0", double %[[V38]])

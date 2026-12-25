@@ -82,7 +82,7 @@ attributes #2 = { "correctly-rounded-divide-sqrt-fp-math"="false" "disable-tail-
 ; CHECK-NEXT:   %iv = phi i64 [ %iv.next, %for.cond.cleanup4 ], [ 0, %entry ]
 ; CHECK-NEXT:   %iv.next = add nuw nsw i64 %iv, 1
 ; CHECK-NEXT:   %arrayidx = getelementptr inbounds i64, i64* %array, i64 %iv
-; CHECK-NEXT:   %len = load i64, i64* %arrayidx, align 8{{.*}}, !invariant.group ![[G0:[0-9]+]]
+; CHECK-NEXT:   %len = load i64, i64* %arrayidx, align 8{{.*}}
 ; CHECK-NEXT:   %[[V0:.+]] = add i64 %iv, 1
 ; CHECK-NEXT:   %[[V1:.+]] = getelementptr inbounds double*, double** %ld_malloccache, i64 %[[V0]]
 ; CHECK-NEXT:   %[[V2:.+]] = load double*, double** %ld_malloccache, align 8
@@ -128,7 +128,7 @@ attributes #2 = { "correctly-rounded-divide-sqrt-fp-math"="false" "disable-tail-
 ; CHECK-NEXT:   %[[V17:.+]] = bitcast i8* %[[V16]] to double*
 ; CHECK-NEXT:   store double* %[[V17]], double** %ld_malloccache, align 8
 ; CHECK-NEXT:   %[[V18:.+]] = inttoptr i64 %ld_used.0 to double*
-; CHECK-NEXT:   store double* %[[V18]], double** %[[V1]], align 8{{.*}}, !invariant.group ![[G1:[0-9]+]]
+; CHECK-NEXT:   store double* %[[V18]], double** %[[V1]], align 8{{.*}}
 ; CHECK-NEXT:   %[[V23:.+]] = bitcast i8* %[[V16]] to double*
 ; CHECK-NEXT:   %[[V24:.+]] = getelementptr inbounds double, double* %[[V23]], i64 %ld_used.0
 ; CHECK-NEXT:   %[[V25:.+]] = bitcast double* %[[V24]] to i8*
@@ -177,7 +177,7 @@ attributes #2 = { "correctly-rounded-divide-sqrt-fp-math"="false" "disable-tail-
 ; CHECK-NEXT:   store double 0.000000e+00, double* %"arrayidx9'ipg_unwrap", align 8
 ; CHECK-NEXT:   %[[V33:.+]] = fadd fast double %"add'de.0", %[[V32]]
 ; CHECK-NEXT:   %arrayidx_unwrap = getelementptr inbounds i64, i64* %array, i64 %"iv'ac.0"
-; CHECK-NEXT:   %len_unwrap = load i64, i64* %arrayidx_unwrap, align 8{{.*}}, !invariant.group ![[G0]]
+; CHECK-NEXT:   %len_unwrap = load i64, i64* %arrayidx_unwrap, align 8{{.*}}
 ; CHECK-NEXT:   %_unwrap = add i64 %len_unwrap, -1
 ; CHECK-NEXT:   br label %invertfor.body5
 
@@ -191,7 +191,7 @@ attributes #2 = { "correctly-rounded-divide-sqrt-fp-math"="false" "disable-tail-
 ; CHECK-NEXT:   %[[V38:.+]] = load double*, double** %ld_malloccache, align 8
 ; CHECK-NEXT:   %[[V39:.+]] = getelementptr inbounds double, double* %[[V38]], i64 %[[V37]]
 ; CHECK-NEXT:   %[[V40:.+]] = getelementptr inbounds double, double* %[[V39]], i64 %"iv1'ac.0"
-; CHECK-NEXT:   %[[V41:.+]] = load double, double* %[[V40]], align 8{{.*}}, !invariant.group ![[G2:[0-9]+]]
+; CHECK-NEXT:   %[[V41:.+]] = load double, double* %[[V40]], align 8{{.*}}
 ; CHECK-NEXT:   %[[V42:.+]] = fmul fast double %"add'de.1", %[[V41]]
 ; CHECK-NEXT:   %[[V43:.+]] = fmul fast double %"add'de.1", %[[V41]]
 ; CHECK-NEXT:   %[[V44:.+]] = fadd fast double %[[V42]], %[[V43]]

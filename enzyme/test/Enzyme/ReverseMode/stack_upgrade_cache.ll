@@ -47,8 +47,8 @@ declare void @free(ptr)
 ; CHECK-NEXT:   %"malloccall'mi" = call noalias nonnull dereferenceable(4) dereferenceable_or_null(4) ptr @malloc(i64 4) #2, !enzyme_cache_alloc ![[MD_0:[0-9]+]]
 ; CHECK-NEXT:   call void @llvm.memset.p0.i64(ptr nonnull dereferenceable(4) dereferenceable_or_null(4) %"malloccall'mi", i8 0, i64 4, i1 false)
 ; CHECK-NEXT:   %malloccall = call noalias nonnull dereferenceable(4) dereferenceable_or_null(4) ptr @malloc(i64 4) #2, !enzyme_cache_alloc ![[MD_2:[0-9]+]]
-; CHECK-NEXT:   store ptr %malloccall, ptr %malloccall_cache, align 8, !invariant.group ![[INV_4:[0-9]+]]
-; CHECK-NEXT:   store ptr %"malloccall'mi", ptr %"malloccall'mi_cache", align 8, !invariant.group ![[INV_5:[0-9]+]]
+; CHECK-NEXT:   store ptr %malloccall, ptr %malloccall_cache, align 8
+; CHECK-NEXT:   store ptr %"malloccall'mi", ptr %"malloccall'mi_cache", align 8
 ; CHECK-NEXT:   store float %this, ptr %malloccall, align 4, !alias.scope ![[SCOPE_6:[0-9]+]], !noalias ![[NOALIAS_9:[0-9]+]]
 ; CHECK-NEXT:   %val = load float, ptr %malloccall, align 4, !alias.scope ![[SCOPE_6]], !noalias ![[NOALIAS_9]]
 ; CHECK-NEXT:   br label %else
@@ -64,7 +64,7 @@ declare void @free(ptr)
 ; CHECK: invertthen:{{.*}}
 ; CHECK-NEXT:   %2 = load float, ptr %"res'de", align 4
 ; CHECK-NEXT:   store float 0.000000e+00, ptr %"res'de", align 4
-; CHECK-NEXT:   %3 = load ptr, ptr %malloccall_cache, align 8, !invariant.group ![[INV_4]]
+; CHECK-NEXT:   %3 = load ptr, ptr %malloccall_cache, align 8
 ; CHECK-NEXT:   %val_unwrap = load float, ptr %3, align 4, !alias.scope ![[SCOPE_6]], !noalias ![[NOALIAS_9]]
 ; CHECK-NEXT:   %4 = fmul fast float %2, %val_unwrap
 ; CHECK-NEXT:   %5 = load float, ptr %"val'de", align 4
@@ -76,7 +76,7 @@ declare void @free(ptr)
 ; CHECK-NEXT:   store float %9, ptr %"val'de", align 4
 ; CHECK-NEXT:   %10 = load float, ptr %"val'de", align 4
 ; CHECK-NEXT:   store float 0.000000e+00, ptr %"val'de", align 4
-; CHECK-NEXT:   %11 = load ptr, ptr %"malloccall'mi_cache", align 8, !invariant.group ![[INV_5]]
+; CHECK-NEXT:   %11 = load ptr, ptr %"malloccall'mi_cache", align 8
 ; CHECK-NEXT:   %12 = load float, ptr %11, align 4, !alias.scope ![[NOALIAS_9]], !noalias ![[SCOPE_6]]
 ; CHECK-NEXT:   %13 = fadd fast float %12, %10
 ; CHECK-NEXT:   store float %13, ptr %11, align 4, !alias.scope ![[NOALIAS_9]], !noalias ![[SCOPE_6]]

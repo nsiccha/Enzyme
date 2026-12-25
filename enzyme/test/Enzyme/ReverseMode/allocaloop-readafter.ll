@@ -6,13 +6,13 @@
 ; CHECK-LABEL: define internal void @differead_after(
 ; CHECK: loop:
 ; CHECK:   [[SHADOW:%.+]] = tail call {{.*}}ptr @malloc(i64 8)
-; CHECK:   store ptr [[SHADOW]], ptr {{.+}}, !invariant.group
+; CHECK:   store ptr [[SHADOW]], ptr {{.+}}
 ; CHECK: exit:
 ; CHECK:   [[DA:%.+]] = load double, ptr [[SHADOW]]
 ; CHECK:   [[SUM:%.+]] = fadd fast double [[DA]],
 ; CHECK:   store double [[SUM]], ptr [[SHADOW]]
 ; CHECK: invertloop:
-; CHECK:   [[CACHED:%.+]] = load ptr, ptr {{.+}}, !invariant.group
+; CHECK:   [[CACHED:%.+]] = load ptr, ptr {{.+}}
 ; CHECK:   [[DV:%.+]] = load double, ptr [[CACHED]]
 ; CHECK:   store double 0.000000e+00, ptr [[CACHED]]
 ; CHECK:   fadd fast double {{.+}}, [[DV]]
@@ -41,13 +41,13 @@ exit:
 ; CHECK-LABEL: define internal void @diffestore_after(
 ; CHECK: loop:
 ; CHECK:   [[SHADOW:%.+]] = tail call {{.*}}ptr @malloc(i64 16)
-; CHECK:   store ptr [[SHADOW]], ptr {{.+}}, !invariant.group
+; CHECK:   store ptr [[SHADOW]], ptr {{.+}}
 ; CHECK: exit:
 ; CHECK:   [[SHADOW1:%.+]] = getelementptr inbounds double, ptr [[SHADOW]], i64 1
 ; CHECK:   load double, ptr [[SHADOW]]
 ; CHECK:   load double, ptr [[SHADOW1]]
 ; CHECK: invertloop:
-; CHECK:   [[CACHED:%.+]] = load ptr, ptr {{.+}}, !invariant.group
+; CHECK:   [[CACHED:%.+]] = load ptr, ptr {{.+}}
 ; CHECK:   load double, ptr [[CACHED]]
 define void @store_after(ptr %x, i64 %n) {
 entry:
@@ -79,12 +79,12 @@ exit:
 ; CHECK: inner:
 ; CHECK:   [[SHADOW:%.+]] = tail call {{.*}}ptr @malloc(i64 8)
 ; CHECK: outer_latch:
-; CHECK:   store ptr [[SHADOW]], ptr [[SLOT:%.+]], align 8, !invariant.group
+; CHECK:   store ptr [[SHADOW]], ptr [[SLOT:%.+]], align 8
 ; CHECK: invertinner:
-; CHECK:   [[INNER:%.+]] = load ptr, ptr {{.+}}, !invariant.group
+; CHECK:   [[INNER:%.+]] = load ptr, ptr {{.+}}
 ; CHECK:   load double, ptr [[INNER]]
 ; CHECK: invertouter_latch:
-; CHECK:   [[OUTER:%.+]] = load ptr, ptr {{.+}}, !invariant.group
+; CHECK:   [[OUTER:%.+]] = load ptr, ptr {{.+}}
 ; CHECK:   load double, ptr [[OUTER]]
 define void @nested(ptr %x, i64 %n) {
 entry:

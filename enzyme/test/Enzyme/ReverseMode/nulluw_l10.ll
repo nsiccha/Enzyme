@@ -86,7 +86,7 @@ declare dso_local double @__enzyme_autodiff(i8*, ...)
 ; CHECK-NEXT:   %i4 = tail call double @llvm.ceil.f64(double %maini)
 ; CHECK-NEXT:   %i5 = fptosi double %i4 to i32
 ; CHECK-NEXT:   %1 = getelementptr inbounds i32, i32* %i5_malloccache, i64 %iv
-; CHECK-NEXT:   store i32 %i5, i32* %1, align 4, !invariant.group ![[ig6:[0-9]+]]
+; CHECK-NEXT:   store i32 %i5, i32* %1, align 4
 ; CHECK-NEXT:   %i6 = icmp sgt i32 %i5, 0
 ; CHECK-NEXT:   br i1 %i6, label %bb12, label %bb7
 
@@ -122,7 +122,7 @@ declare dso_local double @__enzyme_autodiff(i8*, ...)
 
 ; CHECK: invertbb7.loopexit:                               ; preds = %invertbb7
 ; CHECK-NEXT:   %[[i13:.+]] = getelementptr inbounds i32, i32* %i5_malloccache, i64 %"iv'ac.0"
-; CHECK-NEXT:   %[[i14:.+]] = load i32, i32* %[[i13]], align 4, !invariant.group ![[ig6]]
+; CHECK-NEXT:   %[[i14:.+]] = load i32, i32* %[[i13]], align 4
 ; CHECK-NEXT:   %[[_unwrap1:.+]] = add i32 %[[i14]], -1
 ; CHECK-NEXT:   %[[_unwrap2:.+]] = sext i32 %[[_unwrap1]] to i64
 ; CHECK-NEXT:   br label %invertbb12
@@ -130,7 +130,7 @@ declare dso_local double @__enzyme_autodiff(i8*, ...)
 ; CHECK: invertbb7:                                        ; preds = %bb7, %incinvertbb2
 ; CHECK-NEXT:   %"iv'ac.0" = phi i64 [ %[[i11]], %incinvertbb2 ], [ 199, %bb7 ]
 ; CHECK-NEXT:   %[[i15:.+]] = getelementptr inbounds i32, i32* %i5_malloccache, i64 %"iv'ac.0"
-; CHECK-NEXT:   %[[i16:.+]] = load i32, i32* %[[i15]], align 4, !invariant.group ![[ig6]]
+; CHECK-NEXT:   %[[i16:.+]] = load i32, i32* %[[i15]], align 4
 ; CHECK-NEXT:   %i6_unwrap = icmp sgt i32 %[[i16]], 0
 ; CHECK-NEXT:   br i1 %i6_unwrap, label %invertbb7.loopexit, label %invertbb2
 

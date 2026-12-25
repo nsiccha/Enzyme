@@ -1,5 +1,6 @@
 ; RUN: if [ %llvmver -lt 16 ]; then %opt < %s %loadEnzyme -enzyme-preopt=false -enzyme-detect-readthrow=0 -enzyme -mem2reg -sroa -early-cse -instsimplify -loop-deletion -simplifycfg -S | FileCheck %s; fi
 ; RUN: %opt < %s %newLoadEnzyme -enzyme-preopt=false -enzyme-detect-readthrow=0 -passes="enzyme,function(mem2reg,sroa,early-cse,instsimplify,loop(loop-deletion),%simplifycfg)" -S | FileCheck %s
+; RUN: if [ %llvmver -ge 18 ]; then %opt < %s %newLoadEnzyme -enzyme-preopt=false -enzyme-detect-readthrow=0 -passes="enzyme,function(mem2reg,sroa,early-cse,instsimplify,loop(loop-deletion),%simplifycfg)" -S | FileCheck %s --check-prefix=MARKS; fi
 
 @.str = private unnamed_addr constant [12 x i8] c"x=%f xp=%f\0A\00", align 1
 
@@ -157,7 +158,7 @@ attributes #4 = { nounwind }
 ; CHECK-NEXT:   %[[bctwo:.+]] = bitcast double** %arrayidx to i8**
 ; CHECK-NEXT:   store i8* %"call'mi", i8** %"'ipc", align 8
 ; CHECK-NEXT:   %[[gepprimal:.+]] = getelementptr inbounds i8*, i8** %call_malloccache, i64 %iv
-; CHECK-NEXT:   store i8* %call, i8** %[[gepprimal]], align 8, !alias.scope !{{[0-9]+}}, !invariant.group !
+; CHECK-NEXT:   store i8* %call, i8** %[[gepprimal]], align 8, !alias.scope !{{[0-9]+}}
 ; CHECK-NEXT:   %[[geper:.+]] = getelementptr inbounds i8*, i8** %"call'mi_malloccache", i64 %[[iv]]
 ; CHECK-NEXT:   store i8* %"call'mi", i8** %[[geper]], align 8
 ; CHECK-NEXT:   store i8* %call, i8** %[[bctwo]], align 8, !tbaa !2
@@ -189,19 +190,25 @@ attributes #4 = { nounwind }
 ; CHECK-NEXT:   %"x'de.0" = phi double [ 0.000000e+00, %entry ], [ %[[added]], %incinvertfor.body ]
 ; CHECK-NEXT:   %[[antivar:.+]] = phi i64 [ %3, %entry ], [ %[[sub:.+]], %incinvertfor.body ]
 ; CHECK-NEXT:   %[[geper:.+]] = getelementptr inbounds i8*, i8** %0, i64 %[[antivar]]
-; CHECK-NEXT:   %[[metaload:.+]] = load i8*, i8** %[[geper]], align 8, !alias.scope !{{[0-9]+}}, !invariant.group ![[IG:.+]]
+; CHECK-NEXT:   %[[metaload:.+]] = load i8*, i8** %[[geper]], align 8, !alias.scope !{{[0-9]+}}
 ; CHECK-NEXT:   %[[bc:.+]] = bitcast i8* %[[metaload]] to double*
 ; CHECK-NEXT:   %[[load:.+]] = load double, double* %[[bc]], align 8
 ; CHECK-NEXT:   store double 0.000000e+00, double* %[[bc]], align 8
 ; CHECK-NEXT:   %[[added]] = fadd fast double %"x'de.0", %[[load]]
 ; CHECK-NEXT:   call void @free(i8* nonnull %[[metaload]])
 ; CHECK-NEXT:   %[[_unwrap8:.+]] = getelementptr inbounds i8*, i8** %1, i64 %"iv'ac.0"
-; CHECK-NEXT:   %call_unwrap = load i8*, i8** %[[_unwrap8]], align 8, !alias.scope !{{[0-9]+}}, !invariant.group
-; CHECK-NOT:    ![[IG]]{{$}}
-; CHECK:        call void @free(i8* %call_unwrap)
+; CHECK-NEXT:   %call_unwrap = load i8*, i8** %[[_unwrap8]], align 8, !alias.scope !{{[0-9]+}}
+; CHECK-NEXT:   call void @free(i8* %call_unwrap)
 ; CHECK-NEXT:   %[[lcmp:.+]] = icmp eq i64 %[[antivar]], 0
 ; CHECK-NEXT:   br i1 %[[lcmp]], label %invertentry, label %incinvertfor.body
 
 ; CHECK: incinvertfor.body:                                ; preds = %invertfor.body
 ; CHECK-NEXT:   %[[sub]] = add nsw i64 %[[antivar]], -1
 ; CHECK-NEXT:   br label %invertfor.body
+
+; The two caches have marks of their own.
+; MARKS: invertfor.body:
+; MARKS: load {{i8\*, i8\*\*|ptr, ptr}} %{{.+}}, align 8, {{.*}}!invariant.group ![[IG:[0-9]+]]
+; MARKS: %call_unwrap = load {{.*}}!invariant.group
+; MARKS-NOT: ![[IG]]{{$}}
+; MARKS: call void @free({{i8\*|ptr}} %call_unwrap)

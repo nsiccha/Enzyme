@@ -68,7 +68,7 @@ attributes #1 = { noinline nounwind uwtable }
 ; PACKED-NEXT:   %[[buffer:.+]] = load i1*, i1** %truetape, align 8
 ; PACKED-NEXT:   %[[index:.+]] = add nuw i64 %[[start]], %iv1
 ; PACKED-NEXT:   %[[value:.+]] = getelementptr inbounds i1, i1* %[[buffer]], i64 %[[index]]
-; PACKED-NEXT:   %cmp = load i1, i1* %[[value]], align 1, !alias.scope !{{[0-9]+}}, !invariant.group !
+; PACKED-NEXT:   %cmp = load i1, i1* %[[value]], align 1, !alias.scope !{{[0-9]+}}
 ; PACKED-NEXT:   br i1 %cmp, label %body, label %end
 
 ; CHECK: define internal double @fwddiffef(double* nocapture %x, double* nocapture %"x'", i64 %n, i8* %tapeArg)
@@ -89,7 +89,7 @@ attributes #1 = { noinline nounwind uwtable }
 ; CHECK-NEXT:   %[[i1:.+]] = getelementptr inbounds i1*, i1** %truetape, i64 %iv
 ; CHECK-NEXT:   %[[pre:.+]] = load i1*, i1** %[[i1]], align 8
 ; CHECK-NEXT:   %[[i2:.+]] = getelementptr inbounds i1, i1* %[[pre]], i64 %iv1
-; CHECK-NEXT:   %cmp = load i1, i1* %[[i2]], align 1, !alias.scope !{{[0-9]+}}, !invariant.group !
+; CHECK-NEXT:   %cmp = load i1, i1* %[[i2]], align 1, !alias.scope !{{[0-9]+}}
 ; CHECK-NEXT:   br i1 %cmp, label %body, label %end
 
 ; CHECK: end:                                              ; preds = %body

@@ -5,10 +5,10 @@
 ; CHECK-LABEL: define internal ptr @augmented_read_after(
 ; CHECK: loop:
 ; CHECK:   [[SHADOW:%.+]] = tail call {{.*}}ptr @malloc(i64 8)
-; CHECK:   store ptr [[SHADOW]], ptr {{.+}}, !invariant.group
+; CHECK:   store ptr [[SHADOW]], ptr {{.+}}
 ; CHECK-LABEL: define internal void @differead_after(
 ; CHECK: loop:
-; CHECK:   [[CACHED:%.+]] = load ptr, ptr {{.+}}, !invariant.group
+; CHECK:   [[CACHED:%.+]] = load ptr, ptr {{.+}}
 ; CHECK: exit:
 ; CHECK:   [[DA:%.+]] = load double, ptr [[CACHED]]
 ; CHECK:   [[SUM:%.+]] = fadd fast double [[DA]],
@@ -37,10 +37,10 @@ exit:
 ; CHECK-LABEL: define internal ptr @augmented_nested(
 ; CHECK: inner:
 ; CHECK:   [[SHADOW:%.+]] = tail call {{.*}}ptr @malloc(i64 8)
-; CHECK:   store ptr [[SHADOW]], ptr {{.+}}, !invariant.group
+; CHECK:   store ptr [[SHADOW]], ptr {{.+}}
 ; CHECK-LABEL: define internal void @diffenested(
 ; CHECK: invertouter_latch:
-; CHECK:   [[CACHED:%.+]] = load ptr, ptr {{.+}}, !invariant.group
+; CHECK:   [[CACHED:%.+]] = load ptr, ptr {{.+}}
 ; CHECK:   load double, ptr [[CACHED]]
 define void @nested(ptr %x, i64 %n) {
 entry:

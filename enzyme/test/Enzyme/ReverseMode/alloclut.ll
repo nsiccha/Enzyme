@@ -110,7 +110,7 @@ declare double @__enzyme_autodiff(double (double, i32*)*, ...)
 ; CHECK-NEXT:   %zgep_unwrap = getelementptr inbounds i32, i32* %z, i64 %idx_unwrap
 ; CHECK-NEXT:   %lu_unwrap = load i32, i32* %zgep_unwrap, align 4
 ; CHECK-NEXT:   %[[i10:.+]] = getelementptr inbounds [2 x double], [2 x double]* %[[i9]], i64 0, i32 %lu_unwrap
-; CHECK-NEXT:   %[[i11:.+]] = load double, double* %10, align 8, !invariant.group !
+; CHECK-NEXT:   %[[i11:.+]] = load double, double* %10, align 8
 ; CHECK-NEXT:   %[[m0diffeval:.+]] = fmul fast double %"add'de.1", %[[i11]]
 ; CHECK-NEXT:   %[[m1diffeval:.+]] = fmul fast double %"add'de.1", %[[i11]]
 ; CHECK-NEXT:   %[[i12:.+]] = fadd fast double %[[m0diffeval]], %[[m1diffeval]]

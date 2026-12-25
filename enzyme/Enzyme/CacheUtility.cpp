@@ -1988,7 +1988,7 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
           EnzymeZeroCache ? &zero : nullptr);
       group->allocations.push_back(allocation);
       auto stored = init.CreateStore(table, root);
-      stored->setMetadata(LLVMContext::MD_invariant_group, invariant);
+      setInvariantGroup(stored, invariant);
       PostCacheStore(stored, init);
       for (unsigned i = 0; i < buffers; ++i) {
         auto header = init.CreateInBoundsGEP(slotType, table, init.getInt64(i));
@@ -2111,8 +2111,8 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
           // reserve: storeInstructionInCache stores it after the reserve.
           offset = B.CreateLoad(i64, used);
           auto saved = B.CreateStore(B.CreateIntToPtr(offset, slotType), slot);
-          saved->setMetadata(LLVMContext::MD_invariant_group,
-                             MDNode::getDistinct(alloc->getContext(), {}));
+          setInvariantGroup(saved,
+                            MDNode::getDistinct(alloc->getContext(), {}));
           auto stride = elementBytes(B);
           auto headerSlot = B.CreatePointerCast(header, getPointerType(rawPtr));
           recordCacheInstructions(owner, B, before);
@@ -2228,8 +2228,8 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
           B.CreateStore(next, capacity);
           B.CreateStore(required, used);
           auto saved = B.CreateStore(B.CreateIntToPtr(offset, slotType), slot);
-          saved->setMetadata(LLVMContext::MD_invariant_group,
-                             MDNode::getDistinct(alloc->getContext(), {}));
+          setInvariantGroup(saved,
+                            MDNode::getDistinct(alloc->getContext(), {}));
           values = grown;
         }
         recordCacheInstructions(owner, B, before);
@@ -2463,7 +2463,7 @@ AllocaInst *CacheUtility::createCacheForScope(
         MDNode *&invgroup = CachePointerInvariantGroups[alloc][i];
         if (!invgroup)
           invgroup = MDNode::getDistinct(alloc->getContext(), {});
-        storealloc->setMetadata(LLVMContext::MD_invariant_group, invgroup);
+        setInvariantGroup(storealloc, invgroup);
         scopeInstructions[alloc].push_back(storealloc);
         for (auto post : PostCacheStore(storealloc, allocationBuilder)) {
           scopeInstructions[alloc].push_back(post);
@@ -3245,7 +3245,7 @@ void CacheUtility::storeInstructionInCache(LimitContext ctx,
     MDNode *&invgroup = ValueInvariantGroups[cache];
     if (!invgroup)
       invgroup = MDNode::getDistinct(cache->getContext(), {});
-    storeinst->setMetadata(LLVMContext::MD_invariant_group, invgroup);
+    setInvariantGroup(storeinst, invgroup);
   }
 
   // Set alignment
@@ -3406,8 +3406,7 @@ Value *CacheUtility::getCachePointer(llvm::Type *T, bool inForwardPass,
     MDNode *&invgroup = CachePointerInvariantGroups[cache][i];
     if (!invgroup)
       invgroup = MDNode::getDistinct(cache->getContext(), {});
-    cast<LoadInst>(next)->setMetadata(LLVMContext::MD_invariant_group,
-                                      invgroup);
+    setInvariantGroup(cast<LoadInst>(next), invgroup);
     markCacheAccess(cast<LoadInst>(next));
 
     // Set dereferenceable and alignment flags
@@ -3495,7 +3494,7 @@ llvm::Value *CacheUtility::loadFromCachePointer(Type *T,
     MDNode *&invgroup = ValueInvariantGroups[cache];
     if (!invgroup)
       invgroup = MDNode::getDistinct(cache->getContext(), {});
-    result->setMetadata(LLVMContext::MD_invariant_group, invgroup);
+    setInvariantGroup(result, invgroup);
   }
   ConstantInt *byteSizeOfType = ConstantInt::get(
       Type::getInt64Ty(cache->getContext()),

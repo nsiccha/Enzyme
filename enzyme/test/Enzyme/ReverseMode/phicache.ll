@@ -61,12 +61,12 @@ define void @df(ptr %w, ptr %dw, ptr %q, ptr %s, ptr %ds, ptr %out, ptr %dout) {
 ; CHECK: loop:
 ; CHECK:   %v = load double, ptr %p, align 8
 ; CHECK:   %[[CACHE:.+]] = getelementptr inbounds double, ptr %[[MC:(v_malloccache|malloccall)]], i64 %iv
-; CHECK:   store double %v, ptr %[[CACHE]], align 8, !invariant.group
+; CHECK:   store double %v, ptr %[[CACHE]], align 8
 ; CHECK: exit:
 ; CHECK:   store double %r, ptr %x, align 8
 ; CHECK: invertloop:
 ; CHECK-NOT: %v_unwrap
 ; CHECK:   %[[RC:.+]] = getelementptr inbounds double, ptr %[[MC]], i64 %"iv'ac.0"
-; CHECK:   load double, ptr %[[RC]], align 8, !invariant.group
+; CHECK:   load double, ptr %[[RC]], align 8
 ; CHECK-NOT: %v_unwrap
 ; CHECK: incinvertloop:

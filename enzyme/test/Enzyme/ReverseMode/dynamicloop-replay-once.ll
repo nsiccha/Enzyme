@@ -84,7 +84,7 @@ declare void @__enzyme_reverse(...)
 ; CHECK:      found:
 ; CHECK-NEXT:   %slot = phi i64 [ 0, %outer ], [ %lo.next, %search ]
 ; CHECK-NEXT:   %[[sptr:.+]] = getelementptr inbounds {{(nuw )?}}i64, ptr %{{.+}}, i64 %iv
-; CHECK-NEXT:   store i64 %slot, ptr %[[sptr]], align 8, !alias.scope !{{[0-9]+}}, !invariant.group
+; CHECK-NEXT:   store i64 %slot, ptr %[[sptr]], align 8, !alias.scope !{{[0-9]+}}
 ; CHECK:        ret ptr %[[tape]]
 ; CHECK-NEXT: }
 

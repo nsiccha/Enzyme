@@ -2153,10 +2153,10 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
         }
       if (legal) {
         invar_group = MDNode::getDistinct(load->getContext(), {});
-        load->setMetadata(LLVMContext::MD_invariant_group, invar_group);
+        setInvariantGroup(load, invar_group);
       }
     }
-    toreturn->setMetadata(LLVMContext::MD_invariant_group, invar_group);
+    setInvariantGroup(toreturn, invar_group);
     // TODO adding to cache only legal if no alias of any future writes
     if (permitCache)
       unwrap_cache[BuilderM.GetInsertBlock()][idx.first][idx.second] = toreturn;

@@ -606,6 +606,23 @@ getNextNonDebugInstruction(llvm::Instruction *Z) {
 }
 
 /// Check if a global has metadata
+/// Mark a load or store of memory that never changes once it is set with
+/// `!invariant.group`, unless \p Group is null.
+///
+/// Not before LLVM 18. Where GVN replaces such a load of a cache with the load
+/// of the value that was stored there, it moves the mark on to that load. The
+/// value may come from a local variable that a loop sets again in each step, so
+/// LLVM then took it to be the same in all of them.
+static inline void setInvariantGroup(llvm::Instruction *I,
+                                     llvm::MDNode *Group) {
+#if LLVM_VERSION_MAJOR >= 18
+  I->setMetadata(llvm::LLVMContext::MD_invariant_group, Group);
+#else
+  (void)I;
+  (void)Group;
+#endif
+}
+
 static inline llvm::MDNode *hasMetadata(const llvm::GlobalObject *O,
                                         llvm::StringRef kind) {
   return O->getMetadata(kind);

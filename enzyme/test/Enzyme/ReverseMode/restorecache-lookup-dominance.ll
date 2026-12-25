@@ -70,12 +70,12 @@ outer.latch:
 
 ; CHECK: define internal fastcc void @diffesub(
 ; CHECK: invertinner:
-; CHECK: %[[L1:.+]] = load i64, ptr %loopLimit_cache, align 8, !alias.scope !{{[0-9]+}}, !invariant.group
+; CHECK: %[[L1:.+]] = load i64, ptr %loopLimit_cache, align 8, !alias.scope !{{[0-9]+}}
 ; CHECK-NEXT: %[[G1:.+]] = getelementptr inbounds i32, ptr %{{.+}}, i64 %[[L1]]
 ; CHECK-NEXT: load i32, ptr %[[G1]]
 ; CHECK: %[[G2:.+]] = getelementptr inbounds i32, ptr %{{.+}}, i64 %[[L1]]
 ; CHECK-NEXT: load i32, ptr %[[G2]]
 ; CHECK: invertouter.latch:
-; CHECK: %[[L3:.+]] = load i64, ptr %loopLimit_cache, align 8, !alias.scope !{{[0-9]+}}, !invariant.group
+; CHECK: %[[L3:.+]] = load i64, ptr %loopLimit_cache, align 8, !alias.scope !{{[0-9]+}}
 ; CHECK-NEXT: %[[G3:.+]] = getelementptr inbounds i32, ptr %{{.+}}, i64 %[[L3]]
 ; CHECK-NEXT: load i32, ptr %[[G3]]

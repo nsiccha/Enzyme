@@ -99,10 +99,10 @@ entry:
 ; CHECK-NEXT:   %ldc_p = bitcast i64* %ldc to i8*
 ; CHECK-NEXT:   %malloccall4 = tail call noalias nonnull dereferenceable(80) dereferenceable_or_null(80) i8* @malloc(i64 80), !enzyme_cache_alloc !0
 ; CHECK-NEXT:   %malloccall_malloccache = bitcast i8* %malloccall4 to i8**
-; CHECK-NEXT:   store i8** %malloccall_malloccache, i8*** %malloccall_cache, align 8, !invariant.group !2
+; CHECK-NEXT:   store i8** %malloccall_malloccache, i8*** %malloccall_cache, align 8
 ; CHECK-NEXT:   %malloccall14 = tail call noalias nonnull dereferenceable(80) dereferenceable_or_null(80) i8* @malloc(i64 80), !enzyme_cache_alloc !3
 ; CHECK-NEXT:   %lda_p_malloccache = bitcast i8* %malloccall14 to i8**
-; CHECK-NEXT:   store i8** %lda_p_malloccache, i8*** %lda_p_cache, align 8, !invariant.group !5
+; CHECK-NEXT:   store i8** %lda_p_malloccache, i8*** %lda_p_cache, align 8
 ; CHECK-NEXT:   br label %loop
 
 ; CHECK: loop:                                             ; preds = %__enzyme_memcpy_double_mat_64.exit, %entry
@@ -113,7 +113,7 @@ entry:
 ; CHECK-NEXT:   %m_p = call i8* @malloc(i64 8)
 ; CHECK-NEXT:   %m = bitcast i8* %m_p to i64*
 ; CHECK-NEXT:   store i64 4, i64* %m, align 16
-; CHECK-NEXT:   store i8* %m_p, i8** %m_p_cache, align 8, !invariant.group !6
+; CHECK-NEXT:   store i8* %m_p, i8** %m_p_cache, align 8
 ; CHECK-NEXT:   store i64 8, i64* %k, align 16
 ; CHECK-NEXT:   %n_p = bitcast i64* %n to i8*
 ; CHECK-NEXT:   store double 1.000000e+00, double* %alpha, align 16
@@ -143,12 +143,12 @@ entry:
 ; CHECK-NEXT:   %4 = mul i64 %2, %3
 ; CHECK-NEXT:   %mallocsize = mul nuw nsw i64 %4, 8
 ; CHECK-NEXT:   %malloccall = tail call noalias nonnull i8* @malloc(i64 %mallocsize)
-; CHECK-NEXT:   %5 = load i8**, i8*** %malloccall_cache, align 8, !dereferenceable !15, !invariant.group !2
+; CHECK-NEXT:   %5 = load i8**, i8*** %malloccall_cache, align 8, !dereferenceable !15
 ; CHECK-NEXT:   %6 = getelementptr inbounds i8*, i8** %5, i64 %iv
-; CHECK-NEXT:   store i8* %malloccall, i8** %6, align 8, !invariant.group !16
-; CHECK-NEXT:   %7 = load i8**, i8*** %lda_p_cache, align 8, !dereferenceable !15, !invariant.group !5
+; CHECK-NEXT:   store i8* %malloccall, i8** %6, align 8
+; CHECK-NEXT:   %7 = load i8**, i8*** %lda_p_cache, align 8, !dereferenceable !15
 ; CHECK-NEXT:   %8 = getelementptr inbounds i8*, i8** %7, i64 %iv
-; CHECK-NEXT:   store i8* %lda_p, i8** %8, align 8, !invariant.group !17
+; CHECK-NEXT:   store i8* %lda_p, i8** %8, align 8
 ; CHECK-NEXT:   %cache.A = bitcast i8* %malloccall to double*
 ; CHECK-NEXT:   %9 = bitcast i8* %lda_p to i64*
 ; CHECK-NEXT:   %10 = load i64, i64* %9
@@ -200,20 +200,20 @@ entry:
 
 ; CHECK: invertentry:                                      ; preds = %invertloop
 ; CHECK-NEXT:   %28 = load i64, i64* %"iv'ac"
-; CHECK-NEXT:   %forfree = load i8**, i8*** %malloccall_cache, align 8, !dereferenceable !15, !invariant.group !2
+; CHECK-NEXT:   %forfree = load i8**, i8*** %malloccall_cache, align 8, !dereferenceable !15
 ; CHECK-NEXT:   %29 = bitcast i8** %forfree to i8*
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %29), !enzyme_cache_free !0
 ; CHECK-NEXT:   %30 = load i64, i64* %"iv'ac"
-; CHECK-NEXT:   %forfree15 = load i8**, i8*** %lda_p_cache, align 8, !dereferenceable !15, !invariant.group !5
+; CHECK-NEXT:   %forfree15 = load i8**, i8*** %lda_p_cache, align 8, !dereferenceable !15
 ; CHECK-NEXT:   %31 = bitcast i8** %forfree15 to i8*
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %31), !enzyme_cache_free !3
 ; CHECK-NEXT:   ret void
 
 ; CHECK: invertloop:                                       ; preds = %remat_loop_loop, %remat_loop_loop
 ; CHECK-NEXT:   %32 = load i64, i64* %"iv'ac"
-; CHECK-NEXT:   %33 = load i8**, i8*** %malloccall_cache, align 8, !dereferenceable !15, !invariant.group !2
+; CHECK-NEXT:   %33 = load i8**, i8*** %malloccall_cache, align 8, !dereferenceable !15
 ; CHECK-NEXT:   %34 = getelementptr inbounds i8*, i8** %33, i64 %32
-; CHECK-NEXT:   %35 = load i8*, i8** %34, align 8, !invariant.group !16
+; CHECK-NEXT:   %35 = load i8*, i8** %34, align 8
 ; CHECK-NEXT:   %cache.A_unwrap = bitcast i8* %35 to double*
 ; CHECK-NEXT:   %pcld.ldc_unwrap = bitcast i8* %ldc_p to i64*
 ; CHECK-NEXT:   %avld.ldc_unwrap = load i64, i64* %pcld.ldc_unwrap
@@ -221,9 +221,9 @@ entry:
 ; CHECK-NEXT:   %avld.beta_unwrap = load double, double* %pcld.beta_unwrap
 ; CHECK-NEXT:   %pcld.ldb_unwrap = bitcast i8* %ldb_p to i64*
 ; CHECK-NEXT:   %avld.ldb_unwrap = load i64, i64* %pcld.ldb_unwrap
-; CHECK-NEXT:   %36 = load i8**, i8*** %lda_p_cache, align 8, !dereferenceable !15, !invariant.group !5
+; CHECK-NEXT:   %36 = load i8**, i8*** %lda_p_cache, align 8, !dereferenceable !15
 ; CHECK-NEXT:   %37 = getelementptr inbounds i8*, i8** %36, i64 %32
-; CHECK-NEXT:   %38 = load i8*, i8** %37, align 8, !invariant.group !17
+; CHECK-NEXT:   %38 = load i8*, i8** %37, align 8
 ; CHECK-NEXT:   %pcld.lda_unwrap = bitcast i8* %38 to i64*
 ; CHECK-NEXT:   %avld.lda_unwrap = load i64, i64* %pcld.lda_unwrap
 ; CHECK-NEXT:   %pcld.alpha_unwrap = bitcast i8* %alpha_p to double*
@@ -266,7 +266,7 @@ entry:
 ; CHECK-NEXT:   %tape.ext.A = extractvalue { i8, i8, i64, double, i64, i64, double, i64, double* } %_unwrap29, 8
 ; CHECK-NEXT:   %39 = bitcast double* %tape.ext.A to i8*
 ; CHECK-NEXT:   %40 = load i64, i64* %"iv'ac"
-; CHECK-NEXT:   %41 = load i8*, i8** %m_p_cache, align 8, !invariant.group !6
+; CHECK-NEXT:   %41 = load i8*, i8** %m_p_cache, align 8
 ; CHECK-NEXT:   %42 = load i64, i64* %"iv'ac"
 ; CHECK-NEXT:   %n_p_unwrap = bitcast i64* %n to i8*
 ; CHECK-NEXT:   %ld.transa = load i8, i8* %byref.transa
@@ -328,9 +328,9 @@ entry:
 
 ; CHECK: remat_loop_loop:                                  ; preds = %remat_enter
 ; CHECK-NEXT:   %remat_m_p = call i8* @malloc(i64 8)
-; CHECK-NEXT:   store i8* %remat_m_p, i8** %m_p_cache, align 8, !invariant.group !6
+; CHECK-NEXT:   store i8* %remat_m_p, i8** %m_p_cache, align 8
 ; CHECK-NEXT:   %69 = load i64, i64* %"iv'ac"
-; CHECK-NEXT:   %70 = load i8*, i8** %m_p_cache, align 8, !invariant.group !6
+; CHECK-NEXT:   %70 = load i8*, i8** %m_p_cache, align 8
 ; CHECK-NEXT:   %m_unwrap = bitcast i8* %70 to i64*
 ; CHECK-NEXT:   store i64 4, i64* %m_unwrap, align 16
 ; CHECK-NEXT:   %71 = load i64, i64* %"iv'ac"

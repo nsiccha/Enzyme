@@ -1,5 +1,6 @@
 ; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-packed-cache-size-hints=false -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefixes=PACKED,CHECK
-; RUN: %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -mtriple=nvptx64-nvidia-cuda -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefixes=CHUNKS,CHECK
+; RUN: if [ %llvmver -ge 18 ]; then %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -mtriple=nvptx64-nvidia-cuda -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefixes=CHUNKS,DIRECT,CHECK; fi
+; RUN: if [ %llvmver -lt 18 ]; then %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -mtriple=nvptx64-nvidia-cuda -passes="enzyme,function(mem2reg,instsimplify,%simplifycfg)" -S | FileCheck %s --check-prefixes=CHUNKS,RELOAD,CHECK; fi
 
 ; In split mode the augmented pass allocates the cache of %v and the reverse or
 ; forward split pass indexes it, so they must lay it out the same way. In @f
@@ -100,7 +101,8 @@ exit:
 ; NVPTX uses an allocation per outer iteration. The inner bound is known
 ; on entry, so the dynamic-trip-count setting would not disable packing
 ; on the host. The augmented pass stores the newly allocated chunk in
-; the table and writes through it directly.
+; the table and writes through it directly. Before LLVM 18, where the table's
+; loads and stores have no !invariant.group, other passes have to find that out.
 ; CHUNKS-LABEL: define internal ptr @augmented_f(
 ; CHUNKS: outer:
 ; CHUNKS-NEXT: [[OUTER:%.+]] = phi i64
@@ -109,7 +111,9 @@ exit:
 ; CHUNKS-NEXT: store ptr [[CHUNK]], ptr [[SLOT]],
 ; CHUNKS: inner:
 ; CHUNKS-NEXT: [[INNER:%.+]] = phi i64
-; CHUNKS: [[ELEMENT:%.+]] = getelementptr inbounds double, ptr [[CHUNK]], i64 [[INNER]]{{$}}
+; DIRECT: [[ELEMENT:%.+]] = getelementptr inbounds double, ptr [[CHUNK]], i64 [[INNER]]{{$}}
+; RELOAD: [[AGAIN:%.+]] = load ptr, ptr [[SLOT]],
+; RELOAD-NEXT: [[ELEMENT:%.+]] = getelementptr inbounds double, ptr [[AGAIN]], i64 [[INNER]]{{$}}
 ; CHUNKS-NEXT: store double %v, ptr [[ELEMENT]],
 
 ; The program's stores cannot write to the tape, so the chunk is loaded once

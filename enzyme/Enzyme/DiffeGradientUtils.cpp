@@ -974,7 +974,7 @@ CallInst *DiffeGradientUtils::freeCacheAt(IRBuilder<> &tbuild,
 #endif
 
   LoadInst *forfree = cast<LoadInst>(tbuild.CreateLoad(T, metaforfree));
-  forfree->setMetadata(LLVMContext::MD_invariant_group, InvariantMD);
+  setInvariantGroup(forfree, InvariantMD);
   forfree->setMetadata(LLVMContext::MD_dereferenceable,
                        MDNode::get(forfree->getContext(),
                                    ArrayRef<Metadata *>(ConstantAsMetadata::get(

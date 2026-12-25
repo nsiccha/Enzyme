@@ -87,7 +87,7 @@ attributes #0 = { readnone speculatable }
 ; CHECK-NEXT:   %[[a5:.+]] = mul nuw nsw i64 %iv, %[[a0]]
 ; CHECK-NEXT:   %[[a6:.+]] = add nuw nsw i64 %iv1, %[[a5]]
 ; CHECK-NEXT:   %[[a7:.+]] = getelementptr inbounds double, double* %_augmented_malloccache, i64 %[[a6]]
-; CHECK-NEXT:   store double %_augmented, double* %[[a7:.+]], align 8, !invariant.group !
+; CHECK-NEXT:   store double %_augmented, double* %[[a7:.+]], align 8
 ; CHECK-NEXT:   %cmp57 = icmp slt i64 %add61, 100
 ; CHECK-NEXT:   br i1 %cmp57, label %for.body59, label %for.cond.loopexit
 
@@ -145,7 +145,7 @@ attributes #0 = { readnone speculatable }
 ; CHECK-NEXT:   %[[_unwrap6:.+]] = add nuw nsw i64 %"iv1'ac.0", %[[_unwrap5]]
 ; CHECK-NEXT:   %[[_unwrap7:.+]] = getelementptr inbounds double, double* %0, i64 %[[_unwrap6]]
 ; TODO make the invariant group here the same in the augmented forward
-; CHECK-NEXT:   %[[tapeArg3_unwrap:.+]] = load double, double* %[[_unwrap7:.+]], align 8, !invariant.group !
+; CHECK-NEXT:   %[[tapeArg3_unwrap:.+]] = load double, double* %[[_unwrap7:.+]], align 8
 ; CHECK-NEXT:   call void @diffeinner(double* %x, double* %"x'", double %[[tapeArg3_unwrap]])
 ; CHECK-NEXT:   %[[a13:.+]] = icmp eq i64 %"iv1'ac.0", 0
 ; CHECK-NEXT:   br i1 %[[a13]], label %invertfor.body, label %incinvertfor.body59

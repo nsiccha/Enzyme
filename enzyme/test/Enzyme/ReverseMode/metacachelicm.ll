@@ -84,7 +84,7 @@ attributes #2 = { nounwind }
 ; CHECK-NEXT:   %iv.next = add nuw nsw i64 %iv, 1
 ; CHECK-NEXT:   %call = tail call i64 @getSize()
 ; CHECK-NEXT:   %[[V0:.+]] = getelementptr inbounds i64, i64* %call_malloccache, i64 %iv
-; CHECK-NEXT:   store i64 %call, i64* %[[V0]], align 8, !invariant.group ![[G0:[0-9]+]]
+; CHECK-NEXT:   store i64 %call, i64* %[[V0]], align 8
 ; CHECK-NEXT:   %[[V1:.+]] = add i64 %iv, 1
 ; CHECK-NEXT:   %[[V2:.+]] = getelementptr inbounds double*, double** %i0_malloccache, i64 %[[V1]]
 ; CHECK-NEXT:   %[[V3:.+]] = load double*, double** %i0_malloccache, align 8
@@ -130,7 +130,7 @@ attributes #2 = { nounwind }
 ; CHECK-NEXT:   %[[V18:.+]] = bitcast i8* %[[V17]] to double*
 ; CHECK-NEXT:   store double* %[[V18]], double** %i0_malloccache, align 8
 ; CHECK-NEXT:   %[[V19:.+]] = inttoptr i64 %i0_used.0 to double*
-; CHECK-NEXT:   store double* %[[V19]], double** %[[V2]], align 8, !invariant.group ![[G1:[0-9]+]]
+; CHECK-NEXT:   store double* %[[V19]], double** %[[V2]], align 8
 ; CHECK-NEXT:   %[[V24:.+]] = bitcast i8* %[[V17]] to double*
 ; CHECK-NEXT:   %[[V25:.+]] = getelementptr inbounds double, double* %[[V24]], i64 %i0_used.0
 ; CHECK-NEXT:   %[[V26:.+]] = bitcast double* %[[V25]] to i8*
@@ -180,7 +180,7 @@ attributes #2 = { nounwind }
 ; CHECK-NEXT:   store double 0.000000e+00, double* %"arrayidx7'ipg_unwrap", align 8
 ; CHECK-NEXT:   %[[V34:.+]] = fadd fast double %"add'de.0", %[[V33]]
 ; CHECK-NEXT:   %[[V35:.+]] = getelementptr inbounds i64, i64* %call_malloccache, i64 %"iv'ac.0"
-; CHECK-NEXT:   %[[V36:.+]] = load i64, i64* %[[V35]], align 8, !invariant.group ![[G0]]
+; CHECK-NEXT:   %[[V36:.+]] = load i64, i64* %[[V35]], align 8
 ; CHECK-NEXT:   %_unwrap = add i64 %[[V36]], -1
 ; CHECK-NEXT:   br label %invertfor.body5
 
@@ -194,7 +194,7 @@ attributes #2 = { nounwind }
 ; CHECK-NEXT:   %[[V41:.+]] = load double*, double** %i0_malloccache, align 8
 ; CHECK-NEXT:   %[[V42:.+]] = getelementptr inbounds double, double* %[[V41]], i64 %[[V40]]
 ; CHECK-NEXT:   %[[V43:.+]] = getelementptr inbounds double, double* %[[V42]], i64 %"iv1'ac.0"
-; CHECK-NEXT:   %[[V44:.+]] = load double, double* %[[V43]], align 8, !tbaa !{{[0-9]+}}, !invariant.group ![[G2:[0-9]+]]
+; CHECK-NEXT:   %[[V44:.+]] = load double, double* %[[V43]], align 8, !tbaa !{{[0-9]+}}
 ; CHECK-NEXT:   %[[V45:.+]] = fmul fast double %"add'de.1", %[[V44]]
 ; CHECK-NEXT:   %[[V46:.+]] = fmul fast double %"add'de.1", %[[V44]]
 ; CHECK-NEXT:   %[[V47:.+]] = fadd fast double %[[V45]], %[[V46]]

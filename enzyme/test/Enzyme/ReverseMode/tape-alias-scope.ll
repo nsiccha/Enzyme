@@ -54,12 +54,12 @@ declare void @__enzyme_reverse(...)
 ; CHECK:      loop:
 ; CHECK:        %xv = load double, ptr addrspace(13) %xp, align 8, !tbaa !{{[0-9]+}}, !alias.scope ![[PROGRAM:[0-9]+]], !noalias ![[NOTAPE:[0-9]+]]
 ; CHECK:        store double %sq, ptr addrspace(13) %xp, align 8, !tbaa !{{[0-9]+}}, !alias.scope ![[PROGRAM]], !noalias ![[NOTAPE]]
-; CHECK:        store double %a, ptr %{{.+}}, align 8, !alias.scope ![[TAPE:[0-9]+]], !invariant.group
+; CHECK:        store double %a, ptr %{{.+}}, align 8, !alias.scope ![[TAPE:[0-9]+]]
 
 ; CHECK: define internal void @diffesquare(
 ; CHECK:      invertloop:
 ; CHECK:        load double, ptr addrspace(13) %"xp'ipg_unwrap", align 8, !tbaa !{{[0-9]+}}, !alias.scope ![[SHADOW:[0-9]+]], !noalias ![[RNOTAPE:[0-9]+]]
-; CHECK:        load double, ptr %{{.+}}, align 8, !alias.scope ![[RTAPE:[0-9]+]], !invariant.group
+; CHECK:        load double, ptr %{{.+}}, align 8, !alias.scope ![[RTAPE:[0-9]+]]
 ; CHECK:        store double %{{.+}}, ptr addrspace(13) %"xp'ipg_unwrap", align 8, !tbaa !{{[0-9]+}}, !alias.scope ![[SHADOW]], !noalias ![[RNOTAPE]]
 
 ; CHECK-DAG: ![[NOTAPE]] = !{!{{[0-9]+}}, ![[TSCOPE:[0-9]+]]}

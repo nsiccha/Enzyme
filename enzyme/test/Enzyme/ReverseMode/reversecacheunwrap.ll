@@ -97,7 +97,7 @@ attributes #4 = { "enzyme_inactive" }
 ; SHARED-NEXT:   %iv = phi i64 [ %iv.next, %for.inc30 ], [ 0, %entry ]
 ; SHARED-NEXT:   %iv.next = add nuw nsw i64 %iv, 1
 ; SHARED-NEXT:   %[[V2:.+]] = getelementptr inbounds i64, i64* %[[V0]], i64 %iv
-; SHARED-NEXT:   %wide.trip.count = load i64, i64* %[[V2]], align 8{{.*}}, !invariant.group ![[G0:[0-9]+]]
+; SHARED-NEXT:   %wide.trip.count = load i64, i64* %[[V2]], align 8{{.*}}
 ; SHARED-NEXT:   br label %for.body15
 
 ; SHARED: for.body15:
@@ -137,7 +137,7 @@ attributes #4 = { "enzyme_inactive" }
 ; and the buffer are read once, where the reverse of the inner loop is entered.
 ; SHARED-NEXT:   %[[V15:.+]] = add nuw i64 %[[V13:.+]], %"iv1'ac.0"
 ; SHARED-NEXT:   %[[V16:.+]] = getelementptr inbounds double, double* %[[V14:.+]], i64 %[[V15]]
-; SHARED-NEXT:   %[[V17:.+]] = load double, double* %[[V16]], align 8{{.*}}, !invariant.group ![[G1:[0-9]+]]
+; SHARED-NEXT:   %[[V17:.+]] = load double, double* %[[V16]], align 8{{.*}}
 ; SHARED-NEXT:   %[[V18:.+]] = fmul fast double %[[V9]], %[[V17]]
 ; SHARED-NEXT:   %[[V19:.+]] = fadd fast double %[[V18]], %[[V18]]
 ; SHARED-NEXT:   store double %[[V19]], double* %"arrayidx'ipg_unwrap", align 8
@@ -151,7 +151,7 @@ attributes #4 = { "enzyme_inactive" }
 ; SHARED: invertfor.inc30:
 ; SHARED-NEXT:   %"iv'ac.0" = phi i64 [ %[[V8]], %incinvertfor.cond8.preheader ], [ 12, %for.inc30 ]
 ; SHARED-NEXT:   %[[V22:.+]] = getelementptr inbounds i64, i64* %[[V0]], i64 %"iv'ac.0"
-; SHARED-NEXT:   %[[V23:.+]] = load i64, i64* %[[V22]], align 8{{.*}}, !invariant.group ![[G2:[0-9]+]]
+; SHARED-NEXT:   %[[V23:.+]] = load i64, i64* %[[V22]], align 8{{.*}}
 ; SHARED-NEXT:   %[[LAST]] = add i64 %[[V23]], -1
 ; SHARED-NEXT:   %[[V10:.+]] = add i64 %"iv'ac.0", 1
 ; SHARED-NEXT:   %[[V11:.+]] = getelementptr inbounds double*, double** %[[V1]], i64 %[[V10]]

@@ -44,7 +44,7 @@ entry:
 
 ; CHECK: julia_f_mut__821_inner.exit.loopexit:             ; preds = %L44.i
 ; CHECK-NEXT:   %0 = phi i64 [ %iv1, %L44.i ]
-; CHECK-NEXT:   store i64 %0, i64* %loopLimit_cache, align 8, !invariant.group !5
+; CHECK-NEXT:   store i64 %0, i64* %loopLimit_cache, align 8
 ; CHECK-NEXT:   br label %invertjulia_f_mut__821_inner.exit.loopexit
 
 ; CHECK: invertentry:                                      ; preds = %invertL44.i
@@ -66,7 +66,7 @@ entry:
 ; CHECK-NEXT:   br label %invertL44.i
 
 ; CHECK: invertjulia_f_mut__821_inner.exit.loopexit:       ; preds = %julia_f_mut__821_inner.exit.loopexit
-; CHECK-NEXT:   %7 = load i64, i64* %loopLimit_cache, align 8, !invariant.group !5
+; CHECK-NEXT:   %7 = load i64, i64* %loopLimit_cache, align 8
 ; CHECK-NEXT:   br label %mergeinvertL44.i_julia_f_mut__821_inner.exit.loopexit
 
 ; CHECK: mergeinvertL44.i_julia_f_mut__821_inner.exit.loopexit: ; preds = %invertjulia_f_mut__821_inner.exit.loopexit

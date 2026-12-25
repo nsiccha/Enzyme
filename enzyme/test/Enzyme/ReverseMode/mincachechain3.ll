@@ -76,7 +76,7 @@ entry:
 ; CHECK-NEXT:   %call3 = call i64* @nofree__ZNKSt5arrayIlLm4EEixEm(i64* %v)
 ; CHECK-NEXT:   %a2 = load i64, i64* %call3, align 8, !tbaa !0
 ; CHECK-NEXT:   %0 = getelementptr inbounds i64, i64* %a2_malloccache, i64 %iv
-; CHECK-NEXT:   store i64 %a2, i64* %0, align 8, !tbaa !0, !alias.scope !{{[0-9]+}}, !invariant.group 
+; CHECK-NEXT:   store i64 %a2, i64* %0, align 8, !tbaa !0, !alias.scope !{{[0-9]+}}
 ; CHECK-NEXT:   %cmp = icmp ne i64 %iv.next, 4
 ; CHECK-NEXT:   br i1 %cmp, label %for.body, label %for.end
 
@@ -94,7 +94,7 @@ entry:
 ; CHECK-NEXT:   %size.0 = phi i64 [ 1, %entry ], [ %a2, %for.body ]
 ; CHECK-NEXT:   %iv.next = add nuw nsw i64 %iv, 1
 ; CHECK-NEXT:   %0 = getelementptr inbounds i64, i64* %tapeArg, i64 %iv
-; CHECK-NEXT:   %a2 = load i64, i64* %0, align 8, !alias.scope !{{[0-9]+}}, !invariant.group !
+; CHECK-NEXT:   %a2 = load i64, i64* %0, align 8, !alias.scope !{{[0-9]+}}
 ; CHECK-NEXT:   %cmp = icmp ne i64 %iv.next, 4
 ; CHECK-NEXT:   br i1 %cmp, label %for.body, label %invertfor.end
 
