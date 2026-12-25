@@ -7230,6 +7230,27 @@ Constant *getInitializedGlobalShadowInit(GlobalVariable &GV) {
   return Init;
 }
 
+/// Whether another global holds the address of \p GV in its initializer. The
+/// shadow of that global holds the address of the shadow of \p GV then, so the
+/// latter has to be a global as well.
+static bool isAddressInInitializer(const GlobalVariable *GV) {
+  SmallVector<const Value *, 4> todo = {GV};
+  SmallPtrSet<const Value *, 4> seen;
+  while (!todo.empty()) {
+    for (const User *U : todo.pop_back_val()->users()) {
+      if (auto *Holder = dyn_cast<GlobalVariable>(U)) {
+        if (Holder->getName() != "llvm.used" &&
+            Holder->getName() != "llvm.compiler.used")
+          return true;
+      } else if (isa<Constant>(U) && !isa<GlobalValue>(U)) {
+        if (seen.insert(U).second)
+          todo.push_back(U);
+      }
+    }
+  }
+  return false;
+}
+
 Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                                      TypeTree TT) {
   assert(oval && "expected non-null value to invert");
@@ -7383,7 +7404,11 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
     if (auto *OI = dyn_cast<Instruction>(oval))
       if (auto MD = hasMetadata(OI, "enzyme_truetype"))
         NullTT = TypeTree::fromTrueTypeMD(MD, size, DL);
-    if (NullTT.anyFloat(oval, DL)) {
+    // The address of a global holds no float, even where nothing here says what
+    // it is, as for a string in a struct whose other fields are used.
+    bool isAddress =
+        isa<Constant>(oval) && isa<GlobalValue>(getBaseObject(oval));
+    if (!isAddress && NullTT.anyFloat(oval, DL)) {
       if (NullTT.allFloat(oval, DL, /*anythingIsFloat*/ true))
         return Constant::getNullValue(getShadowType(oval->getType()));
       else {
@@ -7519,7 +7544,8 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
         // known not to contain a pointer, which may be initialized
         // outside of this function to contain other memory which
         // will not have a shadow within the current function.
-        if (CT.isKnown() && CT != BaseType::Pointer) {
+        if (CT.isKnown() && CT != BaseType::Pointer &&
+            !isAddressInInitializer(arg)) {
           bool seen = false;
           MemoryLocation
 #if LLVM_VERSION_MAJOR >= 12
