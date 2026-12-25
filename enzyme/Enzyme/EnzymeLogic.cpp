@@ -9071,8 +9071,11 @@ Function *EnzymeLogic::CreateForwardDiff(
       assert(augmenteddata);
 
       // TODO VERIFY THIS
+      // A program's tape is always a pointer to memory that holds the tape. Its
+      // type does not tell the two apart if the tape is one pointer itself.
       if (augmenteddata->tapeType &&
-          augmenteddata->tapeType != additionalValue->getType()) {
+          (augmenteddata->programTape ||
+           augmenteddata->tapeType != additionalValue->getType())) {
         IRBuilder<> BuilderZ(gutils->inversionAllocs);
         if (!augmenteddata->tapeType->isEmptyTy()) {
           auto tapep = BuilderZ.CreatePointerCast(

@@ -12890,6 +12890,15 @@ llvm::CallInst *freeKnownAllocation(llvm::IRBuilder<> &builder,
                                     GradientUtils *gutils) {
   assert(isAllocationFunction(allocationfn, TLI));
 
+  // An argument of the allocation, where it is freed. Split Forward frees it
+  // after the allocation, where the argument is still at hand.
+  auto argument = [&](unsigned i) -> Value * {
+    auto arg = gutils->getNewFromOriginal(orig->getArgOperand(i));
+    return gutils->mode == DerivativeMode::ForwardModeSplit
+               ? arg
+               : gutils->lookupM(arg, builder);
+  };
+
   if (isRustAllocationFunction(allocationfn)) {
     Type *VoidTy = Type::getVoidTy(tofree->getContext());
     Type *IntPtrTy = orig->getType();
@@ -12905,13 +12914,10 @@ llvm::CallInst *freeKnownAllocation(llvm::IRBuilder<> &builder,
     Value *vals[3];
     vals[0] = builder.CreatePointerCast(tofree, IntPtrTy);
     // size
-    vals[1] = gutils->lookupM(
-        gutils->getNewFromOriginal(orig->getArgOperand(0)), builder);
+    vals[1] = argument(0);
     // alignment
-    vals[2] = gutils->lookupM(
-        gutils->getNewFromOriginal(orig->getArgOperand(1)), builder);
-    CallInst *freecall = cast<CallInst>(
-        CallInst::Create(FT, freevalue, vals, "", builder.GetInsertBlock()));
+    vals[2] = argument(1);
+    CallInst *freecall = builder.CreateCall(FT, freevalue, vals);
     freecall->setDebugLoc(debuglocation);
     if (isa<CallInst>(tofree) &&
         cast<CallInst>(tofree)->getAttributes().hasAttribute(
@@ -12920,8 +12926,6 @@ llvm::CallInst *freeKnownAllocation(llvm::IRBuilder<> &builder,
     }
     if (Function *F = dyn_cast<Function>(freevalue))
       freecall->setCallingConv(F->getCallingConv());
-    if (freecall->getParent() == nullptr)
-      builder.Insert(freecall);
     return freecall;
   }
   if (isGCAllocationFunction(allocationfn))
@@ -12934,8 +12938,7 @@ llvm::CallInst *freeKnownAllocation(llvm::IRBuilder<> &builder,
       if (ind == -1)
         vals.push_back(tofree);
       else
-        vals.push_back(gutils->lookupM(
-            gutils->getNewFromOriginal(orig->getArgOperand(ind)), builder));
+        vals.push_back(argument(ind));
     }
     auto tocall = getDeallocatorFnFromCall(orig);
     auto freecall = builder.CreateCall(tocall, vals);
@@ -12953,10 +12956,8 @@ llvm::CallInst *freeKnownAllocation(llvm::IRBuilder<> &builder,
                            ->getParent()
                            ->getOrInsertFunction("swift_release", FT)
                            .getCallee();
-    CallInst *freecall = cast<CallInst>(CallInst::Create(
-        FT, freevalue,
-        ArrayRef<Value *>(builder.CreatePointerCast(tofree, IntPtrTy)), "",
-        builder.GetInsertBlock()));
+    CallInst *freecall = builder.CreateCall(
+        FT, freevalue, {builder.CreatePointerCast(tofree, IntPtrTy)});
     freecall->setDebugLoc(debuglocation);
     if (isa<CallInst>(tofree) &&
         cast<CallInst>(tofree)->getAttributes().hasAttribute(
@@ -12965,8 +12966,6 @@ llvm::CallInst *freeKnownAllocation(llvm::IRBuilder<> &builder,
     }
     if (Function *F = dyn_cast<Function>(freevalue))
       freecall->setCallingConv(F->getCallingConv());
-    if (freecall->getParent() == nullptr)
-      builder.Insert(freecall);
     return freecall;
   }
 
@@ -13073,9 +13072,8 @@ llvm::CallInst *freeKnownAllocation(llvm::IRBuilder<> &builder,
                          ->getParent()
                          ->getOrInsertFunction(freename, FT)
                          .getCallee();
-  CallInst *freecall = cast<CallInst>(CallInst::Create(
-      FT, freevalue, {builder.CreatePointerCast(tofree, IntPtrTy)}, "",
-      builder.GetInsertBlock()));
+  CallInst *freecall = builder.CreateCall(
+      FT, freevalue, {builder.CreatePointerCast(tofree, IntPtrTy)});
   freecall->setDebugLoc(debuglocation);
   if (isa<CallInst>(tofree) &&
       cast<CallInst>(tofree)->getAttributes().hasAttribute(
@@ -13084,8 +13082,6 @@ llvm::CallInst *freeKnownAllocation(llvm::IRBuilder<> &builder,
   }
   if (Function *F = dyn_cast<Function>(freevalue))
     freecall->setCallingConv(F->getCallingConv());
-  if (freecall->getParent() == nullptr)
-    builder.Insert(freecall);
   return freecall;
 }
 

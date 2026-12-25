@@ -903,6 +903,33 @@ CallInst *DiffeGradientUtils::freeCache(BasicBlock *forwardPreheader,
                                         Type *packedType) {
   if (!FreeMemory)
     return nullptr;
+  // Split Forward runs in the order of the program and has no reverse blocks.
+  // It is done with the cache where it leaves the loop, and `storeInto`, which
+  // is computed before the loop, still holds the cache's address there.
+  if (reverseBlocks.empty()) {
+    CallInst *last = nullptr;
+    const auto &exits = sublimits[i].second.back().first.exitBlocks;
+    for (auto &BB : *newFunc) {
+      if (!exits.count(&BB))
+        continue;
+      auto at = BB.getFirstInsertionPt();
+      if (at == BB.end())
+        continue;
+      IRBuilder<> tbuild(&BB, at);
+      tbuild.setFastMathFlags(getFast());
+      if (last)
+        last->setMetadata(
+            "enzyme_cache_free",
+            MDNode::get(last->getContext(),
+                        {MDNode::getDistinct(
+                            last->getContext(),
+                            {ConstantAsMetadata::get(
+                                ConstantInt::getFalse(last->getContext()))})}));
+      last = freeCacheAt(tbuild, storeInto, i, alloc, T, byteSizeOfType,
+                         InvariantMD, packedType);
+    }
+    return last;
+  }
   assert(reverseBlocks.find(forwardPreheader) != reverseBlocks.end());
   assert(reverseBlocks[forwardPreheader].size());
   IRBuilder<> tbuild(reverseBlocks[forwardPreheader].back());
@@ -930,6 +957,16 @@ CallInst *DiffeGradientUtils::freeCache(BasicBlock *forwardPreheader,
   Value *metaforfree = unwrapM(storeInto, tbuild, antimap,
                                UnwrapMode::AttemptFullUnwrapWithLookup);
 
+  return freeCacheAt(tbuild, metaforfree, i, alloc, T, byteSizeOfType,
+                     InvariantMD, packedType);
+}
+
+CallInst *DiffeGradientUtils::freeCacheAt(IRBuilder<> &tbuild,
+                                          Value *metaforfree, int i,
+                                          AllocaInst *alloc, llvm::Type *T,
+                                          ConstantInt *byteSizeOfType,
+                                          MDNode *InvariantMD,
+                                          Type *packedType) {
 #if LLVM_VERSION_MAJOR < 17
   if (metaforfree->getContext().supportsTypedPointers()) {
     assert(T == metaforfree->getType()->getPointerElementType());

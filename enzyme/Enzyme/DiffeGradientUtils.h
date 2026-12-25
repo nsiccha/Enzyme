@@ -113,6 +113,13 @@ public:
                             llvm::ConstantInt *byteSizeOfType,
                             llvm::Value *storeInto, llvm::MDNode *InvariantMD,
                             llvm::Type *packedType = nullptr) override;
+  /// Free the cache whose address `metaforfree` holds, where `tbuild` is.
+  llvm::CallInst *freeCacheAt(llvm::IRBuilder<> &tbuild,
+                              llvm::Value *metaforfree, int i,
+                              llvm::AllocaInst *alloc, llvm::Type *T,
+                              llvm::ConstantInt *byteSizeOfType,
+                              llvm::MDNode *InvariantMD,
+                              llvm::Type *packedType);
 
   /// align is the alignment that should be specified for load/store to pointer
   void addToInvertedPtrDiffe(llvm::Instruction *orig, llvm::Value *origVal,

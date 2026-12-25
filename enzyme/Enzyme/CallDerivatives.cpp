@@ -2407,6 +2407,39 @@ static bool isPoolShadow(GradientUtils *gutils, DerivativeMode Mode,
          gutils->allocationsWithGuaranteedFree.count(&call);
 }
 
+/// Where the derivative frees memory that it keeps for `call`, an allocation of
+/// the program. A null entry stands for the reverse of `call`. Split Forward
+/// has no reverse blocks. It runs in the order of the program, so it is done
+/// with the memory where the program frees it, or, for a local variable that
+/// Enzyme moved to the heap, where the function returns. Memory that the
+/// program does not free in the same way each time is left alone, as is a local
+/// variable of a block that need not run or runs more than once.
+static SmallVector<Instruction *, 2>
+getDerivativeFreePlaces(GradientUtils *gutils, DerivativeMode Mode,
+                        CallInst &call) {
+  SmallVector<Instruction *, 2> places;
+  if (Mode != DerivativeMode::ForwardModeSplit) {
+    places.push_back(nullptr);
+    return places;
+  }
+  auto found = gutils->allocationsWithGuaranteedFree.find(&call);
+  if (found == gutils->allocationsWithGuaranteedFree.end())
+    return places;
+  // In the order of the function, which does not depend on addresses.
+  for (auto &BB : *gutils->oldFunc)
+    for (auto &I : BB) {
+      auto CI = dyn_cast<CallInst>(&I);
+      if (CI && CI != &call && found->second.count(CI))
+        places.push_back(gutils->getNewFromOriginal(CI));
+    }
+  if (places.empty() && found->second.count(&call) &&
+      call.getParent() == &gutils->oldFunc->getEntryBlock())
+    for (auto &BB : *gutils->oldFunc)
+      if (auto RI = dyn_cast<ReturnInst>(BB.getTerminator()))
+        places.push_back(gutils->getNewFromOriginal(RI));
+  return places;
+}
+
 bool AdjointGenerator::handleKnownCallDerivatives(
     CallInst &call, Function *called, StringRef funcName,
     uint8_t subsequent_calls_may_write,
@@ -4000,54 +4033,60 @@ bool AdjointGenerator::handleKnownCallDerivatives(
         if (((Mode == DerivativeMode::ReverseModeCombined && shouldFree()) ||
              (Mode == DerivativeMode::ReverseModeGradient && shouldFree()) ||
              (Mode == DerivativeMode::ForwardModeSplit && shouldFree())) &&
-            !isAlloca && !isGCAlloc) {
-          IRBuilder<> Builder2(&call);
-          getReverseBuilder(Builder2);
-          assert(anti);
-          Value *tofree = lookup(anti, Builder2);
-          assert(tofree);
-          assert(tofree->getType());
-          for (size_t i = 0; i < gutils->getWidth(); i++) {
-            Value *tofree_i =
-                gutils->getWidth() == 1
-                    ? tofree
-                    : GradientUtils::extractMeta(Builder2, tofree, i);
+            !isAlloca && !isGCAlloc)
+          for (auto place : getDerivativeFreePlaces(gutils, Mode, call)) {
+            IRBuilder<> Builder2(&call);
+            if (place)
+              Builder2.SetInsertPoint(place);
+            else
+              getReverseBuilder(Builder2);
+            assert(anti);
+            Value *tofree = place ? anti : lookup(anti, Builder2);
+            assert(tofree);
+            assert(tofree->getType());
+            for (size_t i = 0; i < gutils->getWidth(); i++) {
+              Value *tofree_i =
+                  gutils->getWidth() == 1
+                      ? tofree
+                      : GradientUtils::extractMeta(Builder2, tofree, i);
 
-            auto CI = freeKnownAllocation(Builder2, tofree_i, funcName, dbgLoc,
-                                          gutils->TLI, &call, gutils);
-            if (isPoolShadow(gutils, Mode, call))
-              markPoolAllocation(CI);
-            if (CI) {
-              CI->addAttributeAtIndex(AttributeList::FirstArgIndex,
-                                      Attribute::NonNull);
-              // Only pair enzyme_cache_alloc with the free when the shadow
-              // allocation is created in this function; otherwise anti is a
-              // tape value or placeholder and must not be extracted into the
-              // reverse block.
-              Value *anti_i = nullptr;
-              if (Mode == DerivativeMode::ReverseModeCombined ||
-                  backwardsShadow) {
-                unsigned lane = static_cast<unsigned>(i);
-                anti_i = gutils->getWidth() == 1
-                             ? anti
-                             : GradientUtils::extractMeta(
-                                   Builder2, anti, ArrayRef<unsigned>(lane), "",
-                                   /*fallback=*/false);
+              auto CI = freeKnownAllocation(Builder2, tofree_i, funcName,
+                                            dbgLoc, gutils->TLI, &call, gutils);
+              if (isPoolShadow(gutils, Mode, call))
+                markPoolAllocation(CI);
+              if (CI) {
+                CI->addAttributeAtIndex(AttributeList::FirstArgIndex,
+                                        Attribute::NonNull);
+                // Only pair enzyme_cache_alloc with the free when the shadow
+                // allocation is created in this function; otherwise anti is a
+                // tape value or placeholder and must not be extracted into the
+                // reverse block.
+                Value *anti_i = nullptr;
+                if (Mode == DerivativeMode::ReverseModeCombined ||
+                    backwardsShadow) {
+                  unsigned lane = static_cast<unsigned>(i);
+                  anti_i =
+                      gutils->getWidth() == 1
+                          ? anti
+                          : GradientUtils::extractMeta(
+                                Builder2, anti, ArrayRef<unsigned>(lane), "",
+                                /*fallback=*/false);
+                }
+                auto *anti_call = dyn_cast_or_null<CallInst>(anti_i);
+                auto ident = MDNode::getDistinct(
+                    CI->getContext(),
+                    {ConstantAsMetadata::get(
+                        anti_call ? ConstantInt::getTrue(CI->getContext())
+                                  : ConstantInt::getFalse(CI->getContext()))});
+                if (anti_call)
+                  anti_call->setMetadata(
+                      "enzyme_cache_alloc",
+                      MDNode::get(CI->getContext(), {ident}));
+                CI->setMetadata("enzyme_cache_free",
+                                MDNode::get(CI->getContext(), {ident}));
               }
-              auto *anti_call = dyn_cast_or_null<CallInst>(anti_i);
-              auto ident = MDNode::getDistinct(
-                  CI->getContext(),
-                  {ConstantAsMetadata::get(
-                      anti_call ? ConstantInt::getTrue(CI->getContext())
-                                : ConstantInt::getFalse(CI->getContext()))});
-              if (anti_call)
-                anti_call->setMetadata("enzyme_cache_alloc",
-                                       MDNode::get(CI->getContext(), {ident}));
-              CI->setMetadata("enzyme_cache_free",
-                              MDNode::get(CI->getContext(), {ident}));
             }
           }
-        }
       } else if (Mode == DerivativeMode::ForwardMode ||
                  Mode == DerivativeMode::ForwardModeError) {
         IRBuilder<> Builder2(&call);
@@ -4269,10 +4308,14 @@ bool AdjointGenerator::handleKnownCallDerivatives(
             return true;
           }
 
+          // Split Forward runs the program's stores into the allocation again,
+          // and the program's own free after them.
+          if (Mode == DerivativeMode::ForwardModeSplit)
+            return true;
+
           // Otherwise if in reverse pass, free the newly created allocation.
           if (Mode == DerivativeMode::ReverseModeGradient ||
-              Mode == DerivativeMode::ReverseModeCombined ||
-              Mode == DerivativeMode::ForwardModeSplit) {
+              Mode == DerivativeMode::ReverseModeCombined) {
             IRBuilder<> Builder2(&call);
             getReverseBuilder(Builder2);
             auto dbgLoc = gutils->getNewFromOriginal(call.getDebugLoc());
@@ -4408,29 +4451,34 @@ bool AdjointGenerator::handleKnownCallDerivatives(
       if (hasPDFree &&
           ((Mode == DerivativeMode::ReverseModeGradient && shouldFree()) ||
            Mode == DerivativeMode::ReverseModeCombined ||
-           (Mode == DerivativeMode::ForwardModeSplit && shouldFree()))) {
-        IRBuilder<> Builder2(&call);
-        getReverseBuilder(Builder2);
-        auto dbgLoc = gutils->getNewFromOriginal(call.getDebugLoc());
-        auto freecall =
-            freeKnownAllocation(Builder2, lookup(nop, Builder2), funcName,
-                                dbgLoc, gutils->TLI, &call, gutils);
-        if (hasPoolMark(&call))
-          markPoolAllocation(freecall);
-        if (freecall) {
-          bool combined = Mode == DerivativeMode::ReverseModeCombined;
-          auto ident = MDNode::getDistinct(
-              freecall->getContext(),
-              {ConstantAsMetadata::get(
-                  combined ? ConstantInt::getTrue(freecall->getContext())
-                           : ConstantInt::getFalse(freecall->getContext()))});
-          if (combined)
-            newCall->setMetadata("enzyme_cache_alloc",
-                                 MDNode::get(freecall->getContext(), {ident}));
-          freecall->setMetadata("enzyme_cache_free",
-                                MDNode::get(freecall->getContext(), {ident}));
+           (Mode == DerivativeMode::ForwardModeSplit && shouldFree())))
+        for (auto place : getDerivativeFreePlaces(gutils, Mode, call)) {
+          IRBuilder<> Builder2(&call);
+          if (place)
+            Builder2.SetInsertPoint(place);
+          else
+            getReverseBuilder(Builder2);
+          auto dbgLoc = gutils->getNewFromOriginal(call.getDebugLoc());
+          auto freecall =
+              freeKnownAllocation(Builder2, place ? nop : lookup(nop, Builder2),
+                                  funcName, dbgLoc, gutils->TLI, &call, gutils);
+          if (hasPoolMark(&call))
+            markPoolAllocation(freecall);
+          if (freecall) {
+            bool combined = Mode == DerivativeMode::ReverseModeCombined;
+            auto ident = MDNode::getDistinct(
+                freecall->getContext(),
+                {ConstantAsMetadata::get(
+                    combined ? ConstantInt::getTrue(freecall->getContext())
+                             : ConstantInt::getFalse(freecall->getContext()))});
+            if (combined)
+              newCall->setMetadata(
+                  "enzyme_cache_alloc",
+                  MDNode::get(freecall->getContext(), {ident}));
+            freecall->setMetadata("enzyme_cache_free",
+                                  MDNode::get(freecall->getContext(), {ident}));
+          }
         }
-      }
     } else if (Mode == DerivativeMode::ReverseModeGradient ||
                Mode == DerivativeMode::ReverseModeCombined ||
                Mode == DerivativeMode::ForwardModeSplit) {
@@ -5116,6 +5164,9 @@ bool AdjointGenerator::handleKnownCallDerivatives(
             return true;
           eraseIfUnused(call, /*erase*/ true, /*check*/ false);
           return true;
+        } else if (Mode == DerivativeMode::ForwardModeSplit) {
+          // This pass made the allocation again, for the program to free here.
+          return true;
         } else {
           assert(Mode == DerivativeMode::ReverseModeCombined);
           DifferentialUseAnalysis::SettledUses Seen(*gutils);
@@ -5150,7 +5201,8 @@ bool AdjointGenerator::handleKnownCallDerivatives(
     }
 
     if (gutils->forwardDeallocations.count(&call)) {
-      if (Mode == DerivativeMode::ReverseModeGradient) {
+      if (Mode == DerivativeMode::ReverseModeGradient ||
+          Mode == DerivativeMode::ForwardModeSplit) {
         eraseIfUnused(call, /*erase*/ true, /*check*/ false);
       } else
         eraseIfUnused(call);
