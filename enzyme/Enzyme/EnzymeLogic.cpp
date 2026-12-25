@@ -3858,8 +3858,13 @@ void calculateUnusedValuesInFunction(
 
             // The differentiated call takes undef for an argument it only
             // writes to. An intrinsic that is kept, such as a masked store,
-            // is the original one and still writes there.
-            bool writeOnlyNoCapture = !isa<IntrinsicInst>(CI);
+            // and an inactive call are the original ones and still write
+            // there.
+            bool writeOnlyNoCapture =
+                !isa<IntrinsicInst>(CI) &&
+                !DifferentialUseAnalysis::callShouldNotUseDerivative(
+                    gutils, *const_cast<CallInst *>(CI), QueryType::Primal,
+                    val);
             if (shouldDisableNoWrite(CI)) {
               writeOnlyNoCapture = false;
             }
