@@ -5519,6 +5519,68 @@ static bool CanonicalizeGCPreserveEnds(Function &F,
   return changed;
 }
 
+static bool isModfCall(const CallInst *CI) {
+  auto name = getFuncNameFromCall(CI);
+  return (name == "modf" || name == "modff" || name == "modfl") &&
+         CI->arg_size() == 2 && CI->getArgOperand(1)->getType()->isPointerTy();
+}
+
+// Whether only calls of modf write to the memory of this alloca, and nothing
+// else has its address.
+static bool onlyModfWrites(AllocaInst *slot) {
+  SmallVector<Instruction *, 4> todo = {slot};
+  while (!todo.empty()) {
+    auto cur = todo.pop_back_val();
+    for (auto U : cur->users()) {
+      auto I = cast<Instruction>(U);
+      if (isa<LoadInst>(I))
+        continue;
+      if (isa<BitCastInst>(I) || isa<AddrSpaceCastInst>(I)) {
+        todo.push_back(I);
+        continue;
+      }
+      if (auto II = dyn_cast<IntrinsicInst>(I))
+        if (II->isLifetimeStartOrEnd())
+          continue;
+      auto CI = dyn_cast<CallInst>(I);
+      if (!CI || !isModfCall(CI))
+        return false;
+    }
+  }
+  return true;
+}
+
+// modf stores a number without a derivative. Give it memory of its own, and
+// store the number from there, so that the derivative of what the memory held
+// before is cleared as for any other store.
+static void separateIntegerParts(Function *F) {
+  SmallVector<CallInst *, 1> calls;
+  for (auto &BB : *F)
+    for (auto &I : BB)
+      if (auto CI = dyn_cast<CallInst>(&I))
+        if (isModfCall(CI)) {
+          auto slot =
+              dyn_cast<AllocaInst>(CI->getArgOperand(1)->stripPointerCasts());
+          if (!slot || !onlyModfWrites(slot))
+            calls.push_back(CI);
+        }
+  for (auto CI : calls) {
+    auto ptr = CI->getArgOperand(1);
+    auto T = CI->getType();
+    IRBuilder<> EB(&F->getEntryBlock(), F->getEntryBlock().begin());
+    auto slot = EB.CreateAlloca(T, nullptr, "integral_part");
+    CI->setArgOperand(
+        1, EB.CreatePointerBitCastOrAddrSpaceCast(slot, ptr->getType()));
+    // A tail call does not use local memory of its caller.
+    CI->setTailCallKind(CallInst::TCK_None);
+    IRBuilder<> B(CI->getNextNode());
+    B.SetCurrentDebugLocation(CI->getDebugLoc());
+    auto AS = ptr->getType()->getPointerAddressSpace();
+    B.CreateStore(B.CreateLoad(T, slot),
+                  B.CreatePointerCast(ptr, PointerType::get(T, AS)));
+  }
+}
+
 Function *PreProcessCache::preprocessForClone(Function *F,
                                               DerivativeMode mode) {
 
@@ -5634,6 +5696,8 @@ Function *PreProcessCache::preprocessForClone(Function *F,
           0, B.CreateAdd(Call->getArgOperand(0), Call->getArgOperand(1)));
     }
   }
+
+  separateIntegerParts(NewF);
 
   // Assume allocations do not return null
   {

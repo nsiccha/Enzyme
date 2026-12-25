@@ -2625,7 +2625,10 @@ public:
           addCallSiteNoCapture(CI, 3);
         }
         if (Fn->getName() == "frexp" || Fn->getName() == "frexpf" ||
-            Fn->getName() == "frexpl") {
+            Fn->getName() == "frexpl" ||
+            ((Fn->getName() == "modf" || Fn->getName() == "modff" ||
+              Fn->getName() == "modfl") &&
+             CI->arg_size() == 2)) {
 #if LLVM_VERSION_MAJOR >= 16
           CI->setOnlyAccessesArgMemory();
 #else
