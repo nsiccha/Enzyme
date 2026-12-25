@@ -1135,7 +1135,7 @@ public:
       // we can pre initialize all the knownRecomputeHeuristic values to false
       // (not needing) as we may assume that minCutCache already preserves
       // everything it requires.
-      std::map<UsageKey, bool> Seen = gutils->populateSeenFromKnownRecompute();
+      DifferentialUseAnalysis::SettledUses Seen(*gutils);
       bool primalNeededInReverse = false;
       {
         auto found = gutils->knownRecomputeHeuristic.find(&I);
@@ -1826,10 +1826,7 @@ public:
         if (anyPointer && vd[{-1, -1}] != BaseType::Integer) {
           if (!isa<UndefValue>(orig_val) &&
               !isa<ConstantPointerNull>(orig_val)) {
-            std::string str;
-            raw_string_ostream ss(str);
-            ss << "Mismatched activity for: " << I
-               << " const val: " << *orig_val;
+            std::string str = gutils->mismatchedActivityMessage(I, *orig_val);
             if (CustomErrorHandler) {
               LLVMBuilderRef BR = startCallbackBuilder(BuilderZ);
               diff = unwrap(CustomErrorHandler(str.c_str(), wrap(&I),
@@ -1839,7 +1836,7 @@ public:
               if (diff)
                 needs_writebarrier = true;
             } else
-              gutils->mixedActivity(I, orig_val, ss.str());
+              gutils->mixedActivity(I, orig_val, str);
           }
         }
       }
@@ -2082,10 +2079,8 @@ public:
               if (dt.isPossiblePointer() && vd[{-1, -1}] != BaseType::Integer) {
                 if (!isa<UndefValue>(orig_val) &&
                     !isa<ConstantPointerNull>(orig_val)) {
-                  std::string str;
-                  raw_string_ostream ss(str);
-                  ss << "Mismatched activity for: " << I
-                     << " const val: " << *orig_val;
+                  std::string str =
+                      gutils->mismatchedActivityMessage(I, *orig_val);
                   if (CustomErrorHandler) {
                     LLVMBuilderRef BR = startCallbackBuilder(BuilderZ);
                     valueop = unwrap(CustomErrorHandler(
@@ -2095,7 +2090,7 @@ public:
                     if (valueop)
                       needs_writebarrier = true;
                   } else
-                    gutils->mixedActivity(I, orig_val, ss.str());
+                    gutils->mixedActivity(I, orig_val, str);
                 }
               }
             }
@@ -5436,11 +5431,8 @@ public:
         if (copiesPointer)
           gutils->constantArgumentsOf(orig_src, Formals);
         if (!Formals.empty()) {
-          std::string str;
-          raw_string_ostream ss(str);
-          ss << "Mismatched activity for: " << MTI
-             << " const val: " << *orig_src;
-          gutils->mixedActivity(MTI, orig_src, ss.str());
+          std::string str = gutils->mismatchedActivityMessage(MTI, *orig_src);
+          gutils->mixedActivity(MTI, orig_src, str);
         }
       }
       if (MTI.getMetadata(ConstantPlaceStoreMD) &&
@@ -8351,8 +8343,7 @@ public:
           if (Mode == DerivativeMode::ReverseModePrimal &&
               !gutils->unnecessaryIntermediates.count(&call)) {
 
-            std::map<UsageKey, bool> Seen =
-                gutils->populateSeenFromKnownRecompute();
+            DifferentialUseAnalysis::SettledUses Seen(*gutils);
             bool primalNeededInReverse = false;
             {
               auto found = gutils->knownRecomputeHeuristic.find(&call);
@@ -9314,8 +9305,7 @@ public:
         if (gutils->knownRecomputeHeuristic.count(&call)) {
           primalNeededInReverse = !gutils->knownRecomputeHeuristic[&call];
         } else {
-          std::map<UsageKey, bool> Seen =
-              gutils->populateSeenFromKnownRecompute();
+          DifferentialUseAnalysis::SettledUses Seen(*gutils);
           primalNeededInReverse =
               DifferentialUseAnalysis::is_value_needed_in_reverse<
                   QueryType::Primal>(gutils, &call, Mode, Seen, oldUnreachable);
@@ -9394,8 +9384,7 @@ public:
         noFree |= called->hasFnAttribute(Attribute::NoFree);
       }
 
-      std::map<UsageKey, bool> CacheResults =
-          gutils->populateSeenFromKnownRecompute();
+      DifferentialUseAnalysis::SettledUses CacheResults(*gutils);
 
       if (!noFree && !EnzymeGlobalActivity) {
         bool mayActiveFree = false;
@@ -9502,8 +9491,7 @@ public:
            !gutils->legalRecompute(&call, ValueToValueMapTy(), nullptr))) {
         if (!gutils->unnecessaryIntermediates.count(&call)) {
 
-          std::map<UsageKey, bool> Seen =
-              gutils->populateSeenFromKnownRecompute();
+          DifferentialUseAnalysis::SettledUses Seen(*gutils);
           bool primalNeededInReverse = false;
           {
             auto found = gutils->knownRecomputeHeuristic.find(&call);

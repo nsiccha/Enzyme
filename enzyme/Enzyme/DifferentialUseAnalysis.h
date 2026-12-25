@@ -132,17 +132,54 @@ struct UseCycleState {
   bool consultedProvisional = false;
 };
 
-template <QueryType VT, bool OneLevel = false>
+/// The `seen` map of a query of is_value_needed_in_reverse that starts from
+/// what the choice of the values to cache settled: it behaves like the map
+/// GradientUtils::populateSeenFromKnownRecompute returns, but looks up whether
+/// a value is settled when the query first asks for it. A function has as many
+/// settled values as instructions, and one such query for many of its loads and
+/// calls, each of which reads few of them.
+class SettledUses {
+  const GradientUtils &gutils;
+  std::map<UsageKey, bool> entries;
+  // Keys erased although their value is settled
+  std::set<UsageKey> forgotten;
+
+public:
+  using iterator = std::map<UsageKey, bool>::iterator;
+
+  explicit SettledUses(const GradientUtils &gutils) : gutils(gutils) {}
+
+  iterator find(const UsageKey &key) {
+    auto found = entries.find(key);
+    if (found == entries.end() && key.second == QueryType::Primal &&
+        gutils.isPrimalUseSettled(key.first) && !forgotten.count(key))
+      return entries.emplace(key, false).first;
+    return found;
+  }
+  iterator end() { return entries.end(); }
+  bool &operator[](const UsageKey &key) { return entries[key]; }
+  void erase(const UsageKey &key) {
+    entries.erase(key);
+    forgotten.insert(key);
+  }
+  void erase(iterator it) {
+    UsageKey key = it->first;
+    erase(key);
+  }
+};
+
+/// `seen` is a std::map<UsageKey, bool> or a SettledUses.
+template <QueryType VT, bool OneLevel = false, typename SeenT>
 inline bool is_value_needed_in_reverse(
     const GradientUtils *gutils, const llvm::Value *inst, DerivativeMode mode,
-    std::map<UsageKey, bool> &seen,
+    SeenT &seen,
     const llvm::SmallPtrSetImpl<llvm::BasicBlock *> &oldUnreachable,
     UseCycleState *cs = nullptr);
 
-template <QueryType VT, bool OneLevel = false>
+template <QueryType VT, bool OneLevel = false, typename SeenT>
 __attribute__((always_inline)) inline bool is_value_needed_in_reverse_impl(
     const GradientUtils *gutils, const llvm::Value *inst, DerivativeMode mode,
-    std::map<UsageKey, bool> &seen,
+    SeenT &seen,
     const llvm::SmallPtrSetImpl<llvm::BasicBlock *> &oldUnreachable,
     UseCycleState &cs) {
   using namespace llvm;
@@ -570,11 +607,10 @@ __attribute__((always_inline)) inline bool is_value_needed_in_reverse_impl(
   return false;
 }
 
-
-template <QueryType VT, bool OneLevel>
+template <QueryType VT, bool OneLevel, typename SeenT>
 inline bool is_value_needed_in_reverse(
     const GradientUtils *gutils, const llvm::Value *inst, DerivativeMode mode,
-    std::map<UsageKey, bool> &seen,
+    SeenT &seen,
     const llvm::SmallPtrSetImpl<llvm::BasicBlock *> &oldUnreachable,
     UseCycleState *cs) {
   auto idx = UsageKey(inst, VT);

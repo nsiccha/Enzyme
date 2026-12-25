@@ -2445,8 +2445,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
           Mode != DerivativeMode::ForwardMode &&
           Mode != DerivativeMode::ForwardModeError && subretused &&
           !gutils->unnecessaryIntermediates.count(&call)) {
-        std::map<UsageKey, bool> Seen =
-            gutils->populateSeenFromKnownRecompute();
+        DifferentialUseAnalysis::SettledUses Seen(*gutils);
         auto minCutMode = (Mode == DerivativeMode::ReverseModePrimal)
                               ? DerivativeMode::ReverseModeGradient
                               : Mode;
@@ -2587,10 +2586,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
         } else if (opKind == AtomicRMWInst::Xchg && !constptr) {
           if (!gutils->runtimeActivity && vd == BaseType::Pointer &&
               !isa<UndefValue>(valOp) && !isa<ConstantPointerNull>(valOp)) {
-            std::string str;
-            raw_string_ostream ss(str);
-            ss << "Mismatched activity for: " << call
-               << " const val: " << *valOp;
+            std::string str = gutils->mismatchedActivityMessage(call, *valOp);
             if (CustomErrorHandler) {
               LLVMBuilderRef BR = startCallbackBuilder(BuilderZ);
               dval = unwrap(CustomErrorHandler(str.c_str(), wrap(&call),
@@ -2598,7 +2594,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
                                                gutils, wrap(valOp), BR));
               finishCallbackBuilder(BR, BuilderZ);
             } else
-              gutils->mixedActivity(call, valOp, ss.str());
+              gutils->mixedActivity(call, valOp, str);
           }
           if (!dval)
             dval = gutils->invertPointerM(valOp, BuilderZ,
@@ -3431,8 +3427,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
       }
 
       if (!shouldCache && !lrc) {
-        std::map<UsageKey, bool> Seen =
-            gutils->populateSeenFromKnownRecompute();
+        DifferentialUseAnalysis::SettledUses Seen(*gutils);
         bool primalNeededInReverse =
             DifferentialUseAnalysis::is_value_needed_in_reverse<
                 QueryType::Primal>(gutils, &call, Mode, Seen, oldUnreachable);
@@ -3459,8 +3454,6 @@ bool AdjointGenerator::handleKnownCallDerivatives(
 
     if (called) {
       if (isJuliaWriteBarrier(funcName)) {
-        std::map<UsageKey, bool> Seen =
-            gutils->populateSeenFromKnownRecompute();
         bool backwardsShadow = false;
         bool forwardsShadow = true;
         for (const auto &pair : gutils->backwardsOnlyShadows) {
@@ -4115,7 +4108,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
       return true;
     }
 
-    std::map<UsageKey, bool> Seen = gutils->populateSeenFromKnownRecompute();
+    DifferentialUseAnalysis::SettledUses Seen(*gutils);
     auto minCutMode = (Mode == DerivativeMode::ReverseModePrimal)
                           ? DerivativeMode::ReverseModeGradient
                           : Mode;
@@ -5124,8 +5117,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
           return true;
         } else {
           assert(Mode == DerivativeMode::ReverseModeCombined);
-          std::map<UsageKey, bool> Seen =
-              gutils->populateSeenFromKnownRecompute();
+          DifferentialUseAnalysis::SettledUses Seen(*gutils);
           bool primalNeededInReverse =
               DifferentialUseAnalysis::is_value_needed_in_reverse<
                   QueryType::Primal>(gutils, rmat.first, Mode, Seen,

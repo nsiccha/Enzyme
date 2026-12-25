@@ -1,8 +1,8 @@
 ; RUN: if [ %llvmver -lt 17 ]; then %opt < %s %newLoadEnzyme -opaque-pointers -passes="enzyme-promote-slots" -S | FileCheck %s; fi
 ; RUN: if [ %llvmver -ge 17 ]; then %opt < %s %newLoadEnzyme -passes="enzyme-promote-slots" -S | FileCheck %s; fi
 
-; Slots that stay for LLVM's own promotion: one store, one block, a volatile
-; access, a load whose !range would be lost, an address that escapes, a load of
+; Slots that stay for LLVM's own promotion: one store that dominates the load,
+; one store of a constant that does not, one block, a volatile access, a load whose !range would be lost, an address that escapes, a load of
 ; another type, and a slot that debug information describes.
 
 declare void @use(ptr)
@@ -19,6 +19,26 @@ a:
 
 m:
   %res = load double, ptr %slot, align 8
+  ret double %res
+}
+
+define double @oneconstant(i1 %c, i1 %d) {
+entry:
+  %slot = alloca double, align 8
+  br label %loop
+
+loop:
+  %res = load double, ptr %slot, align 8
+  br i1 %c, label %a, label %latch
+
+a:
+  store double 3.000000e+00, ptr %slot, align 8
+  br label %latch
+
+latch:
+  br i1 %d, label %loop, label %done
+
+done:
   ret double %res
 }
 
@@ -129,6 +149,11 @@ m:
 ; CHECK-LABEL: define double @onestore(
 ; CHECK: %slot = alloca
 ; CHECK: %res = load
+
+; CHECK-LABEL: define double @oneconstant(
+; CHECK: %slot = alloca
+; CHECK: %res = load
+; CHECK: store double 3.000000e+00
 
 ; CHECK-LABEL: define double @oneblock(
 ; CHECK: %slot = alloca

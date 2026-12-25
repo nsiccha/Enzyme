@@ -4041,6 +4041,28 @@ void augmentPassBuilder(llvm::PassBuilder &PB) {
 
 bool registerFixupJuliaPass(llvm::StringRef Name, llvm::ModulePassManager &MPM);
 
+/// RunAttributorOnModule, the Attributor run that a frontend asks for before
+/// differentiation through the C API, as a pass that a test can name.
+class RunAttributorNewPM final : public PassParent<RunAttributorNewPM> {
+  friend PassParent<RunAttributorNewPM>;
+
+private:
+  static llvm::AnalysisKey Key;
+
+public:
+  using Result = llvm::PreservedAnalyses;
+  RunAttributorNewPM() {}
+
+  Result run(llvm::Module &M, llvm::ModuleAnalysisManager &MAM) {
+    RunAttributorOnModule(wrap(&M));
+    return llvm::PreservedAnalyses::none();
+  }
+
+  static bool isRequired() { return true; }
+};
+
+llvm::AnalysisKey RunAttributorNewPM::Key;
+
 extern "C" void registerEnzymeAndPassPipeline(llvm::PassBuilder &PB,
                                               bool augment = false) {
   if (augment) {
@@ -4087,6 +4109,10 @@ extern "C" void registerEnzymeAndPassPipeline(llvm::PassBuilder &PB,
         }
         if (Name == "print-activity-analysis") {
           MPM.addPass(ActivityAnalysisPrinterNewPM());
+          return true;
+        }
+        if (Name == "enzyme-run-attributor") {
+          MPM.addPass(RunAttributorNewPM());
           return true;
         }
         return false;

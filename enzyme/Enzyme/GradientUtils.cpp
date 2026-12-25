@@ -769,6 +769,32 @@ bool GradientUtils::constantArgumentsOf(Value *V,
   return Recovered;
 }
 
+std::string GradientUtils::mismatchedActivityMessage(const Instruction &user,
+                                                     const Value &constant) {
+  std::string str;
+  raw_string_ostream ss(str);
+  ss << "Mismatched activity for: ";
+  // Printing a value on its own first numbers every unnamed value of its
+  // function. A custom error handler may accept many mismatches of a function,
+  // each with a message, so number oldFunc, which does not change, only once.
+  // Printing a function would leave the numbers of that function behind.
+  if (user.getFunction() == oldFunc && !isa<Function>(constant)) {
+    if (!oldFuncSlots)
+#if LLVM_VERSION_MAJOR >= 24
+      oldFuncSlots = std::make_unique<ModuleSlotTracker>(oldFunc->getParent());
+#else
+      oldFuncSlots = std::make_unique<ModuleSlotTracker>(
+          oldFunc->getParent(), /*ShouldInitializeAllMetadata*/ false);
+#endif
+    user.print(ss, *oldFuncSlots);
+    ss << " const val: ";
+    constant.print(ss, *oldFuncSlots);
+  } else {
+    ss << user << " const val: " << constant;
+  }
+  return ss.str();
+}
+
 void GradientUtils::mixedActivity(Instruction &I, Value *V,
                                   const std::string &Message) {
   SmallVector<unsigned, 2> Formals;
@@ -1383,10 +1409,56 @@ BasicBlock *GradientUtils::isOriginal(const BasicBlock *newinst) const {
 static bool safeToRecomputeOnAllPaths(Value *cond, BasicBlock *ctx,
                                       DominatorTree &DT);
 
+BasicBlock *GradientUtils::incomingUnwrapScope(PHINode *phi, BasicBlock *pred,
+                                               BasicBlock *scope) {
+  // A scope selects which value of a loop that has been left is meant (see
+  // fixLCSSA). Within one iteration of the loop of pred that is the same value
+  // in pred and in every later block of that loop, so all merges on the way to
+  // scope can share one block. With a scope of its own for each, unwrap_cache,
+  // which tells scopes apart, would recompute every merge of a chain once for
+  // each one that follows it.
+  BasicBlock *shared = scope;
+  if (!isOriginalBlock(*shared)) {
+    auto found = reverseBlockToPrimal.find(shared);
+    if (found == reverseBlockToPrimal.end())
+      return pred;
+    shared = found->second;
+  }
+  BasicBlock *merge = phi->getParent();
+  Loop *predLoop = LI.getLoopFor(pred);
+  // Otherwise the value may be one of a previous iteration.
+  if (LI.getLoopFor(merge) != predLoop || LI.isLoopHeader(merge))
+    return pred;
+  for (Loop *L = LI.getLoopFor(shared); L != predLoop; L = L->getParentLoop()) {
+    shared = L ? L->getLoopPreheader() : nullptr;
+    if (!shared)
+      return pred;
+  }
+  return DT.dominates(merge, shared) ? shared : pred;
+}
+
+void GradientUtils::inheritCaches(BasicBlock *from, BasicBlock *to) {
+  auto &unwrapped = unwrap_cache[to];
+  for (auto pair : unwrap_cache[from])
+    unwrapped.insert(pair);
+  auto &lookedUp = lookup_cache[to];
+  for (auto pair : lookup_cache[from])
+    lookedUp.insert(pair);
+}
+
 Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
                               const ValueToValueMapTy &available,
                               UnwrapMode unwrapMode, BasicBlock *scope,
                               bool permitCache) {
+  UnwrapFailures failed;
+  return unwrapM(val, BuilderM, available, unwrapMode, scope, permitCache,
+                 failed);
+}
+
+Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
+                              const ValueToValueMapTy &available,
+                              UnwrapMode unwrapMode, BasicBlock *scope,
+                              bool permitCache, UnwrapFailures &failed) {
   assert(val);
   assert(val->getName() != "<badref>");
   assert(val->getType());
@@ -1470,6 +1542,14 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
         }
       }
     }
+  }
+
+  // An operand that could not be recomputed is not tried again for each of its
+  // uses: that is exponential in the number of merges it depends on.
+  {
+    auto found = failed.find(val);
+    if (found != failed.end() && found->second.count(scope))
+      goto endCheck;
   }
 
   // The augmented pass must answer AttemptFullUnwrap like the pass that reads
@@ -1616,7 +1696,7 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
         ___res = nullptr;                                                      \
       else                                                                     \
         ___res = unwrapM(v, Builder, available, unwrapMode, origParent,        \
-                         permitCache);                                         \
+                         permitCache, failed);                                 \
       if (!___res && unwrapMode == UnwrapMode::AttemptFullUnwrapWithLookup) {  \
         bool noLookup = false;                                                 \
         auto found = available.find(v);                                        \
@@ -2242,7 +2322,7 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
             replaceAWithB(phi, ip);
             erase(phi);
             return unwrapM(ip, BuilderM, available, unwrapMode, scope,
-                           permitCache);
+                           permitCache, failed);
           }
         }
       }
@@ -2411,8 +2491,9 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
         // Unwrapping can request the value outside the original branch.
         // Do not speculate a potentially trapping operation such as sdiv.
         if (identical && isSafeToSpeculativelyExecute(first)) {
-          auto result = unwrapM(first, BuilderM, available, unwrapMode,
-                                scope ? scope : phi->getParent(), permitCache);
+          auto result =
+              unwrapM(first, BuilderM, available, unwrapMode,
+                      scope ? scope : phi->getParent(), permitCache, failed);
           if (result) {
             if (permitCache)
               unwrap_cache[BuilderM.GetInsertBlock()][idx.first][idx.second] =
@@ -2701,10 +2782,7 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
             BasicBlock *splitEnd = bsplit;
             if (!cond2BeforeSplit) {
               BasicBlock *condBlock = BuilderM.GetInsertBlock();
-              for (auto pair : unwrap_cache[condBlock])
-                unwrap_cache[bsplit].insert(pair);
-              for (auto pair : lookup_cache[condBlock])
-                lookup_cache[bsplit].insert(pair);
+              inheritCaches(condBlock, bsplit);
               auto condIP = BuilderM.saveIP();
               BuilderM.SetInsertPoint(bsplit);
               cond2 = getOp(getBranchCondition(bi2));
@@ -2738,13 +2816,11 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
 
               // The reverse of bi2's two successors is entered from
               // `splitEnd`, so it may reuse what computing cond2 there
-              // computed.
-              BasicBlock *cacheFrom =
-                  (i < 2 && !cond2BeforeSplit) ? splitEnd : oldB;
-              for (auto pair : unwrap_cache[cacheFrom])
-                unwrap_cache[blocks[i]].insert(pair);
-              for (auto pair : lookup_cache[cacheFrom])
-                lookup_cache[blocks[i]].insert(pair);
+              // computed. Unwrapping a condition or an incoming value may have
+              // ended oldB, so take the block that will branch, not oldB.
+              BasicBlock *cacheFrom = (i < 2 && !cond2BeforeSplit)
+                                          ? splitEnd
+                                          : BuilderM.GetInsertBlock();
               auto PB = *done[std::make_pair(valparent, predBlocks[i])].begin();
 
               if (auto inst = dyn_cast<Instruction>(
@@ -2758,16 +2834,18 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
                 //    speculatively recompute values within a phi
                 //            OR
                 // 3) the value comes from a previous iteration.
-                BasicBlock *nextScope = PB;
+                BasicBlock *nextScope = incomingUnwrapScope(
+                    phi, PB, scope ? scope : BuilderM.GetInsertBlock());
                 // if (inst->getParent() == nextScope) nextScope =
                 // phi->getParent();
                 if (prevIteration.count(PB)) {
                   assert(0 && "tri block prev iteration unhandled");
                 } else if (!DT.dominates(inst->getParent(), phi->getParent()) ||
                            (!EnzymeSpeculatePHIs &&
-                            (isa<CallInst>(inst) || isa<LoadInst>(inst))))
+                            (isa<CallInst>(inst) || isa<LoadInst>(inst)))) {
+                  inheritCaches(cacheFrom, blocks[i]);
                   vals.push_back(getOpFull(B, inst, nextScope));
-                else
+                } else
                   vals.push_back(getOpFull(BuilderM, inst, nextScope));
               } else
                 vals.push_back(
@@ -2789,6 +2867,7 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
 
             bret->moveAfter(last);
 
+            BasicBlock *branchBlock = BuilderM.GetInsertBlock();
             BuilderM.CreateCondBr(
                 cond1,
                 (done[std::make_pair(block, bi1->getSuccessor(0))].size() == 1)
@@ -2813,10 +2892,7 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
               unwrap_cache[bret][idx.first][idx.second] = toret;
             }
             unwrappedLoads[toret] = val;
-            for (auto pair : unwrap_cache[oldB])
-              unwrap_cache[bret].insert(pair);
-            for (auto pair : lookup_cache[oldB])
-              lookup_cache[bret].insert(pair);
+            inheritCaches(branchBlock, bret);
             return toret;
           }
         }
@@ -2890,13 +2966,6 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
           }
           IRBuilder<> B(blocks[i]);
 
-          if (!prevIteration.count(PB)) {
-            for (auto pair : unwrap_cache[oldB])
-              unwrap_cache[blocks[i]].insert(pair);
-            for (auto pair : lookup_cache[oldB])
-              lookup_cache[blocks[i]].insert(pair);
-          }
-
           if (auto inst =
                   dyn_cast<Instruction>(phi->getIncomingValueForBlock(PB))) {
             // Recompute the phi computation with the conditional if:
@@ -2907,7 +2976,8 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
             //    speculatively recompute values within a phi
             //                OR
             // 3) the value comes from a previous iteration.
-            BasicBlock *nextScope = PB;
+            BasicBlock *nextScope = incomingUnwrapScope(
+                phi, PB, scope ? scope : BuilderM.GetInsertBlock());
             // if (inst->getParent() == nextScope) nextScope = phi->getParent();
             if (prevIteration.count(PB)) {
               prevAvailable[ctx.incvar] = prevIdx;
@@ -2950,9 +3020,10 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
               vals.push_back(___res);
             } else if (!DT.dominates(inst->getParent(), phi->getParent()) ||
                        (!EnzymeSpeculatePHIs &&
-                        (isa<CallInst>(inst) || isa<LoadInst>(inst))))
+                        (isa<CallInst>(inst) || isa<LoadInst>(inst)))) {
+              inheritCaches(BuilderM.GetInsertBlock(), blocks[i]);
               vals.push_back(getOpFull(B, inst, nextScope));
-            else
+            } else
               vals.push_back(getOpFull(BuilderM, inst, nextScope));
           } else
             vals.push_back(phi->getIncomingValueForBlock(PB));
@@ -3001,6 +3072,7 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
         }
 
         bret->moveAfter(last);
+        BasicBlock *branchBlock = BuilderM.GetInsertBlock();
         BuilderM.CreateCondBr(cond, blocks[0], blocks[1]);
 
         BuilderM.SetInsertPoint(bret);
@@ -3014,10 +3086,7 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
         if (permitCache) {
           unwrap_cache[bret][idx.first][idx.second] = toret;
         }
-        for (auto pair : unwrap_cache[oldB])
-          unwrap_cache[bret].insert(pair);
-        for (auto pair : lookup_cache[oldB])
-          lookup_cache[bret].insert(pair);
+        inheritCaches(branchBlock, bret);
         unwrappedLoads[toret] = val;
         return toret;
       }
@@ -3116,11 +3185,6 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
         }
         IRBuilder<> B(blocks[i]);
 
-        for (auto pair : unwrap_cache[oldB])
-          unwrap_cache[blocks[i]].insert(pair);
-        for (auto pair : lookup_cache[oldB])
-          lookup_cache[blocks[i]].insert(pair);
-
         if (auto inst =
                 dyn_cast<Instruction>(phi->getIncomingValueForBlock(PB))) {
           // Recompute the phi computation with the conditional if:
@@ -3131,13 +3195,17 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
           //    speculatively recompute values within a phi
           //                OR
           // 3) the value comes from a previous iteration.
-          BasicBlock *nextScope = PB;
+          BasicBlock *nextScope = incomingUnwrapScope(
+              phi, PB, scope ? scope : BuilderM.GetInsertBlock());
           // if (inst->getParent() == nextScope) nextScope = phi->getParent();
           if (!DT.dominates(inst->getParent(), phi->getParent()) ||
               (!EnzymeSpeculatePHIs &&
-               (isa<CallInst>(inst) || isa<LoadInst>(inst))))
+               (isa<CallInst>(inst) || isa<LoadInst>(inst)))) {
+            // Unwrapping the condition may have ended oldB: reuse what is
+            // available where the branch on it will be.
+            inheritCaches(BuilderM.GetInsertBlock(), blocks[i]);
             vals.push_back(getOpFull(B, inst, nextScope));
-          else
+          } else
             vals.push_back(getOpFull(BuilderM, inst, nextScope));
         } else
           vals.push_back(phi->getIncomingValueForBlock(PB));
@@ -3207,10 +3275,7 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
       if (permitCache) {
         unwrap_cache[bret][idx.first][idx.second] = toret;
       }
-      for (auto pair : unwrap_cache[oldB])
-        unwrap_cache[bret].insert(pair);
-      for (auto pair : lookup_cache[oldB])
-        lookup_cache[bret].insert(pair);
+      inheritCaches(oldB, bret);
       unwrappedLoads[toret] = val;
       return toret;
     }
@@ -3220,6 +3285,7 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
 
 endCheck:
   assert(val);
+  failed[val].insert(scope);
   if (unwrapMode == UnwrapMode::LegalFullUnwrap ||
       unwrapMode == UnwrapMode::LegalFullUnwrapNoTapeReplace ||
       unwrapMode == UnwrapMode::AttemptFullUnwrapWithLookup) {
@@ -7868,10 +7934,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
           if (subTT.anyPointer(op, DL) &&
               subTT[{-1, -1}] != BaseType::Integer) {
             if (!allNullOrUndef(op, DL, subTT)) {
-              std::string str;
-              raw_string_ostream ss(str);
-              ss << "Mismatched activity for: " << *arg
-                 << " const val: " << *op;
+              std::string str = mismatchedActivityMessage(*arg, *op);
               if (CustomErrorHandler) {
                 LLVMBuilderRef BR = startCallbackBuilder(bb);
                 ivops[i] = unwrap(CustomErrorHandler(
@@ -7879,7 +7942,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                     wrap(op), BR));
                 finishCallbackBuilder(BR, bb);
               } else
-                mixedActivity(*arg, op, ss.str());
+                mixedActivity(*arg, op, str);
             }
           }
         }
@@ -7985,9 +8048,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
       if (!runtimeActivity && TT.anyPointer(tval, DL) &&
           !isa<UndefValue>(tval) && !isa<ConstantPointerNull>(tval) &&
           !isa<ConstantAggregateZero>(tval) && isConstantValue(tval)) {
-        std::string str;
-        raw_string_ostream ss(str);
-        ss << "Mismatched activity for: " << *arg << " const val: " << *tval;
+        std::string str = mismatchedActivityMessage(*arg, *tval);
         if (CustomErrorHandler) {
           LLVMBuilderRef BR = startCallbackBuilder(bb);
           itval = unwrap(CustomErrorHandler(str.c_str(), wrap(arg),
@@ -7995,7 +8056,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                                             wrap(tval), BR));
           finishCallbackBuilder(BR, bb);
         } else
-          mixedActivity(*arg, tval, ss.str());
+          mixedActivity(*arg, tval, str);
       }
       if (!itval) {
         itval = invertPointerM(tval, bb, TT);
@@ -8007,9 +8068,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
       if (!runtimeActivity && TT.anyPointer(fval, DL) &&
           !isa<UndefValue>(fval) && !isa<ConstantPointerNull>(fval) &&
           !isa<ConstantAggregateZero>(fval) && isConstantValue(fval)) {
-        std::string str;
-        raw_string_ostream ss(str);
-        ss << "Mismatched activity for: " << *arg << " const val: " << *fval;
+        std::string str = mismatchedActivityMessage(*arg, *fval);
         if (CustomErrorHandler) {
           LLVMBuilderRef BR = startCallbackBuilder(bb);
           ifval = unwrap(CustomErrorHandler(str.c_str(), wrap(arg),
@@ -8017,7 +8076,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                                             wrap(fval), BR));
           finishCallbackBuilder(BR, bb);
         } else
-          mixedActivity(*arg, fval, ss.str());
+          mixedActivity(*arg, fval, str);
       }
       if (!ifval) {
         ifval = invertPointerM(fval, bb, TT);
@@ -8381,10 +8440,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
           if (!runtimeActivity && TT.anyPointer(preval, DL) &&
               !isa<UndefValue>(preval) && !isa<ConstantPointerNull>(preval) &&
               isConstantValue(preval)) {
-            std::string str;
-            raw_string_ostream ss(str);
-            ss << "Mismatched activity for: " << *phi
-               << " const val: " << *preval;
+            std::string str = mismatchedActivityMessage(*phi, *preval);
             if (CustomErrorHandler) {
               LLVMBuilderRef BR = startCallbackBuilder(pre);
               val = unwrap(CustomErrorHandler(str.c_str(), wrap(phi),
@@ -8392,7 +8448,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                                               this, wrap(preval), BR));
               finishCallbackBuilder(BR, pre);
             } else
-              mixedActivity(*phi, preval, ss.str());
+              mixedActivity(*phi, preval, str);
           }
           if (!val) {
             val = invertPointerM(preval, pre, TT);
@@ -8456,10 +8512,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
           if (!runtimeActivity && TT.anyPointer(preval, DL) &&
               !isa<UndefValue>(preval) && !isa<ConstantPointerNull>(preval) &&
               isConstantValue(preval)) {
-            std::string str;
-            raw_string_ostream ss(str);
-            ss << "Mismatched activity for: " << *phi
-               << " const val: " << *preval;
+            std::string str = mismatchedActivityMessage(*phi, *preval);
             if (CustomErrorHandler) {
               LLVMBuilderRef BR = startCallbackBuilder(pre);
               val = unwrap(CustomErrorHandler(str.c_str(), wrap(phi),
@@ -8467,7 +8520,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                                               this, wrap(preval), BR));
               finishCallbackBuilder(BR, pre);
             } else
-              mixedActivity(*phi, preval, ss.str());
+              mixedActivity(*phi, preval, str);
           }
           if (!val) {
             val = invertPointerM(preval, pre, TT);
@@ -11469,7 +11522,7 @@ void GradientUtils::computeMinCache() {
         auto found = rematerializableAllocations.find(&I);
         if (found == rematerializableAllocations.end())
           continue;
-        std::map<UsageKey, bool> Seen = populateSeenFromKnownRecompute();
+        DifferentialUseAnalysis::SettledUses Seen(*this);
         bool primalNeededInReverse =
             DifferentialUseAnalysis::is_value_needed_in_reverse<
                 QueryType::Primal>(this, &I, mode, Seen, notForAnalysis);

@@ -1486,8 +1486,7 @@ static bool findAllocationNeededInReverse(const GradientUtils *gutils,
         goto doneEscapeCheck;
       }
 
-      std::map<UsageKey, bool> CacheResults =
-          gutils->populateSeenFromKnownRecompute();
+      DifferentialUseAnalysis::SettledUses CacheResults(*gutils);
       // to avoid an infinite loop, we assume this is needed by
       // marking the query that led us.
       if (val)

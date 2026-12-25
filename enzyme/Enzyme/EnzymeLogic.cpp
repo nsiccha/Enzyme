@@ -6119,10 +6119,8 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
                 gutils->TR.anyPointer(orig_oldval)) {
               if (!isa<UndefValue>(orig_oldval) &&
                   !isa<ConstantPointerNull>(orig_oldval)) {
-                std::string str;
-                raw_string_ostream ss(str);
-                ss << "Mismatched activity for: " << *ri
-                   << " const val: " << *orig_oldval;
+                std::string str =
+                    gutils->mismatchedActivityMessage(*ri, *orig_oldval);
                 if (CustomErrorHandler) {
                   LLVMBuilderRef BR = startCallbackBuilder(BuilderZ);
                   invertri = unwrap(CustomErrorHandler(
@@ -6130,7 +6128,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
                       gutils, wrap(orig_oldval), BR));
                   finishCallbackBuilder(BR, BuilderZ);
                 } else
-                  gutils->mixedActivity(*ri, orig_oldval, ss.str());
+                  gutils->mixedActivity(*ri, orig_oldval, str);
               }
             }
           }
@@ -6809,10 +6807,7 @@ void createTerminator(DiffeGradientUtils *gutils, BasicBlock *oBB,
       if (gutils->isConstantValue(ret)) {
         if (!gutils->runtimeActivity && TR.anyPointer(ret)) {
           if (!isa<UndefValue>(ret) && !isa<ConstantPointerNull>(ret)) {
-            std::string str;
-            raw_string_ostream ss(str);
-            ss << "Mismatched activity for: " << *inst
-               << " const val: " << *ret;
+            std::string str = gutils->mismatchedActivityMessage(*inst, *ret);
             if (CustomErrorHandler) {
               LLVMBuilderRef BR = startCallbackBuilder(nBuilder);
               invertedPtr = unwrap(CustomErrorHandler(
@@ -6820,7 +6815,7 @@ void createTerminator(DiffeGradientUtils *gutils, BasicBlock *oBB,
                   gutils, wrap(ret), BR));
               finishCallbackBuilder(BR, nBuilder);
             } else
-              gutils->mixedActivity(*inst, ret, ss.str());
+              gutils->mixedActivity(*inst, ret, str);
           }
         }
       }

@@ -22,11 +22,12 @@
 // function that are stored to more than once and used in more than one block
 // into SSA values, at a cost per slot of the blocks in which the slot is live.
 //
-// A Reverse derivative holds one slot per differentiable value and one per
-// recorded branch. LLVM's own promotion places the PHI nodes of such a slot
-// with a walk over every block that a block storing to the slot dominates,
-// which for a derivative of thousands of blocks is most of the function, for
-// every slot. See SlotPromotion.cpp for what is promoted and how.
+// A Reverse derivative holds one slot per differentiable value, one per
+// recorded branch and one per value that its reverse part reads again. LLVM's
+// own promotion walks, for each such slot, the blocks in which the slot is
+// live and the blocks that the blocks storing to it dominate, which for a
+// derivative of thousands of blocks is most of the function, for every slot.
+// See SlotPromotion.cpp for what is promoted and how.
 //
 //===----------------------------------------------------------------------===//
 
@@ -39,14 +40,18 @@
 #include "llvm/IR/PassManager.h"
 
 namespace llvm {
+class DominatorTree;
 class Function;
-}
+} // namespace llvm
 
 /// Promote the stack slots of the entry block of \p F that are only loaded and
-/// stored whole, are stored to more than once, and are used in more than one
-/// block. Every other slot is left for LLVM. Returns the number of slots
-/// promoted. The control flow of \p F does not change.
+/// stored whole and are used in more than one block, unless one store of the
+/// slot dominates all its loads. Every other slot is left for LLVM. Returns
+/// the number of slots promoted. The control flow of \p F does not change.
 unsigned promoteStackSlots(llvm::Function &F);
+
+/// The same with the dominator tree of \p F, which stays valid.
+unsigned promoteStackSlots(llvm::Function &F, llvm::DominatorTree &DT);
 
 class SlotPromotionNewPM final : public PassParent<SlotPromotionNewPM> {
   friend PassParent<SlotPromotionNewPM>;

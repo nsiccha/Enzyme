@@ -28,7 +28,7 @@ exit:
 ; CHECK-LABEL: define double @loop(
 ; CHECK-NOT: alloca
 ; CHECK: body:
-; CHECK-NEXT:   %acc1 = phi double [ 0.000000e+00, %entry ], [ %new, %body ]
+; CHECK-NEXT:   %acc1 = phi double {{(\[ %new, %body \], \[ 0.000000e\+00, %entry \]|\[ 0.000000e\+00, %entry \], \[ %new, %body \])}}
 ; CHECK-NEXT:   %i = phi i64 [ 0, %entry ], [ %next, %body ]
 ; CHECK:        %new = fadd double %acc1, %v
 ; CHECK-NOT: store

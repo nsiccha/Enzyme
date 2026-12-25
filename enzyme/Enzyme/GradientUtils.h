@@ -30,6 +30,7 @@
 
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 
 #include <llvm/Config/llvm-config.h>
@@ -55,6 +56,7 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/ModuleSlotTracker.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Value.h"
 
@@ -455,6 +457,26 @@ private:
            llvm::ValueMap<llvm::Value *, llvm::WeakTrackingVH>>
       lookup_cache;
 
+  /// Values that one call of unwrapM could not recompute from the values
+  /// available to it, with the scopes they were requested for.
+  using UnwrapFailures =
+      llvm::ValueMap<llvm::Value *, llvm::SmallPtrSet<llvm::BasicBlock *, 1>>;
+
+  llvm::Value *unwrapM(llvm::Value *const val, llvm::IRBuilder<> &BuilderM,
+                       const llvm::ValueToValueMapTy &available,
+                       UnwrapMode unwrapMode, llvm::BasicBlock *scope,
+                       bool permitCache, UnwrapFailures &failed);
+
+  /// The scope to unwrap the value that phi has from predecessor pred for, when
+  /// phi itself is unwrapped for scope: the last block on the way to scope that
+  /// is in the loop of pred, or pred if phi need not be passed on that way.
+  llvm::BasicBlock *incomingUnwrapScope(llvm::PHINode *phi,
+                                        llvm::BasicBlock *pred,
+                                        llvm::BasicBlock *scope);
+
+  /// Reuse in block to, which block from dominates, what is available in from.
+  void inheritCaches(llvm::BasicBlock *from, llvm::BasicBlock *to);
+
 public:
   void replaceAndRemoveUnwrapCacheFor(llvm::Value *A, llvm::Value *B);
 
@@ -462,14 +484,24 @@ public:
                                     llvm::Twine const &name,
                                     bool forkCache = true, bool push = true);
 
+  /// Whether the choice of the values to cache settled the use of the primal V
+  /// in the reverse pass: V is cached, or the values cached instead of it leave
+  /// no use of it.
+  bool isPrimalUseSettled(const llvm::Value *V) const {
+    auto found = knownRecomputeHeuristic.find(V);
+    return found != knownRecomputeHeuristic.end() &&
+           (!found->second ||
+            unnecessaryIntermediates.count(llvm::cast<llvm::Instruction>(V)));
+  }
+
+  /// A new map for DifferentialUseAnalysis::is_value_needed_in_reverse which
+  /// holds every settled use (isPrimalUseSettled) as not needed, for many
+  /// queries of one function. A single query takes a SettledUses.
   std::map<UsageKey, bool> populateSeenFromKnownRecompute() const {
     std::map<UsageKey, bool> Seen;
-    for (auto pair : knownRecomputeHeuristic) {
-      if (!pair.second || unnecessaryIntermediates.count(
-                              llvm::cast<llvm::Instruction>(pair.first))) {
+    for (auto &pair : knownRecomputeHeuristic)
+      if (isPrimalUseSettled(pair.first))
         Seen[UsageKey(pair.first, QueryType::Primal)] = false;
-      }
-    }
     return Seen;
   }
 
@@ -477,6 +509,9 @@ public:
                       const llvm::ValueToValueMapTy &available,
                       llvm::IRBuilder<> *BuilderM, bool reverse = false,
                       bool legalRecomputeCache = true) const;
+
+  /// The numbers of the unnamed values of oldFunc, for printing several of them
+  std::unique_ptr<llvm::ModuleSlotTracker> oldFuncSlots;
 
   std::map<const llvm::Value *, bool> knownRecomputeHeuristic;
   /// Allocations which needsCacheWholeAllocation has already checked against
@@ -658,6 +693,11 @@ public:
   /// data that was kept in memory (ConstantPlaces.h).
   bool constantArgumentsOf(llvm::Value *V,
                            llvm::SmallVectorImpl<unsigned> &Formals);
+
+  /// "Mismatched activity for: <user> const val: <constant>", the start of the
+  /// message about an inactive value used where an active one may be required.
+  std::string mismatchedActivityMessage(const llvm::Instruction &user,
+                                        const llvm::Value &constant);
 
   /// The constant \p V is used by \p I where static activity analysis needs
   /// a derivative pointer for it, and no frontend handles the case itself.
