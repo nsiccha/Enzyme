@@ -290,7 +290,7 @@ attributes #0 = { noinline }
 ; CHECK: define internal %struct.g3 @fixgradient_r3_grad(double %arg0, double %arg1, double %arg2, double %arg3)
 ; CHECK-NEXT: entry:
 ; CHECK-NEXT:   %0 = alloca %struct.g3
-; CHECK-NEXT:   call void @r3_grad(ptr %0, double %arg0, double %arg1, double %arg2, double %arg3)
+; CHECK-NEXT:   call void @r3_grad(ptr sret(%struct.g3) %0, double %arg0, double %arg1, double %arg2, double %arg3)
 ; CHECK-NEXT:   %1 = load %struct.g3, ptr %0
 ; CHECK-NEXT:   ret %struct.g3 %1
 

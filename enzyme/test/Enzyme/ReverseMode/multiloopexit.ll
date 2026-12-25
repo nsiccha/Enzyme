@@ -184,7 +184,7 @@ define float @c() {
 ; CHECK-NEXT:   %[[i81:.+]] = load i64*, i64** %loopLimit_cache2, align 8
 ; CHECK-NEXT:   %[[i82:.+]] = load i64, i64* %"iv'ac", align 4
 ; CHECK-NEXT:   %[[i83:.+]] = getelementptr inbounds i64, i64* %[[i81]], i64 %[[i82]]
-; CHECK-NEXT:   %[[i84:.+]] = load i64, i64* %[[i83]], align 8, !invariant.group !
+; CHECK-NEXT:   %[[i84:.+]] = load i64, i64* %[[i83]], align 8
 ; CHECK-NEXT:   br label %mergeinvertloop2_floop1.loopexit
 
 ; CHECK: mergeinvertloop2_floop1.loopexit:                 ; preds = %invertfloop1.loopexit
@@ -195,7 +195,7 @@ define float @c() {
 ; CHECK-NEXT:   %[[i85:.+]] = load i64, i64* %"iv'ac", align 4
 ; CHECK-NEXT:   %[[i86:.+]] = load i1*, i1** %end1_cache, align 8
 ; CHECK-NEXT:   %[[i87:.+]] = getelementptr inbounds i1, i1* %[[i86]], i64 %[[i85]]
-; CHECK-NEXT:   %[[i88:.+]] = load i1, i1* %[[i87]], align 1, !invariant.group !
+; CHECK-NEXT:   %[[i88:.+]] = load i1, i1* %[[i87]], align 1
 ; CHECK-NEXT:   br i1 %[[i88]], label %invertfloop1.loopexit, label %invertloop1
 
 ; CHECK: invertexit:                                       ; preds = %exit

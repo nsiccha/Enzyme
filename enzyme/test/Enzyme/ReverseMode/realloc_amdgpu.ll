@@ -86,10 +86,10 @@ entry:
 ; CHECK-NEXT:   %p = getelementptr inbounds double, ptr %x, i64 %iv
 ; CHECK-NEXT:   %v = load double, ptr %p, align 8
 ; CHECK-NEXT:   %[[SLOT:.+]] = getelementptr inbounds {{\[8 x i8\]|double}}, ptr %[[NEXT_CACHE]], i64 %iv
-; CHECK-NEXT:   store double %v, ptr %[[SLOT]], align 8, !invariant.group
+; CHECK-NEXT:   store double %v, ptr %[[SLOT]], align 8
 ; CHECK: invertentry:
 ; CHECK-NEXT:   tail call void @free(ptr nonnull %[[NEXT_CACHE]])
 ; CHECK-NEXT:   ret void
 ; CHECK: invertloop:
 ; CHECK:   %[[RSLOT:.+]] = getelementptr inbounds {{\[8 x i8\]|double}}, ptr %[[NEXT_CACHE]], i64 %"iv'ac.0"
-; CHECK-NEXT:   %{{.+}} = load double, ptr %[[RSLOT]], align 8, !invariant.group
+; CHECK-NEXT:   %{{.+}} = load double, ptr %[[RSLOT]], align 8

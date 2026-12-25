@@ -755,6 +755,19 @@ public:
   llvm::Function *CreateNoFree(RequestContext context, llvm::Function *todiff);
   llvm::Value *CreateNoFree(RequestContext context, llvm::Value *todiff);
 
+  /// The passes of the custom rule of \p todiff in the form that a call through
+  /// a pointer expects of any function (getDefaultFunctionTypeForAugmentation
+  /// and getDefaultFunctionTypeForGradient): the augmented pass \p aug returns
+  /// a pointer for the tape, then the value and its shadow if they are used,
+  /// and the reverse pass \p rev takes that pointer last. A tape of another
+  /// type, and a copy of each argument passed by value, are kept in memory that
+  /// the reverse pass frees. Null if the rule does not return a value that is
+  /// used.
+  std::pair<llvm::Function *, llvm::Function *> CreateAnonymousRulePasses(
+      llvm::Function *todiff, const AugmentedReturn &aug, llvm::Function *rev,
+      llvm::Type *tapeType, llvm::ArrayRef<DIFFE_TYPE> constant_args,
+      DIFFE_TYPE retType, bool returnUsed, bool shadowReturnUsed);
+
   std::map<AugmentedCacheKey, AugmentedReturn> AugmentedCachedFunctions;
 
   /// Create an augmented forward pass.

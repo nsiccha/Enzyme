@@ -2153,10 +2153,10 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
         }
       if (legal) {
         invar_group = MDNode::getDistinct(load->getContext(), {});
-        load->setMetadata(LLVMContext::MD_invariant_group, invar_group);
+        setInvariantGroup(load, invar_group);
       }
     }
-    toreturn->setMetadata(LLVMContext::MD_invariant_group, invar_group);
+    setInvariantGroup(toreturn, invar_group);
     // TODO adding to cache only legal if no alias of any future writes
     if (permitCache)
       unwrap_cache[BuilderM.GetInsertBlock()][idx.first][idx.second] = toreturn;
@@ -6470,12 +6470,26 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
         !fn->getReturnType()->isEmptyTy() && !fn->getReturnType()->isVoidTy();
     bool shadowReturnUsed = returnUsed && (retType == DIFFE_TYPE::DUP_ARG ||
                                            retType == DIFFE_TYPE::DUP_NONEED);
+    // A custom rule has a tape of its own, or none.
+    const bool customRule =
+        hasMetadata(fn, "enzyme_augment") && hasMetadata(fn, "enzyme_gradient");
     auto &augdata = Logic.CreateAugmentedPrimal(
         context, fn, retType, /*constant_args*/ types, TA, returnUsed,
         shadowReturnUsed, type_args, subsequent_calls_may_write,
         overwritten_args, nowrite_shadows,
-        /*forceAnonymousTape*/ true, runtimeActivity, strongZero, width,
+        /*forceAnonymousTape*/ !customRule, runtimeActivity, strongZero, width,
         AtomicAdd);
+    Type *tapeType = getInt8PtrTy(fn->getContext());
+    if (customRule) {
+      tapeType = nullptr;
+      auto found = augdata.returns.find(AugmentedStruct::Tape);
+      if (found != augdata.returns.end()) {
+        tapeType = augdata.fn->getReturnType();
+        if (found->second != -1)
+          tapeType = cast<StructType>(tapeType)->getElementType(found->second);
+      }
+    }
+    Function *augmented = augdata.fn;
     Constant *newf = Logic.CreatePrimalAndGradient(
         context,
         (ReverseCacheKey){.todiff = fn,
@@ -6490,18 +6504,37 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
                           .width = width,
                           .freeMemory = true,
                           .AtomicAdd = AtomicAdd,
-                          .additionalType = getInt8PtrTy(fn->getContext()),
-                          .forceAnonymousTape = true,
+                          .additionalType = tapeType,
+                          .forceAnonymousTape = !customRule,
                           .typeInfo = type_args,
                           .runtimeActivity = runtimeActivity,
                           .strongZero = strongZero},
         TA,
         /*map*/ &augdata);
     assert(newf);
+    if (customRule) {
+      auto passes = Logic.CreateAnonymousRulePasses(
+          fn, augdata, cast<Function>(newf), tapeType, types, retType,
+          returnUsed, shadowReturnUsed);
+      if (!passes.first) {
+        std::string s;
+        llvm::raw_string_ostream ss(s);
+        ss << "Custom augmented forward pass for function " << fn->getName()
+           << ", which is called through a pointer, does not return the value"
+           << (shadowReturnUsed ? " and its shadow" : "") << ": it is "
+           << augdata.fn->getName() << " of type "
+           << *augdata.fn->getFunctionType() << "\n";
+        if (!EmitNoDerivativeError(ss.str(), fn, context))
+          EmitFailure("NoDerivative", fn->getSubprogram(), fn, ss.str());
+        return UndefValue::get(fn->getType());
+      }
+      augmented = passes.first;
+      newf = passes.second;
+    }
     auto cdata = ConstantStruct::get(
         StructType::get(newf->getContext(),
-                        {augdata.fn->getType(), newf->getType()}),
-        {augdata.fn, newf});
+                        {augmented->getType(), newf->getType()}),
+        {augmented, newf});
     std::string globalname = ("_enzyme_reverse_" + fn->getName() + "'").str();
     auto GV = fn->getParent()->getNamedValue(globalname);
 
@@ -7187,6 +7220,27 @@ Constant *getInitializedGlobalShadowInit(GlobalVariable &GV) {
   return Init;
 }
 
+/// Whether another global holds the address of \p GV in its initializer. The
+/// shadow of that global holds the address of the shadow of \p GV then, so the
+/// latter has to be a global as well.
+static bool isAddressInInitializer(const GlobalVariable *GV) {
+  SmallVector<const Value *, 4> todo = {GV};
+  SmallPtrSet<const Value *, 4> seen;
+  while (!todo.empty()) {
+    for (const User *U : todo.pop_back_val()->users()) {
+      if (auto *Holder = dyn_cast<GlobalVariable>(U)) {
+        if (Holder->getName() != "llvm.used" &&
+            Holder->getName() != "llvm.compiler.used")
+          return true;
+      } else if (isa<Constant>(U) && !isa<GlobalValue>(U)) {
+        if (seen.insert(U).second)
+          todo.push_back(U);
+      }
+    }
+  }
+  return false;
+}
+
 Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                                      TypeTree TT) {
   assert(oval && "expected non-null value to invert");
@@ -7340,7 +7394,11 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
     if (auto *OI = dyn_cast<Instruction>(oval))
       if (auto MD = hasMetadata(OI, "enzyme_truetype"))
         NullTT = TypeTree::fromTrueTypeMD(MD, size, DL);
-    if (NullTT.anyFloat(oval, DL)) {
+    // The address of a global holds no float, even where nothing here says what
+    // it is, as for a string in a struct whose other fields are used.
+    bool isAddress =
+        isa<Constant>(oval) && isa<GlobalValue>(getBaseObject(oval));
+    if (!isAddress && NullTT.anyFloat(oval, DL)) {
       if (NullTT.allFloat(oval, DL, /*anythingIsFloat*/ true))
         return Constant::getNullValue(getShadowType(oval->getType()));
       else {
@@ -7480,7 +7538,8 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
         // known not to contain a pointer, which may be initialized
         // outside of this function to contain other memory which
         // will not have a shadow within the current function.
-        if (CT.isKnown() && CT != BaseType::Pointer) {
+        if (CT.isKnown() && CT != BaseType::Pointer &&
+            !isAddressInInitializer(arg)) {
           bool seen = false;
           MemoryLocation
 #if LLVM_VERSION_MAJOR >= 12
@@ -12890,6 +12949,15 @@ llvm::CallInst *freeKnownAllocation(llvm::IRBuilder<> &builder,
                                     GradientUtils *gutils) {
   assert(isAllocationFunction(allocationfn, TLI));
 
+  // An argument of the allocation, where it is freed. Split Forward frees it
+  // after the allocation, where the argument is still at hand.
+  auto argument = [&](unsigned i) -> Value * {
+    auto arg = gutils->getNewFromOriginal(orig->getArgOperand(i));
+    return gutils->mode == DerivativeMode::ForwardModeSplit
+               ? arg
+               : gutils->lookupM(arg, builder);
+  };
+
   if (isRustAllocationFunction(allocationfn)) {
     Type *VoidTy = Type::getVoidTy(tofree->getContext());
     Type *IntPtrTy = orig->getType();
@@ -12905,13 +12973,10 @@ llvm::CallInst *freeKnownAllocation(llvm::IRBuilder<> &builder,
     Value *vals[3];
     vals[0] = builder.CreatePointerCast(tofree, IntPtrTy);
     // size
-    vals[1] = gutils->lookupM(
-        gutils->getNewFromOriginal(orig->getArgOperand(0)), builder);
+    vals[1] = argument(0);
     // alignment
-    vals[2] = gutils->lookupM(
-        gutils->getNewFromOriginal(orig->getArgOperand(1)), builder);
-    CallInst *freecall = cast<CallInst>(
-        CallInst::Create(FT, freevalue, vals, "", builder.GetInsertBlock()));
+    vals[2] = argument(1);
+    CallInst *freecall = builder.CreateCall(FT, freevalue, vals);
     freecall->setDebugLoc(debuglocation);
     if (isa<CallInst>(tofree) &&
         cast<CallInst>(tofree)->getAttributes().hasAttribute(
@@ -12920,8 +12985,6 @@ llvm::CallInst *freeKnownAllocation(llvm::IRBuilder<> &builder,
     }
     if (Function *F = dyn_cast<Function>(freevalue))
       freecall->setCallingConv(F->getCallingConv());
-    if (freecall->getParent() == nullptr)
-      builder.Insert(freecall);
     return freecall;
   }
   if (isGCAllocationFunction(allocationfn))
@@ -12934,8 +12997,7 @@ llvm::CallInst *freeKnownAllocation(llvm::IRBuilder<> &builder,
       if (ind == -1)
         vals.push_back(tofree);
       else
-        vals.push_back(gutils->lookupM(
-            gutils->getNewFromOriginal(orig->getArgOperand(ind)), builder));
+        vals.push_back(argument(ind));
     }
     auto tocall = getDeallocatorFnFromCall(orig);
     auto freecall = builder.CreateCall(tocall, vals);
@@ -12953,10 +13015,8 @@ llvm::CallInst *freeKnownAllocation(llvm::IRBuilder<> &builder,
                            ->getParent()
                            ->getOrInsertFunction("swift_release", FT)
                            .getCallee();
-    CallInst *freecall = cast<CallInst>(CallInst::Create(
-        FT, freevalue,
-        ArrayRef<Value *>(builder.CreatePointerCast(tofree, IntPtrTy)), "",
-        builder.GetInsertBlock()));
+    CallInst *freecall = builder.CreateCall(
+        FT, freevalue, {builder.CreatePointerCast(tofree, IntPtrTy)});
     freecall->setDebugLoc(debuglocation);
     if (isa<CallInst>(tofree) &&
         cast<CallInst>(tofree)->getAttributes().hasAttribute(
@@ -12965,8 +13025,6 @@ llvm::CallInst *freeKnownAllocation(llvm::IRBuilder<> &builder,
     }
     if (Function *F = dyn_cast<Function>(freevalue))
       freecall->setCallingConv(F->getCallingConv());
-    if (freecall->getParent() == nullptr)
-      builder.Insert(freecall);
     return freecall;
   }
 
@@ -13073,9 +13131,8 @@ llvm::CallInst *freeKnownAllocation(llvm::IRBuilder<> &builder,
                          ->getParent()
                          ->getOrInsertFunction(freename, FT)
                          .getCallee();
-  CallInst *freecall = cast<CallInst>(CallInst::Create(
-      FT, freevalue, {builder.CreatePointerCast(tofree, IntPtrTy)}, "",
-      builder.GetInsertBlock()));
+  CallInst *freecall = builder.CreateCall(
+      FT, freevalue, {builder.CreatePointerCast(tofree, IntPtrTy)});
   freecall->setDebugLoc(debuglocation);
   if (isa<CallInst>(tofree) &&
       cast<CallInst>(tofree)->getAttributes().hasAttribute(
@@ -13084,8 +13141,6 @@ llvm::CallInst *freeKnownAllocation(llvm::IRBuilder<> &builder,
   }
   if (Function *F = dyn_cast<Function>(freevalue))
     freecall->setCallingConv(F->getCallingConv());
-  if (freecall->getParent() == nullptr)
-    builder.Insert(freecall);
   return freecall;
 }
 

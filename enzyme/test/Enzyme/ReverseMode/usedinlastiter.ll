@@ -91,7 +91,7 @@ declare void @__enzyme_autodiff(i8*, float*, float*, float*, float*, i64* %l, i1
 
 ; CHECK: _ZNK11OuterStruct4sizeEv.exit:                    ; preds = %merge
 ; CHECK-NEXT:   %[[i0:.+]] = getelementptr inbounds i64, i64* %cond.lcssa_malloccache, i64 %iv
-; CHECK-NEXT:   store i64 %cond, i64* %[[i0]], align 8, !invariant.group ![[ig0:.+]]
+; CHECK-NEXT:   store i64 %cond, i64* %[[i0]], align 8
 ; CHECK-NEXT:   %cmp3.not233 = icmp eq i64 %cond, 0
 ; CHECK-NEXT:   br i1 %cmp3.not233, label %for.cond.cleanup4, label %for.cond6.preheader
 
@@ -163,7 +163,7 @@ declare void @__enzyme_autodiff(i8*, float*, float*, float*, float*, i64* %l, i1
 
 ; CHECK: invertfor.cond.cleanup4.loopexit:                 ; preds = %invertfor.cond.cleanup4
 ; CHECK-NEXT:   %[[i19:.+]] = getelementptr inbounds i64, i64* %cond.lcssa_malloccache, i64 %"iv'ac.0"
-; CHECK-NEXT:   %[[i22:.+]] = load i64, i64* %[[i19]], align 8, !invariant.group ![[ig0]]
+; CHECK-NEXT:   %[[i22:.+]] = load i64, i64* %[[i19]], align 8
 ; CHECK-NEXT:   %[[_unwrap12]] = add i64 %[[i22]], -1
 ; CHECK-NEXT:   br label %invertfor.cond6.preheader
 
@@ -172,7 +172,7 @@ declare void @__enzyme_autodiff(i8*, float*, float*, float*, float*, i64* %l, i1
 ; CHECK-NEXT:   %"sq'de.2" = phi float [ 0.000000e+00, %for.cond.cleanup ], [ %"sq'de.0", %incinvertfor.body ]
 ; CHECK-NEXT:   %"iv'ac.0" = phi i64 [ 9, %for.cond.cleanup ], [ %[[i5]], %incinvertfor.body ]
 ; CHECK-NEXT:   %[[qi19:.+]] = getelementptr inbounds i64, i64* %cond.lcssa_malloccache, i64 %"iv'ac.0"
-; CHECK-NEXT:   %[[qi22:.+]] = load i64, i64* %[[qi19]], align 8, !invariant.group ![[ig0]]
+; CHECK-NEXT:   %[[qi22:.+]] = load i64, i64* %[[qi19]], align 8
 ; CHECK-NEXT:   %cmp3.not233_unwrap = icmp eq i64 %[[qi22]], 0
 ; CHECK-NEXT:   br i1 %cmp3.not233_unwrap, label %mergeinvertfor.body2__ZNK11OuterStruct4sizeEv.exit, label %invertfor.cond.cleanup4.loopexit
 ; CHECK-NEXT: }
@@ -217,7 +217,7 @@ declare void @__enzyme_autodiff(i8*, float*, float*, float*, float*, i64* %l, i1
 
 ; BEFORE: _ZNK11OuterStruct4sizeEv.exit:                    ; preds = %merge
 ; TODO-NEXT:   %[[a0:.+]] = getelementptr inbounds i64, i64* %[[a14manual_lcssa10_malloccache]], i64 %iv
-; TODO-NEXT:   store i64 %[[a14manual_lcssa11]], i64* %[[a0]], align 8, !invariant.group ![[ig1:.+]]
+; TODO-NEXT:   store i64 %[[a14manual_lcssa11]], i64* %[[a0]], align 8
 ; BEFORE-NEXT:   %cmp3.not233 = icmp eq i64 %cond, 0
 ; BEFORE-NEXT:   br i1 %cmp3.not233, label %for.cond.cleanup4, label %for.cond6.preheader.preheader
 
@@ -226,7 +226,7 @@ declare void @__enzyme_autodiff(i8*, float*, float*, float*, float*, i64* %l, i1
 ; BEFORE-NEXT:   %mallocsize = mul nuw nsw i64 %cond, 4
 ; BEFORE-NEXT:   %[[malloccall5:.+]] = tail call noalias nonnull i8* @malloc(i64 %mallocsize)
 ; BEFORE-NEXT:   %[[a17_malloccache6:.+]] = bitcast i8* %[[malloccall5]] to float*
-; BEFORE-NEXT:   store float* %[[a17_malloccache6]], float** %[[i2]], align 4, !invariant.group ![[g1:[0-9]+]]
+; BEFORE-NEXT:   store float* %[[a17_malloccache6]], float** %[[i2]], align 4
 ; BEFORE-NEXT:   br label %for.cond6.preheader
 
 ; BEFORE: for.cond6.preheader:                              ; preds = %for.cond6.preheader, %for.cond6.preheader.preheader
@@ -238,18 +238,18 @@ declare void @__enzyme_autodiff(i8*, float*, float*, float*, float*, i64* %l, i1
 ; BEFORE-NEXT:   %[[iq:.+]] = getelementptr inbounds float*, float** %a17_malloccache, i64 %iv
 ; BEFORE-NEXT:   %[[a17_mc:.+]] = load float*, float** %[[iq]]
 ; BEFORE-NEXT:   %[[i3:.+]] = getelementptr inbounds float, float* %[[a17_mc]], i64 %iv3
-; BEFORE-NEXT:   store float %a17, float* %[[i3]], align 4, !invariant.group ![[g2:[0-9]+]]
+; BEFORE-NEXT:   store float %a17, float* %[[i3]], align 4
 ; BEFORE-NEXT:   %cmp3.not = icmp eq i64 %iv.next4, %cond
 ; BEFORE-NEXT:   br i1 %cmp3.not, label %for.cond.cleanup4.loopexit, label %for.cond6.preheader
 
 ; BEFORE: for.cond.cleanup4.loopexit:                       ; preds = %for.cond6.preheader
 ; BEFORE-NEXT:   %[[i4:.+]] = getelementptr inbounds i64, i64* %[[condmanual_lcssa16_malloccache]], i64 %iv
-; BEFORE-NEXT:   store i64 %cond, i64* %[[i4]], align 8, !invariant.group ![[g3:[0-9]+]]
+; BEFORE-NEXT:   store i64 %cond, i64* %[[i4]], align 8
 ; BEFORE-NEXT:   br label %for.cond.cleanup4
 
 ; BEFORE: for.cond.cleanup4:                                ; preds = %for.cond.cleanup4.loopexit, %_ZNK11OuterStruct4sizeEv.exit
 ; BEFORE-NEXT:   %[[ii1:.+]] = getelementptr inbounds i64, i64* %[[s0lcssa]], i64 %iv
-; BEFORE-NEXT:   store i64 %cond, i64* %[[ii1]], align 8, !invariant.group ![[g4:[0-9]+]]
+; BEFORE-NEXT:   store i64 %cond, i64* %[[ii1]], align 8
 ; BEFORE-NEXT:   %cmp.not = icmp eq i64 %iv.next, 10
 ; BEFORE-NEXT:   br i1 %cmp.not, label %for.cond.cleanup, label %for.body
 
@@ -289,7 +289,7 @@ declare void @__enzyme_autodiff(i8*, float*, float*, float*, float*, i64* %l, i1
 
 ; BEFORE: invertfor.cond6.preheader.preheader:              ; preds = %invertfor.cond6.preheader
 ; BEFORE-NEXT:   %[[qi2:.+]] = getelementptr inbounds float*, float** %a17_malloccache, i64 %"iv'ac.0"
-; BEFORE-NEXT:   %[[a13:.+]] = load float*, float** %[[qi2:.+]], align 8, !dereferenceable !{{[0-9]+}}, !invariant.group ![[g1]]
+; BEFORE-NEXT:   %[[a13:.+]] = load float*, float** %[[qi2:.+]], align 8, !dereferenceable !{{[0-9]+}}
 ; BEFORE-NEXT:   %[[a9:.+]] = bitcast float* %[[a13]] to i8*
 ; BEFORE-NEXT:   tail call void @free(i8* nonnull %[[a9]])
 ; BEFORE-NEXT:   br label %mergeinvertfor.body2__ZNK11OuterStruct4sizeEv.exit
@@ -302,9 +302,9 @@ declare void @__enzyme_autodiff(i8*, float*, float*, float*, float*, i64* %l, i1
 ; BEFORE-NEXT:   store float 0.000000e+00, float* %"out'", align 8
 ; BEFORE-NEXT:   %[[a11:.+]] = fadd fast float %"sq'de.1", %[[a10]]
 ; BEFORE-NEXT:   %[[a12:.+]] = getelementptr inbounds float*, float** %a17_malloccache, i64 %"iv'ac.0"
-; BEFORE-NEXT:   %[[a13_2:.+]] = load float*, float** %[[a12]], align 8, !dereferenceable !{{[0-9]+}}, !invariant.group ![[g1]]
+; BEFORE-NEXT:   %[[a13_2:.+]] = load float*, float** %[[a12]], align 8, !dereferenceable !{{[0-9]+}}
 ; BEFORE-NEXT:   %[[a14:.+]] = getelementptr inbounds float, float* %[[a13_2]], i64 %"iv3'ac.0"
-; BEFORE-NEXT:   %[[a15:.+]] = load float, float* %[[a14]], align 4, !invariant.group ![[g2]]
+; BEFORE-NEXT:   %[[a15:.+]] = load float, float* %[[a14]], align 4
 ; BEFORE-NEXT:   %[[m0diffea17:.+]] = fmul fast float %[[a11]], %[[a15]]
 ; BEFORE-NEXT:   %[[a16:.+]] = fadd fast float %"a17'de.1", %[[m0diffea17]]
 ; BEFORE-NEXT:   %[[m1diffea17:.+]] = fmul fast float %[[a11]], %[[a15]]
@@ -321,7 +321,7 @@ declare void @__enzyme_autodiff(i8*, float*, float*, float*, float*, i64* %l, i1
 
 ; BEFORE: invertfor.cond.cleanup4.loopexit:                 ; preds = %invertfor.cond.cleanup4
 ; BEFORE-NEXT:   %[[a22:.+]] = getelementptr inbounds i64, i64* %[[condmanual_lcssa16_malloccache]], i64 %"iv'ac.0"
-; BEFORE-NEXT:   %[[a23:.+]] = load i64, i64* %[[a22]], align 8, !invariant.group ![[g3]]
+; BEFORE-NEXT:   %[[a23:.+]] = load i64, i64* %[[a22]], align 8
 ; BEFORE-NEXT:   %[[_unwrap19]] = add i64 %[[a23]], -1
 ; BEFORE-NEXT:   br label %invertfor.cond6.preheader
 
@@ -330,7 +330,7 @@ declare void @__enzyme_autodiff(i8*, float*, float*, float*, float*, i64* %l, i1
 ; BEFORE-NEXT:   %"sq'de.2" = phi float [ 0.000000e+00, %for.cond.cleanup ], [ %"sq'de.0", %incinvertfor.body ]
 ; BEFORE-NEXT:   %"iv'ac.0" = phi i64 [ 9, %for.cond.cleanup ], [ %[[a6]], %incinvertfor.body ]
 ; BEFORE-NEXT:   %[[a24:.+]] = getelementptr inbounds i64, i64* %[[s0lcssa]], i64 %"iv'ac.0"
-; BEFORE-NEXT:   %[[a25:.+]] = load i64, i64* %[[a24]], align 8, !invariant.group ![[g4]]
+; BEFORE-NEXT:   %[[a25:.+]] = load i64, i64* %[[a24]], align 8
 ; BEFORE-NEXT:   %cmp3.not233_unwrap = icmp eq i64 %[[a25]], 0
 ; BEFORE-NEXT:   br i1 %cmp3.not233_unwrap, label %mergeinvertfor.body2__ZNK11OuterStruct4sizeEv.exit, label %invertfor.cond.cleanup4.loopexit
 ; BEFORE-NEXT: }

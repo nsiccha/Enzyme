@@ -274,7 +274,7 @@ attributes #8 = { noreturn nounwind }
 ; CHECK-NEXT:   %add = fadd fast double %a1, %mul2
 ; CHECK-NEXT:   store double %add, double* %x, align 8, !tbaa !
 ; CHECK-NEXT:   %0 = getelementptr inbounds double, double* %mul.i_malloccache, i64 %iv
-; CHECK-NEXT:   store double %mul.i, double* %0, align 8, !invariant.group ![[ig:[0-9]+]]
+; CHECK-NEXT:   store double %mul.i, double* %0, align 8
 ; CHECK-NEXT:   %cmp2 = icmp ne i64 %iv.next, 3
 ; CHECK-NEXT:   br i1 %cmp2, label %while.body.i.i.i, label %invertexit
 
@@ -291,7 +291,7 @@ attributes #8 = { noreturn nounwind }
 ; CHECK-NEXT:   %[[i2:.+]] = load double, double* %"x'ipa", align 8
 ; CHECK-NEXT:   store double 0.000000e+00, double* %"x'ipa", align 8
 ; CHECK-NEXT:   %[[i3:.+]] = getelementptr inbounds double, double* %mul.i_malloccache, i64 %"iv'ac.0"
-; CHECK-NEXT:   %[[i4:.+]] = load double, double* %[[i3]], align 8, !invariant.group ![[ig]]
+; CHECK-NEXT:   %[[i4:.+]] = load double, double* %[[i3]], align 8
 ; CHECK-NEXT:   %[[m0diffediv:.+]] = fmul fast double %[[i2]], %[[i4]]
 ; CHECK-NEXT:   %[[i5]] = fadd fast double %"div'de.0", %[[m0diffediv]]
 ; CHECK-NEXT:   %[[m1diffemuli:.+]] = fmul fast double %[[i2]], %div

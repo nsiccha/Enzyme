@@ -1005,7 +1005,7 @@ attributes #10 = { noreturn nounwind }
 ; CHECK-NEXT:   %0 = mul nuw nsw i64 %iv3, 4
 ; CHECK-NEXT:   %1 = add nuw nsw i64 %iv1, %0
 ; CHECK-NEXT:   %2 = getelementptr inbounds i64, i64* %"tdoub'ipl_malloccache", i64 %1
-; CHECK-NEXT:   store i64 %".cast'ipc", i64* %2, align 8, !invariant.group !42
+; CHECK-NEXT:   store i64 %".cast'ipc", i64* %2, align 8
 ; CHECK-NEXT:   br label %for.body.i.i.i.i.i.i.i.i
 
 ; CHECK: for.body.i.i.i.i.i.i.i.i:                         ; preds = %for.body.i.i.i.i.i.i.i.i, %for.body5.i.i.i.i.i.i.i.i.i.i
@@ -1017,7 +1017,7 @@ attributes #10 = { noreturn nounwind }
 ; CHECK-NEXT:   %3 = mul nuw nsw i64 %iv5, 16
 ; CHECK-NEXT:   %4 = add nuw nsw i64 %1, %3
 ; CHECK-NEXT:   %5 = getelementptr inbounds double, double* %val_malloccache, i64 %4
-; CHECK-NEXT:   store double %val, double* %5, align 8, !invariant.group !43
+; CHECK-NEXT:   store double %val, double* %5, align 8
 ; CHECK-NEXT:   %cmp.i.i.i15.i.i.i.i.i = icmp ne i64 %iv.next6, 4
 ; CHECK-NEXT:   br i1 %cmp.i.i.i15.i.i.i.i.i, label %for.body.i.i.i.i.i.i.i.i, label %_ZNK5Eigen9DenseBaseINS_13CwiseBinaryOpINS_8internal17scalar_product_opIddEEKNS_9TransposeIKNS_5BlockIKNS_6MatrixIdLin1ELin1ELi0ELin1ELin1EEELi1ELin1ELb0EEEEEKNS6_IS9_Lin1ELi1ELb1EEEEEE5reduxINS2_13scalar_sum_opIddEEEEdRKT_.exit.i.i.i.i.i.i
 
@@ -1084,7 +1084,7 @@ attributes #10 = { noreturn nounwind }
 ; CHECK-NEXT:   %19 = mul nuw nsw i64 %"iv5'ac.0", 16
 ; CHECK-NEXT:   %20 = add nuw nsw i64 %18, %19
 ; CHECK-NEXT:   %21 = getelementptr inbounds double, double* %val_malloccache, i64 %20
-; CHECK-NEXT:   %22 = load double, double* %21, align 8, !invariant.group !43, !enzyme_fromcache !44
+; CHECK-NEXT:   %22 = load double, double* %21, align 8{{(, !invariant.group ![0-9]+)?}}, !enzyme_fromcache !44
 ; CHECK-NEXT:   %23 = fadd fast double %22, %22
 ; CHECK-NEXT:   %24 = fmul fast double %23, %differeturn
 ; CHECK-NEXT:   %25 = getelementptr inbounds i64, i64* %"tdoub'ipl_malloccache", i64 %18

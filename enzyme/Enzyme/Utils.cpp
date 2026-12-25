@@ -504,7 +504,10 @@ bool attributeKnownFunctions(llvm::Function &F) {
 #endif
   }
   if (F.getName() == "frexp" || F.getName() == "frexpf" ||
-      F.getName() == "frexpl") {
+      F.getName() == "frexpl" ||
+      ((F.getName() == "modf" || F.getName() == "modff" ||
+        F.getName() == "modfl") &&
+       F.getFunctionType()->getNumParams() == 2)) {
     changed = true;
 #if LLVM_VERSION_MAJOR >= 16
     F.setOnlyAccessesArgMemory();

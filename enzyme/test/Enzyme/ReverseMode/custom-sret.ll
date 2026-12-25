@@ -56,7 +56,7 @@ declare void @__enzyme_autodiff(...)
 ; CHECK: define internal %struct.TapeAndComplex @fixaugment_myblas_cdot_fwd(%struct.complex* %arg0, %struct.complex* %arg1, %struct.complex* %arg2, %struct.complex* %arg3, i32 %arg4, i32 %arg5)
 ; CHECK-NEXT: entry:
 ; CHECK-NEXT:   %0 = alloca %struct.TapeAndComplex, align 8
-; CHECK-NEXT:   call void @myblas_cdot_fwd(%struct.TapeAndComplex* %0, %struct.complex* %arg0, %struct.complex* %arg1, %struct.complex* %arg2, %struct.complex* %arg3, i32 %arg4, i32 %arg5)
+; CHECK-NEXT:   call void @myblas_cdot_fwd(%struct.TapeAndComplex* sret(%struct.TapeAndComplex) %0, %struct.complex* %arg0, %struct.complex* %arg1, %struct.complex* %arg2, %struct.complex* %arg3, i32 %arg4, i32 %arg5)
 ; CHECK-NEXT:   %1 = load %struct.TapeAndComplex, %struct.TapeAndComplex* %0, align 8
 ; CHECK-NEXT:   ret %struct.TapeAndComplex %1
 ; CHECK-NEXT: }

@@ -37,7 +37,7 @@ declare dso_local void @__enzyme_autodiff(i8*, double*, double*, i32*) local_unn
 ; CHECK-NEXT:   br i1 %tmp, label %invert.critedge, label %bb2
 
 ; CHECK: bb2:                                              ; preds = %0
-; CHECK-NEXT:   %tmp3 = load i32, i32* %arg1, align 4, !alias.scope ![[ARG1_SC:[0-9]+]], !noalias ![[NA1_SC:[0-9]+]], !invariant.group ![[INVG:[0-9]+]]
+; CHECK-NEXT:   %tmp3 = load i32, i32* %arg1, align 4, !alias.scope ![[ARG1_SC:[0-9]+]], !noalias ![[NA1_SC:[0-9]+]]
 ; CHECK-NEXT:   %tmp4 = sitofp i32 %tmp3 to double
 ; CHECK-NEXT:   br label %bb5
 
@@ -81,7 +81,7 @@ declare dso_local void @__enzyme_autodiff(i8*, double*, double*, i32*) local_unn
 ; CHECK-NEXT:   br label %invertbb5
 
 ; CHECK: invertbb12.loopexit:                              ; preds = %bb12
-; CHECK-NEXT:   %tmp3_unwrap = load i32, i32* %arg1, align 4, !alias.scope ![[ARG1_SC]], !noalias ![[NA1_SC]], !invariant.group ![[INVG]]
+; CHECK-NEXT:   %tmp3_unwrap = load i32, i32* %arg1, align 4, !alias.scope ![[ARG1_SC]], !noalias ![[NA1_SC]]
 ; CHECK-NEXT:   %tmp4_unwrap = sitofp i32 %tmp3_unwrap to double
 ; CHECK-NEXT:   br label %invertbb5
 ; CHECK-NEXT: }

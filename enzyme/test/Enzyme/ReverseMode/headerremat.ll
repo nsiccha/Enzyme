@@ -120,7 +120,7 @@ declare void @_Z17__enzyme_autodiffPFddPdEz(double (double, double*)*, ...)
 ; CHECK-NEXT:   %i15 = fmul double %i14, %i12
 ; CHECK-NEXT:   store double %i15, double* %i13, align 8
 ; CHECK-NEXT:   %0 = getelementptr inbounds double, double* %i7_malloccache, i64 %iv
-; CHECK-NEXT:   store double %i7, double* %0, align 8, !invariant.group ![[g0:[0-9]+]]
+; CHECK-NEXT:   store double %i7, double* %0, align 8
 ; CHECK-NEXT:   %i17 = fdiv double %i7, 8.000000e-01
 ; CHECK-NEXT:   %i18 = fmul double %i17, 2.500000e-01
 ; CHECK-NEXT:   %i20 = icmp eq i64 %iv.next, 10
@@ -148,7 +148,7 @@ declare void @_Z17__enzyme_autodiffPFddPdEz(double (double, double*)*, ...)
 ; CHECK-NEXT:   %[[i3:.+]] = load double, double* %"i13'ipg_unwrap", align 8
 ; DCE-NEXT:   store double 0.000000e+00, double* %"i13'ipg_unwrap", align 8
 ; CHECK:   %[[i4:.+]] = getelementptr inbounds double, double* %i7_malloccache, i64 %"iv'ac.0"
-; CHECK-NEXT:   %[[i5:.+]] = load double, double* %[[i4]], align 8, !invariant.group ![[g0]]
+; CHECK-NEXT:   %[[i5:.+]] = load double, double* %[[i4]], align 8
 ; CHECK-NEXT:   %i9_unwrap = fptosi double %[[i5]] to i32
 ; CHECK-NEXT:   %[[i6:.+]] = icmp ne i64 %"iv'ac.0", 0
 ; CHECK-NEXT:   br i1 %[[i6:.+]], label %invertbb5_phirc, label %invertbb5_phimerge
@@ -156,7 +156,7 @@ declare void @_Z17__enzyme_autodiffPFddPdEz(double (double, double*)*, ...)
 ; CHECK: invertbb5_phirc:                                  ; preds = %invertbb5
 ; CHECK-NEXT:   %[[i7:.+]] = sub nuw i64 %"iv'ac.0", 1
 ; CHECK-NEXT:   %[[i8:.+]] = getelementptr inbounds double, double* %i7_malloccache, i64 %[[i7]]
-; CHECK-NEXT:   %[[i9:.+]] = load double, double* %[[i8]], align 8, !invariant.group ![[g0]]
+; CHECK-NEXT:   %[[i9:.+]] = load double, double* %[[i8]], align 8
 ; CHECK-NEXT:   %i17_unwrap = fdiv double %[[i9]], 8.000000e-01
 ; CHECK-NEXT:   %i18_unwrap = fmul double %i17_unwrap, 2.500000e-01
 ; CHECK-NEXT:   br label %invertbb5_phimerge

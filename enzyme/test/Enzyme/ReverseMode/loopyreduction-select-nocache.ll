@@ -66,7 +66,7 @@ declare void @__enzyme_reverse(...)
 ; CHECK-NEXT:   %xi = load double, ptr %p, align 8{{.*}}
 ; CHECK-NEXT:   %c = fcmp olt double %m, %xi
 ; CHECK-NEXT:   %[[cptr:.+]] = getelementptr inbounds {{(nuw )?}}i1, ptr %[[ccache]], i64 %iv
-; CHECK-NEXT:   store i1 %c, ptr %[[cptr]], align 1, !alias.scope !{{[0-9]+}}, !invariant.group
+; CHECK-NEXT:   store i1 %c, ptr %[[cptr]], align 1, !alias.scope !{{[0-9]+}}
 ; CHECK-NEXT:   %m.next = select i1 %c, double %xi, double %m
 ; CHECK-NEXT:   %i.next = add nuw i64 %iv.next, 1
 ; CHECK-NEXT:   %done = icmp eq i64 %i.next, %n
@@ -94,7 +94,7 @@ declare void @__enzyme_reverse(...)
 ; CHECK-NEXT:   %iv = phi i64 [ %iv.next, %loop ], [ 0, %entry ]
 ; CHECK-NEXT:   %iv.next = add nuw nsw i64 %iv, 1
 ; CHECK-NEXT:   %[[rcptr:.+]] = getelementptr inbounds {{(nuw )?}}i1, ptr %truetape, i64 %iv
-; CHECK-NEXT:   %c = load i1, ptr %[[rcptr]], align 1, !alias.scope !{{[0-9]+}}, !invariant.group
+; CHECK-NEXT:   %c = load i1, ptr %[[rcptr]], align 1, !alias.scope !{{[0-9]+}}
 ; CHECK-NEXT:   %[[idxn]] = select i1 %c, i64 %iv.next, i64 %[[idx]]
 ; CHECK-NEXT:   %i.next = add nuw i64 %iv.next, 1
 ; CHECK-NEXT:   %done = icmp eq i64 %i.next, %n

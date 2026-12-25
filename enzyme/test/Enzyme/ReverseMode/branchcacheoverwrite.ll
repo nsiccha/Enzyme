@@ -154,14 +154,14 @@ declare double @__enzyme_autodiff(...)
 ; does the load.
 ; CHECK-LABEL: define internal { double } @diffelatearms(
 ; CHECK: armA:
-; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1, !invariant.group ![[phigroup:[0-9]+]]
-; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1, !invariant.group ![[armgroup:[0-9]+]]
+; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1
+; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1
 ; CHECK-NEXT:   br label %merge
 ; CHECK: armD:
-; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1, !invariant.group ![[phigroup]]
-; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1, !invariant.group ![[armgroup]]
+; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1
+; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1
 ; CHECK-NEXT:   br label %merge
 ; CHECK: invertmerge:
-; CHECK:   load i8, {{i8\*|ptr}} %{{[0-9]+}}, align 1, !invariant.group ![[phigroup]]
-; CHECK:   %[[arm2:.+]] = load i8, {{i8\*|ptr}} %{{[0-9]+}}, align 1, !invariant.group ![[armgroup]]
+; CHECK:   load i8, {{i8\*|ptr}} %{{[0-9]+}}, align 1
+; CHECK:   %[[arm2:.+]] = load i8, {{i8\*|ptr}} %{{[0-9]+}}, align 1
 ; CHECK-NEXT:   switch i8 %[[arm2]], label %invert
