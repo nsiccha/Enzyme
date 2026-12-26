@@ -5578,7 +5578,7 @@ static void separateIntegerParts(Function *F) {
     B.SetCurrentDebugLocation(CI->getDebugLoc());
     auto AS = ptr->getType()->getPointerAddressSpace();
     B.CreateStore(B.CreateLoad(T, slot),
-                  B.CreatePointerCast(ptr, PointerType::get(T, AS)));
+                  B.CreatePointerCast(ptr, getPointerType(T, AS)));
   }
 }
 
