@@ -7118,7 +7118,13 @@ public:
     // A constant native pointer has no such shadow. Diagnose it before argument
     // classification tries to duplicate inactive allocations (or interpret the
     // native address as a derivative-function structure).
-    if (foreignFunction && gutils->isConstantValue(call.getCalledOperand())) {
+    // The passes that such a function structure holds take one shadow, except in
+    // forward mode.
+    const bool severalShadows = gutils->getWidth() > 1 &&
+                                Mode != DerivativeMode::ForwardMode &&
+                                Mode != DerivativeMode::ForwardModeError;
+    if (foreignFunction && (severalShadows || gutils->isConstantValue(
+                                                  call.getCalledOperand()))) {
       // The augmented primal must follow the original control flow. An error
       // about a missing reverse derivative belongs in the reverse pass: raising
       // it here can activate a primal exception handler and silently return the
@@ -7132,9 +7138,14 @@ public:
           getForwardBuilder(Builder2);
         std::string str;
         raw_string_ostream ss(str);
-        ss << "No derivative available for indirect call through an inactive "
-              "function pointer: "
-           << call;
+        if (severalShadows)
+          ss << "Cannot differentiate a call through a function pointer for "
+                "several shadows at once (enzyme_width), except in forward "
+                "mode: ";
+        else
+          ss << "No derivative available for indirect call through an inactive "
+                "function pointer: ";
+        ss << call;
         EmitNoDerivativeError(ss.str(), call, gutils, Builder2);
       }
       auto found = gutils->invertedPointers.find(&call);

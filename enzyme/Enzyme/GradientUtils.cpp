@@ -6525,7 +6525,7 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
     if (customRule) {
       auto passes = Logic.CreateAnonymousRulePasses(
           fn, augdata, cast<Function>(newf), tapeType, types, retType,
-          returnUsed, shadowReturnUsed);
+          returnUsed, shadowReturnUsed, width);
       if (!passes.first) {
         std::string s;
         llvm::raw_string_ostream ss(s);
@@ -6545,7 +6545,11 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
         StructType::get(newf->getContext(),
                         {augmented->getType(), newf->getType()}),
         {augmented, newf});
-    std::string globalname = ("_enzyme_reverse_" + fn->getName() + "'").str();
+    // The passes of a rule for several shadows differ from those for one.
+    std::string prefix = "_enzyme_reverse";
+    if (customRule && width > 1)
+      prefix += std::to_string(width);
+    std::string globalname = (prefix + "_" + fn->getName() + "'").str();
     auto GV = fn->getParent()->getNamedValue(globalname);
 
     if (GV == nullptr) {

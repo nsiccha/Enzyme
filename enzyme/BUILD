@@ -234,6 +234,7 @@ cc_library(
     name = "EnzymeDiffCore",
     srcs = [
         "Enzyme/ActivityAnalysis.cpp",
+        "Enzyme/BatchedRules.cpp",
         "Enzyme/CallDerivatives.cpp",
         "Enzyme/DiffeGradientUtils.cpp",
         "Enzyme/DifferentialUseAnalysis.cpp",
@@ -296,6 +297,7 @@ cc_library(
             "Enzyme/MustExitScalarEvolution.cpp",
             "Enzyme/PoolAllocations.cpp",
             "Enzyme/ActivityAnalysis.cpp",
+            "Enzyme/BatchedRules.cpp",
             "Enzyme/EnzymeLogic.cpp",
             "Enzyme/Utils.cpp",
             "Enzyme/FunctionUtils.cpp",

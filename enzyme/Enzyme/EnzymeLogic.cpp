@@ -4028,7 +4028,8 @@ getDefaultFunctionTypeForAugmentation(FunctionType *called, bool returnUsed,
 //! assuming not top level
 std::pair<SmallVector<Type *, 4>, SmallVector<Type *, 4>>
 getDefaultFunctionTypeForGradient(FunctionType *called, DIFFE_TYPE retType,
-                                  ArrayRef<DIFFE_TYPE> tys) {
+                                  ArrayRef<DIFFE_TYPE> tys,
+                                  unsigned width = 1) {
   SmallVector<Type *, 4> args;
   SmallVector<Type *, 4> outs;
 
@@ -4040,11 +4041,11 @@ getDefaultFunctionTypeForGradient(FunctionType *called, DIFFE_TYPE retType,
     case DIFFE_TYPE::CONSTANT:
       break;
     case DIFFE_TYPE::OUT_DIFF:
-      outs.push_back(argType);
+      outs.push_back(GradientUtils::getShadowType(argType, width));
       break;
     case DIFFE_TYPE::DUP_ARG:
     case DIFFE_TYPE::DUP_NONEED:
-      args.push_back(argType);
+      args.push_back(GradientUtils::getShadowType(argType, width));
       break;
     }
     i++;
@@ -4053,7 +4054,7 @@ getDefaultFunctionTypeForGradient(FunctionType *called, DIFFE_TYPE retType,
   auto ret = called->getReturnType();
 
   if (retType == DIFFE_TYPE::OUT_DIFF) {
-    args.push_back(ret);
+    args.push_back(GradientUtils::getShadowType(ret, width));
   }
 
   return std::pair<SmallVector<Type *, 4>, SmallVector<Type *, 4>>(args, outs);
@@ -4061,7 +4062,8 @@ getDefaultFunctionTypeForGradient(FunctionType *called, DIFFE_TYPE retType,
 
 //! assuming not top level
 std::pair<SmallVector<Type *, 4>, SmallVector<Type *, 4>>
-getDefaultFunctionTypeForGradient(FunctionType *called, DIFFE_TYPE retType) {
+getDefaultFunctionTypeForGradient(FunctionType *called, DIFFE_TYPE retType,
+                                  unsigned width) {
   SmallVector<DIFFE_TYPE, 4> act;
   for (auto &argType : called->params()) {
 
@@ -4071,7 +4073,7 @@ getDefaultFunctionTypeForGradient(FunctionType *called, DIFFE_TYPE retType) {
       act.push_back(DIFFE_TYPE::DUP_ARG);
     }
   }
-  return getDefaultFunctionTypeForGradient(called, retType, act);
+  return getDefaultFunctionTypeForGradient(called, retType, act, width);
 }
 
 /// Appends the scalar leaves of \p T (floating-point, integer and pointer
@@ -5632,7 +5634,7 @@ static void takeArgumentsLike(Function *NewF, Function *todiff,
 std::pair<Function *, Function *> EnzymeLogic::CreateAnonymousRulePasses(
     Function *todiff, const AugmentedReturn &aug, Function *rev, Type *tapeType,
     ArrayRef<DIFFE_TYPE> constant_args, DIFFE_TYPE retType, bool returnUsed,
-    bool shadowReturnUsed) {
+    bool shadowReturnUsed, unsigned width) {
   auto &C = todiff->getContext();
   auto M = todiff->getParent();
   auto anonymous = getInt8PtrTy(C);
@@ -5687,7 +5689,8 @@ std::pair<Function *, Function *> EnzymeLogic::CreateAnonymousRulePasses(
     used.push_back(AugmentedStruct::Return);
   }
   if (shadowReturnUsed) {
-    results.push_back(todiff->getReturnType());
+    results.push_back(
+        GradientUtils::getShadowType(todiff->getReturnType(), width));
     used.push_back(AugmentedStruct::DifferentialReturn);
   }
   for (auto which : used)
@@ -5729,7 +5732,8 @@ std::pair<Function *, Function *> EnzymeLogic::CreateAnonymousRulePasses(
     params.pop_back();
   params.push_back(anonymous);
   auto gradients = getDefaultFunctionTypeForGradient(todiff->getFunctionType(),
-                                                     retType, constant_args)
+                                                     retType, constant_args,
+                                                     width)
                        .second;
   Function *bwd = pass(StructType::get(C, gradients), params, "anongradient_");
   {
@@ -5854,6 +5858,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
     found = AugmentedCachedFunctions.find(tup);
   }
   if (found != AugmentedCachedFunctions.end()) {
+    checkBatchedRule(context, todiff, found->second.fn);
     return found->second;
   }
 
@@ -5919,6 +5924,61 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
     assert(md2->getNumOperands() == 1);
     auto gvemd = cast<ConstantAsMetadata>(md2->getOperand(0));
     auto foundcalled = cast<Function>(gvemd->getValue());
+
+    // A rule written for one shadow is called once per shadow, each time with
+    // its own tape.
+    if (width > 1 &&
+        !ruleTakesShadowArrays(*todiff, /*Forward*/ false, width)) {
+      auto &one = CreateAugmentedPrimal(
+          context, todiff, retType, constant_args, TA, returnUsed,
+          shadowReturnUsed, oldTypeInfo_, subsequent_calls_may_write,
+          _overwritten_args, nowrite_shadows, forceAnonymousTape,
+          runtimeActivity, strongZero, /*width*/ 1, AtomicAdd, omp,
+          /*callerProvidesStorage*/ false, subsequent_write_tags, disjointViews,
+          constantOriginArgs, constantOriginFields);
+      auto parameters = batchedRuleParameters(constant_args, /*DiffeRet*/ false,
+                                              /*Tape*/ false);
+      // The caller reports a rule with a wrong number of parameters, as it does
+      // for one shadow.
+      if (one.fn->arg_size() != parameters.size())
+        return one;
+
+      SmallVector<BatchedRuleResult, 3> results;
+      std::map<AugmentedStruct, int> returnMapping;
+      int tapeIndex = -2, resultIndex = -2, shadowIndex = -2;
+      for (auto kind : {AugmentedStruct::Tape, AugmentedStruct::Return,
+                        AugmentedStruct::DifferentialReturn}) {
+        auto idx = one.returns.find(kind);
+        if (idx == one.returns.end())
+          continue;
+        // This is how the result of a function that returns nothing is given.
+        if (one.fn->getReturnType()->isVoidTy()) {
+          returnMapping[kind] = -1;
+          continue;
+        }
+        if (kind == AugmentedStruct::Tape)
+          tapeIndex = idx->second;
+        if (kind == AugmentedStruct::Return)
+          resultIndex = idx->second;
+        if (kind == AugmentedStruct::DifferentialReturn)
+          shadowIndex = idx->second;
+        returnMapping[kind] = one.returns.size() == 1 ? -1 : results.size();
+        results.push_back({idx->second, kind != AugmentedStruct::Return});
+      }
+      Function *batched = createBatchedRule(
+          *todiff, *one.fn, parameters, results, /*ReturnStruct*/ false, width,
+          "batchaugment_" + todiff->getName());
+      BatchedRules[batched] = analyzeBatchedRule(
+          *this, *todiff, *one.fn, parameters, /*TakesTape*/ false, tapeIndex,
+          resultIndex, shadowIndex, /*Augmented*/ nullptr,
+          "augmented forward pass");
+      checkBatchedRule(context, todiff, batched);
+      return insert_or_assign<AugmentedCacheKey, AugmentedReturn>(
+                 AugmentedCachedFunctions, tup,
+                 AugmentedReturn(batched, nullptr, {}, returnMapping, {}, {},
+                                 constant_args, shadowReturnUsed))
+          ->second;
+    }
 
     bool hasconstant = false;
     for (auto v : constant_args) {
@@ -7773,8 +7833,10 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
   Function *prevFunction = nullptr;
   if (ReverseCachedFunctions.find(key) != ReverseCachedFunctions.end()) {
     prevFunction = ReverseCachedFunctions.find(key)->second;
-    if (!hasMetadata(prevFunction, "enzyme_placeholder"))
+    if (!hasMetadata(prevFunction, "enzyme_placeholder")) {
+      checkBatchedRule(context, key.todiff, prevFunction);
       return prevFunction;
+    }
     if (augmenteddata && !augmenteddata->isComplete)
       return prevFunction;
   }
@@ -7875,7 +7937,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
     if (key.mode == DerivativeMode::ReverseModeCombined) {
       auto res = getDefaultFunctionTypeForGradient(
           key.todiff->getFunctionType(),
-          /*retType*/ key.retType, key.constant_args);
+          /*retType*/ key.retType, key.constant_args, key.width);
 
       // A caller that uses the original value reads it before the gradients.
       SmallVector<Type *, 4> outs;
@@ -7999,6 +8061,14 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
       }
       auto revcal = createCustomRuleCall(bb, revfn, revargs);
 
+      // Both passes were checked for this call. Another one needs what either
+      // of them does.
+      for (Function *pass : {aug.fn, revfn}) {
+        auto batched = BatchedRules.find(pass);
+        if (batched != BatchedRules.end())
+          BatchedRules[NewF].Conflicts.append(batched->second.Conflicts);
+      }
+
       if (primal) {
         Value *ret = bb.CreateInsertValue(UndefValue::get(FRetTy), primal, {0});
         for (unsigned i = 0; i < res.second.size(); i++)
@@ -8015,6 +8085,92 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
 
       return insert_or_assign2<ReverseCacheKey, Function *>(
                  ReverseCachedFunctions, key, NewF)
+          ->second;
+    }
+
+    // A rule written for one shadow is called once per shadow, each time with
+    // the tape that its augmented forward pass returned for that shadow.
+    if (key.width > 1 && !key.returnUsed && key.freeMemory &&
+        !ruleTakesShadowArrays(*key.todiff, /*Forward*/ false, key.width)) {
+      Type *tapeType = nullptr;
+      if (key.additionalType) {
+        auto tapes = dyn_cast<ArrayType>(key.additionalType);
+        if (!tapes || tapes->getNumElements() != key.width) {
+          // The augmented forward pass was not called once per shadow.
+          std::string s =
+              "Cannot use the custom rule of " +
+              llvm::demangle(key.todiff->getName().str()) +
+              " for several shadows at once (enzyme_width): its augmented "
+              "forward pass has the wrong number of parameters";
+          if (!EmitNoDerivativeError(s, key.todiff, context))
+            EmitFailure("NoDerivative", key.todiff->getSubprogram(), key.todiff,
+                        s);
+          auto res = getDefaultFunctionTypeForGradient(
+              key.todiff->getFunctionType(), key.retType, key.constant_args,
+              key.width);
+          res.first.push_back(key.additionalType);
+          Type *RetTy =
+              res.second.empty()
+                  ? Type::getVoidTy(key.todiff->getContext())
+                  : StructType::get(key.todiff->getContext(), {res.second});
+          Function *NewF = Function::Create(
+              FunctionType::get(RetTy, res.first, false),
+              Function::LinkageTypes::InternalLinkage,
+              "badgradient_" + key.todiff->getName(), key.todiff->getParent());
+          IRBuilder<> bb(BasicBlock::Create(NewF->getContext(), "entry", NewF));
+          bb.CreateUnreachable();
+          return insert_or_assign2<ReverseCacheKey, Function *>(
+                     ReverseCachedFunctions, key, NewF)
+              ->second;
+        }
+        tapeType = tapes->getElementType();
+      }
+      // Which augmented forward pass is given does not matter to the reverse
+      // pass of a rule, so the one for all shadows will do.
+      Function *one = CreatePrimalAndGradient(
+          context,
+          (ReverseCacheKey){.todiff = key.todiff,
+                            .retType = key.retType,
+                            .constant_args = key.constant_args,
+                            .subsequent_calls_may_write =
+                                key.subsequent_calls_may_write,
+                            .overwritten_args = key.overwritten_args,
+                            .returnUsed = false,
+                            .shadowReturnUsed = false,
+                            .mode = DerivativeMode::ReverseModeGradient,
+                            .width = 1,
+                            .freeMemory = key.freeMemory,
+                            .AtomicAdd = key.AtomicAdd,
+                            .additionalType = tapeType,
+                            .forceAnonymousTape = key.forceAnonymousTape,
+                            .typeInfo = key.typeInfo,
+                            .runtimeActivity = key.runtimeActivity,
+                            .strongZero = key.strongZero},
+          TA, augmenteddata, omp);
+      auto parameters = batchedRuleParameters(
+          key.constant_args, key.retType == DIFFE_TYPE::OUT_DIFF,
+          tapeType != nullptr);
+      if (!one || one->arg_size() != parameters.size())
+        return one;
+
+      SmallVector<BatchedRuleResult, 3> results;
+      if (auto ST = dyn_cast<StructType>(one->getReturnType()))
+        for (unsigned i = 0; i < ST->getNumElements(); i++)
+          results.push_back({(int)i, /*PerShadow*/ true});
+      Function *batched =
+          createBatchedRule(*key.todiff, *one, parameters, results,
+                            /*ReturnStruct*/ !results.empty(), key.width,
+                            "batchgradient_" + key.todiff->getName());
+      auto augmented = augmenteddata ? BatchedRules.find(augmenteddata->fn)
+                                     : BatchedRules.end();
+      BatchedRules[batched] = analyzeBatchedRule(
+          *this, *key.todiff, *one, parameters, tapeType != nullptr,
+          /*TapeIndex*/ -2, /*ResultIndex*/ -2, /*ShadowIndex*/ -2,
+          augmented == BatchedRules.end() ? nullptr : &augmented->second,
+          "reverse pass");
+      checkBatchedRule(context, key.todiff, batched);
+      return insert_or_assign2<ReverseCacheKey, Function *>(
+                 ReverseCachedFunctions, key, batched)
           ->second;
     }
 
@@ -8258,7 +8414,9 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
     if (!key.returnUsed && key.freeMemory) {
       auto res =
           getDefaultFunctionTypeForGradient(key.todiff->getFunctionType(),
-                                            /*retType*/ key.retType);
+                                            /*retType*/ key.retType, key.width);
+      Type *diffeRetTy =
+          GradientUtils::getShadowType(key.todiff->getReturnType(), key.width);
       assert(augmenteddata);
       bool badDiffRet = false;
       bool hasTape = true;
@@ -8273,7 +8431,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
         res.first.push_back(key.additionalType);
         if (key.retType == DIFFE_TYPE::OUT_DIFF) {
           if ((foundcalled->arg_begin() + (tapeArg - 1))->getType() !=
-              key.todiff->getReturnType())
+              diffeRetTy)
             badDiffRet = true;
         }
       } else if (foundcalled->arg_size() == res.first.size() &&
@@ -8281,7 +8439,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
         if (key.retType == DIFFE_TYPE::OUT_DIFF) {
           auto lastarg = foundcalled->arg_end();
           lastarg--;
-          if (lastarg->getType() != key.todiff->getReturnType())
+          if (lastarg->getType() != diffeRetTy)
             badDiffRet = true;
         }
         hasTape = false;
@@ -9116,7 +9274,9 @@ Function *EnzymeLogic::CreateForwardDiff(
                          subsequent_write_tags};
 
   if (ForwardCachedFunctions.find(tup) != ForwardCachedFunctions.end()) {
-    return ForwardCachedFunctions.find(tup)->second;
+    auto prevFunction = ForwardCachedFunctions.find(tup)->second;
+    checkBatchedRule(context, todiff, prevFunction);
+    return prevFunction;
   }
 
   TargetLibraryInfo &TLI = PPC.FAM.getResult<TargetLibraryAnalysis>(*todiff);
@@ -9204,6 +9364,67 @@ Function *EnzymeLogic::CreateForwardDiff(
             llvm::MDTuple::get(todiff->getContext(),
                                {llvm::ValueAsMetadata::get(NewF)}));
       }
+    }
+
+    // A constant argument other than a number has no shadow to give the rule,
+    // which is then not used (below).
+    bool constantsAreNumbers = true;
+    for (auto &&[arg, act] : llvm::zip(todiff->args(), constant_args))
+      if (act == DIFFE_TYPE::CONSTANT) {
+        auto TT = oldTypeInfo.Arguments.find(&arg)->second[{-1}];
+        if (!TT.isFloat() && TT != BaseType::Integer)
+          constantsAreNumbers = false;
+      }
+    bool takesTape =
+        augmenteddata && augmenteddata->returns.find(AugmentedStruct::Tape) !=
+                             augmenteddata->returns.end();
+
+    // A rule written for one shadow is called once per shadow.
+    if (width > 1 && constantsAreNumbers &&
+        !ruleTakesShadowArrays(*todiff, /*Forward*/ mode !=
+                                            DerivativeMode::ForwardModeSplit,
+                               width)) {
+      Type *tapeType = nullptr;
+      if (takesTape)
+        if (auto tapes = dyn_cast_or_null<ArrayType>(additionalArg))
+          tapeType = tapes->getElementType();
+      Function *one = CreateForwardDiff(
+          context, todiff, retType, constant_args, TA, returnUsed, mode,
+          freeMemory, runtimeActivity, strongZero, /*width*/ 1, tapeType,
+          oldTypeInfo_, subsequent_calls_may_write, _overwritten_args,
+          augmenteddata, omp, subsequent_write_tags);
+      auto parameters =
+          batchedRuleParameters(constant_args, /*DiffeRet*/ false, takesTape);
+      if (!one || one->arg_size() != parameters.size())
+        return one;
+
+      SmallVector<BatchedRuleResult, 2> results;
+      bool active = retType != DIFFE_TYPE::CONSTANT;
+      int resultIndex = -2, shadowIndex = -2;
+      if (returnUsed && active) {
+        auto ST = dyn_cast<StructType>(one->getReturnType());
+        if (!ST || ST->getNumElements() != 2)
+          return one;
+        results.push_back({0, /*PerShadow*/ false});
+        results.push_back({1, /*PerShadow*/ true});
+        resultIndex = 0;
+        shadowIndex = 1;
+      } else if (returnUsed || active) {
+        results.push_back({-1, /*PerShadow*/ active});
+        (active ? shadowIndex : resultIndex) = -1;
+      }
+      Function *batched = createBatchedRule(
+          *todiff, *one, parameters, results, /*ReturnStruct*/ false, width,
+          "batchderivative_" + todiff->getName());
+      auto augmented = augmenteddata ? BatchedRules.find(augmenteddata->fn)
+                                     : BatchedRules.end();
+      BatchedRules[batched] = analyzeBatchedRule(
+          *this, *todiff, *one, parameters, takesTape, /*TapeIndex*/ -2,
+          resultIndex, shadowIndex,
+          augmented == BatchedRules.end() ? nullptr : &augmented->second,
+          "forward derivative");
+      checkBatchedRule(context, todiff, batched);
+      return ForwardCachedFunctions[tup] = batched;
     }
 
     if ((foundcalled->getReturnType()->isVoidTy() ||
@@ -11387,4 +11608,5 @@ void EnzymeLogic::clear() {
   NoFreeCachedFunctions.clear();
   ForwardCachedFunctions.clear();
   BatchCachedFunctions.clear();
+  BatchedRules.clear();
 }
