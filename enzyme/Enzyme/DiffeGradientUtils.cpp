@@ -187,6 +187,88 @@ DiffeGradientUtils *DiffeGradientUtils::CreateFromClone(
   return res;
 }
 
+// A conversion to double can receive an adjoint outside the range of float.
+// Follow the local arithmetic backwards before allocating any slots. In
+// particular, the first writer of a shared slot need not be the wide use.
+void DiffeGradientUtils::planAdjointPrecision() {
+  SmallVector<Value *, 8> work;
+  for (auto &BB : *oldFunc)
+    for (auto &I : BB)
+      if (auto *ext = dyn_cast<FPExtInst>(&I))
+        if (ext->getDestTy()->getScalarType()->isDoubleTy() &&
+            ext->getSrcTy()->getScalarType()->isFloatTy() &&
+            !isConstantInstruction(ext))
+          work.push_back(ext->getOperand(0));
+
+  while (!work.empty()) {
+    auto *v = work.pop_back_val();
+    if (!v->getType()->getScalarType()->isFloatTy() || wideAdjoints.count(v) ||
+        isConstantValue(v))
+      continue;
+
+    // Accumulate all contributions to a scalar before rounding for the
+    // caller or the shadow store. Vector loads can have partial byte updates.
+    if (v->getType()->isFloatTy() && (isa<Argument>(v) || isa<LoadInst>(v))) {
+      wideAdjoints.insert(v);
+      continue;
+    }
+    auto *I = dyn_cast<Instruction>(v);
+    if (!I)
+      continue;
+    switch (I->getOpcode()) {
+    case Instruction::FAdd:
+    case Instruction::FSub:
+    case Instruction::FMul:
+    case Instruction::FDiv:
+    case Instruction::FNeg:
+    case Instruction::PHI:
+    case Instruction::Select:
+      wideAdjoints.insert(v);
+      for (Value *operand : I->operands())
+        work.push_back(operand);
+      break;
+    default:
+      // Other rules, including calls, keep their declared types.
+      break;
+    }
+  }
+}
+
+static Type *doublePrecision(Type *ty) {
+  Type *wide = Type::getDoubleTy(ty->getContext());
+  if (auto *VT = dyn_cast<VectorType>(ty))
+    return VectorType::get(wide, VT->getElementCount());
+  return wide;
+}
+
+Type *DiffeGradientUtils::adjointType(Value *val) const {
+  auto *ty = val->getType();
+  return wideAdjoints.count(val) ? doublePrecision(ty) : ty;
+}
+
+// Convert just the float/double pair in the plan. A batch can be updated
+// as one array or one lane at a time. Leave other mismatches diagnostic.
+static Value *castAdjoint(DiffeGradientUtils &G, IRBuilder<> &B, Value *v,
+                          Type *dest, Type *narrow) {
+  if (v->getType() == dest || !narrow->getScalarType()->isFloatTy())
+    return v;
+  bool batch = dest->isArrayTy();
+  auto *wide = doublePrecision(narrow);
+  auto *srcTy = batch ? G.getShadowType(narrow) : narrow;
+  auto *dstTy = batch ? G.getShadowType(wide) : wide;
+  Type *laneTy = wide;
+  if (dest == srcTy) {
+    std::swap(srcTy, dstTy);
+    laneTy = narrow;
+  }
+  if (v->getType() != srcTy || dest != dstTy)
+    return v;
+  if (!batch)
+    return B.CreateFPCast(v, dest);
+  return G.applyChainRule(
+      laneTy, B, [&](Value *d) { return B.CreateFPCast(d, laneTy); }, v);
+}
+
 AllocaInst *DiffeGradientUtils::getDifferential(Value *val) {
   assert(mode != DerivativeMode::ForwardMode);
   assert(mode != DerivativeMode::ForwardModeSplit);
@@ -200,7 +282,7 @@ AllocaInst *DiffeGradientUtils::getDifferential(Value *val) {
 #endif
   assert(inversionAllocs);
 
-  Type *type = getShadowType(val->getType());
+  Type *type = getShadowType(adjointType(val));
   if (differentials.find(val) == differentials.end()) {
     IRBuilder<> entryBuilder(inversionAllocs);
     entryBuilder.setFastMathFlags(getFast());
@@ -243,8 +325,12 @@ Value *DiffeGradientUtils::diffe(Value *val, IRBuilder<> &BuilderM) {
   }
   assert(!val->getType()->isPointerTy());
   assert(!val->getType()->isVoidTy());
-  Type *ty = getShadowType(val->getType());
-  return BuilderM.CreateLoad(ty, getDifferential(val));
+  auto *slot = getDifferential(val);
+  auto *diff = BuilderM.CreateLoad(slot->getAllocatedType(), slot);
+  if (isa<Argument>(val) || isa<LoadInst>(val))
+    return castAdjoint(*this, BuilderM, diff, getShadowType(val->getType()),
+                       val->getType());
+  return diff;
 }
 
 SmallVector<SelectInst *, 4> DiffeGradientUtils::addToDiffe(
@@ -652,7 +738,9 @@ DiffeGradientUtils::addToDiffe(Value *val, Value *dif, IRBuilder<> &BuilderM,
   assert(!val->getType()->isPointerTy());
   assert(!isConstantValue(val));
 
-  Value *ptr = getDifferential(val);
+  auto *slot = getDifferential(val);
+  auto *slotTy = slot->getAllocatedType();
+  Value *ptr = slot;
 
   Value *old;
   if (idxs.size() != 0) {
@@ -660,13 +748,14 @@ DiffeGradientUtils::addToDiffe(Value *val, Value *dif, IRBuilder<> &BuilderM,
         ConstantInt::get(Type::getInt32Ty(val->getContext()), 0)};
     for (auto i : idxs)
       sv.push_back(i);
-    ptr = BuilderM.CreateInBoundsGEP(getShadowType(val->getType()), ptr, sv);
-    old = BuilderM.CreateLoad(
-        GetElementPtrInst::getIndexedType(getShadowType(val->getType()), sv),
-        ptr);
+    ptr = BuilderM.CreateInBoundsGEP(slotTy, ptr, sv);
+    old =
+        BuilderM.CreateLoad(GetElementPtrInst::getIndexedType(slotTy, sv), ptr);
   } else {
-    old = BuilderM.CreateLoad(getShadowType(val->getType()), ptr);
+    old = BuilderM.CreateLoad(slotTy, ptr);
   }
+  if (!wideAdjoints.empty() && dif->getType() != old->getType())
+    dif = castAdjoint(*this, BuilderM, dif, old->getType(), val->getType());
   if (dif->getType() != old->getType()) {
     if (auto inst = dyn_cast<Instruction>(val)) {
       EmitFailure("IllegalAddingType", inst->getDebugLoc(), inst, "val ", *val,
@@ -882,7 +971,10 @@ void DiffeGradientUtils::setDiffe(Value *val, Value *toset,
         std::make_pair((const Value *)val, InvertedPointerVH(this, toset)));
     return;
   }
-  Value *tostore = getDifferential(val);
+  auto *tostore = getDifferential(val);
+  if (wideAdjoints.count(val))
+    toset = castAdjoint(*this, BuilderM, toset, tostore->getAllocatedType(),
+                        val->getType());
 #if LLVM_VERSION_MAJOR < 17
   if (toset->getContext().supportsTypedPointers()) {
     if (toset->getType() != tostore->getType()->getPointerElementType()) {

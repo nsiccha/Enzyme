@@ -165,21 +165,27 @@ attributes #3 = { argmemonly nounwind }
 ; CHECK: incinvertfor.cond2.preheader:                     ; preds = %invertfor.cond2.preheader
 ; CHECK-NEXT:   br label %invertfor.inc47
 
+; The primal products and the destination buffers are float. Keep the
+; output adjoint in double through the sum and both products, rounding
+; each contribution when updating the corresponding float buffer.
 ; CHECK: invertfor.body5:                                  ; preds = %invertfor.body23
 ; CHECK-NEXT:   %[[oiji:.+]] = load double, double* %[[dout_iji8:.+]], align 8
 ; CHECK-NEXT:   store double 0.000000e+00, double* %[[dout_iji8:.+]], align 8
-; CHECK-NEXT:   %[[ptrunc:.+]] = fptrunc double %[[oiji]] to float
-; CHECK-NEXT:   %[[a10:.+]] = fadd fast float %[[a18:.+]], %[[ptrunc]]
+; CHECK-NEXT:   %[[a10:.+]] = fadd fast double %[[a18:.+]], %[[oiji]]
 ; CHECK-NEXT:   %lhs_i_unwrap = getelementptr inbounds float, float* %lhs_data, i64 %"iv'ac.0"
 ; CHECK-NEXT:   %L_lhs_i_unwrap = load float, float* %lhs_i_unwrap, align 8, !tbaa !6
-; CHECK-NEXT:   %[[m0diffeL_rhs_ij:.+]] = fmul fast float %[[a10]], %L_lhs_i_unwrap
+; CHECK-NEXT:   %[[lhs_i_ext:.+]] = fpext float %L_lhs_i_unwrap to double
+; CHECK-NEXT:   %[[rhs_ij_wide:.+]] = fmul fast double %[[a10]], %[[lhs_i_ext]]
 ; CHECK-NEXT:   %rhs_ij_unwrap = getelementptr inbounds float, float* %rhs_data, i64 %[[unwrap7:.+]]
 ; CHECK-NEXT:   %L_rhs_ij_unwrap = load float, float* %rhs_ij_unwrap, align 8, !tbaa !6
-; CHECK-NEXT:   %[[m1diffeL_lhs_i:.+]] = fmul fast float %[[a10]], %L_rhs_ij_unwrap
+; CHECK-NEXT:   %[[rhs_ij_ext:.+]] = fpext float %L_rhs_ij_unwrap to double
+; CHECK-NEXT:   %[[lhs_i_wide:.+]] = fmul fast double %[[a10]], %[[rhs_ij_ext]]
+; CHECK-NEXT:   %[[m0diffeL_rhs_ij:.+]] = fptrunc double %[[rhs_ij_wide]] to float
 ; CHECK-NEXT:   %"rhs_ij'ipg_unwrap" = getelementptr inbounds float, float* %[[drhs_data]], i64 %[[unwrap7]]
 ; CHECK-NEXT:   %[[a11:.+]] = load float, float* %"rhs_ij'ipg_unwrap", align 8
 ; CHECK-NEXT:   %[[a12:.+]] = fadd fast float %[[a11]], %[[m0diffeL_rhs_ij]]
 ; CHECK-NEXT:   store float %[[a12]], float* %"rhs_ij'ipg_unwrap", align 8
+; CHECK-NEXT:   %[[m1diffeL_lhs_i:.+]] = fptrunc double %[[lhs_i_wide]] to float
 ; CHECK-NEXT:   %"lhs_i'ipg_unwrap" = getelementptr inbounds float, float* %[[dlhs_data]], i64 %"iv'ac.0"
 ; CHECK-NEXT:   %[[a13:.+]] = load float, float* %"lhs_i'ipg_unwrap", align 8
 ; CHECK-NEXT:   %[[a14:.+]] = fadd fast float %[[a13]], %[[m1diffeL_lhs_i]]
@@ -191,27 +197,30 @@ attributes #3 = { argmemonly nounwind }
 ; CHECK-NEXT:   br label %invertfor.inc44
 
 ; CHECK: invertfor.body23:                                 ; preds = %invertfor.inc44, %incinvertfor.body23
-; CHECK-NEXT:   %"add'de.0" = phi float [ 0.000000e+00, %invertfor.inc44 ], [ %[[a18]], %incinvertfor.body23 ]
+; CHECK-NEXT:   %"add'de.0" = phi double [ 0.000000e+00, %invertfor.inc44 ], [ %[[a18]], %incinvertfor.body23 ]
 ; CHECK-NEXT:   %"iv3'ac.0" = phi i64 [ %[[smaxm2]], %invertfor.inc44 ], [ %[[a24:.+]], %incinvertfor.body23 ]
 ; CHECK-NEXT:   %[[dout_iji8]] = getelementptr inbounds double, double* %[[dout_data]], i64 %[[unwrap8:.+]]
 ; CHECK-NEXT:   %[[a16:.+]] = load double, double* %[[dout_iji8]], align 8
 ; CHECK-NEXT:   store double 0.000000e+00, double* %[[dout_iji8]], align 8
-; CHECK-NEXT:   %[[a17:.+]] = fptrunc double %[[a16]] to float
-; CHECK-NEXT:   %[[a18]] = fadd fast float %"add'de.0", %[[a17]]
+; CHECK-NEXT:   %[[a18]] = fadd fast double %"add'de.0", %[[a16]]
 ; CHECK-NEXT:   %iv.next4_unwrap = add nuw nsw i64 %"iv3'ac.0", 1
 ; CHECK-NEXT:   %[[unwrap11:.+]] = mul nsw i64 %iv.next4_unwrap, %rows
 ; CHECK-NEXT:   %[[unwrap12:.+]] = add nsw i64 %[[unwrap11]], %"iv'ac.0"
 ; CHECK-NEXT:   %lhs_ki_unwrap = getelementptr inbounds float, float* %lhs_data, i64 %[[unwrap12]]
 ; CHECK-NEXT:   %L_lhs_ki_unwrap = load float, float* %lhs_ki_unwrap, align 8, !tbaa !6
-; CHECK-NEXT:   %[[m0diffeL_rhs_kk:.+]] = fmul fast float %[[a18]], %L_lhs_ki_unwrap
+; CHECK-NEXT:   %[[lhs_ki_ext:.+]] = fpext float %L_lhs_ki_unwrap to double
+; CHECK-NEXT:   %[[rhs_kk_wide:.+]] = fmul fast double %[[a18]], %[[lhs_ki_ext]]
 ; CHECK-NEXT:   %[[unwrap14:.+]] = add nsw i64 %iv.next4_unwrap, %[[unwrap7]]
 ; CHECK-NEXT:   %rhs_kk_unwrap = getelementptr inbounds float, float* %rhs_data, i64 %[[unwrap14]]
 ; CHECK-NEXT:   %L_rhs_kk_unwrap = load float, float* %rhs_kk_unwrap, align 8, !tbaa !6
-; CHECK-NEXT:   %[[m1diffeL_lhs_ki:.+]] = fmul fast float %[[a18]], %L_rhs_kk_unwrap
+; CHECK-NEXT:   %[[rhs_kk_ext:.+]] = fpext float %L_rhs_kk_unwrap to double
+; CHECK-NEXT:   %[[lhs_ki_wide:.+]] = fmul fast double %[[a18]], %[[rhs_kk_ext]]
+; CHECK-NEXT:   %[[m0diffeL_rhs_kk:.+]] = fptrunc double %[[rhs_kk_wide]] to float
 ; CHECK-NEXT:   %"rhs_kk'ipg_unwrap" = getelementptr inbounds float, float* %[[drhs_data]], i64 %[[unwrap14]]
 ; CHECK-NEXT:   %[[a19:.+]] = load float, float* %"rhs_kk'ipg_unwrap", align 8
 ; CHECK-NEXT:   %[[a20:.+]] = fadd fast float %[[a19]], %[[m0diffeL_rhs_kk]]
 ; CHECK-NEXT:   store float %[[a20]], float* %"rhs_kk'ipg_unwrap", align 8
+; CHECK-NEXT:   %[[m1diffeL_lhs_ki:.+]] = fptrunc double %[[lhs_ki_wide]] to float
 ; CHECK-NEXT:   %"lhs_ki'ipg_unwrap" = getelementptr inbounds float, float* %[[dlhs_data]], i64 %[[unwrap12]]
 ; CHECK-NEXT:   %[[a21:.+]] = load float, float* %"lhs_ki'ipg_unwrap", align 8
 ; CHECK-NEXT:   %[[a22:.+]] = fadd fast float %[[a21]], %[[m1diffeL_lhs_ki]]

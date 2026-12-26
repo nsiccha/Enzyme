@@ -7599,6 +7599,7 @@ void createInvertedTerminator(DiffeGradientUtils *gutils,
         if (auto BO = dyn_cast<BinaryOperator>(activeUses[0])) {
 
           if (BO->getOpcode() == Instruction::FDiv &&
+              gutils->adjointType(BO) == BO->getType() &&
               BO->getOperand(0) == orig) {
 
             auto oval = orig->getIncomingValueForBlock(
@@ -8810,6 +8811,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
   const std::vector<bool> &_overwritten_argsPP = key.overwritten_args;
 
   gutils->forceActiveDetection();
+  gutils->planAdjointPrecision();
 
   // requires is_value_needed_in_reverse, that needs unnecessaryValues
   // sets backwardsOnlyShadows, rematerializableAllocations, and
