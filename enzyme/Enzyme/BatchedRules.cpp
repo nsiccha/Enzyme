@@ -94,6 +94,23 @@
 #include "Utils.h"
 
 using namespace llvm;
+
+// LLVM 24 calls setPRE setScalarPRE. The overload that takes an int is chosen
+// where the new name exists.
+template <typename Options>
+static auto withoutScalarPRE(Options &O, int)
+    -> decltype(O.setScalarPRE(false)) {
+  return O.setScalarPRE(false);
+}
+template <typename Options>
+static auto withoutScalarPRE(Options &O, long) -> decltype(O.setPRE(false)) {
+  return O.setPRE(false);
+}
+static GVNPass gvnWithoutPRE() {
+  GVNOptions Options;
+  Options.setLoadPRE(false);
+  return GVNPass(withoutScalarPRE(Options, 0));
+}
 using namespace llvm::PatternMatch;
 
 /// The function registered for \p F as \p Kind, if any.
@@ -690,7 +707,7 @@ static Function *flattenRule(Function &Rule, FunctionAnalysisManager &FAM) {
     auto Last = storeLast(*Flat, FAM, TLI);
     if (Last.empty() && Before.empty())
       return;
-    runUntyped(GVNPass(GVNOptions().setPRE(false).setLoadPRE(false)));
+    runUntyped(gvnWithoutPRE());
     for (auto [There, Store] : Before) {
       Value *V = There->getValueOperand();
       if (V == Store->getValueOperand())
@@ -736,10 +753,10 @@ static Function *flattenRule(Function &Rule, FunctionAnalysisManager &FAM) {
   run(SimplifyCFGPass());
   chooseAddresses(*Flat, FAM);
   // That a new vector is empty leaves one of the cases of an assignment to it.
-  runUntyped(GVNPass(GVNOptions().setPRE(false).setLoadPRE(false)));
+  runUntyped(gvnWithoutPRE());
   run(SimplifyCFGPass());
   // With fewer ways, more is known of a pointer that is loaded.
-  runUntyped(GVNPass(GVNOptions().setPRE(false).setLoadPRE(false)));
+  runUntyped(gvnWithoutPRE());
   // Before a loop computes a number for the shadow in another way than for the
   // original.
   findLast();
@@ -1447,17 +1464,22 @@ private:
   static bool hasIntegerType(const Instruction &I) {
     StringRef Name = declaredType(I);
     // The type of a scalar that begins with _ZTS is an enumeration.
-    return startsWith(Name, "_ZTS") ||
-           StringSwitch<bool>(Name)
-               .Cases("bool", "short", "int", "long", "long long", true)
-               .Default(false);
+    return startsWith(Name, "_ZTS") || StringSwitch<bool>(Name)
+                                           .Case("bool", true)
+                                           .Case("short", true)
+                                           .Case("int", true)
+                                           .Case("long", true)
+                                           .Case("long long", true)
+                                           .Default(false);
   }
   /// Whether \p Copy was a loop over floating-point numbers.
   static bool copiesNumbers(const Instruction &Copy) {
     return Copy.hasMetadata(CopiesNumbers) ||
            (isa<AnyMemTransferInst>(Copy) &&
             StringSwitch<bool>(declaredType(Copy))
-                .Cases("float", "double", "long double", true)
+                .Case("float", true)
+                .Case("double", true)
+                .Case("long double", true)
                 .Default(false));
   }
 
@@ -2464,9 +2486,9 @@ private:
       Node = Node->getIDom();
     for (; Node && Code->count(Node->getBlock()); Node = Node->getIDom()) {
       const BasicBlock *BB = Node->getBlock();
-      auto Br = dyn_cast<BranchInst>(BB->getTerminator());
-      auto Cmp = Br && Br->isConditional()
-                     ? dyn_cast<ICmpInst>(Br->getCondition())
+      const Instruction *Br = BB->getTerminator();
+      auto Cmp = isConditionalBranch(Br)
+                     ? dyn_cast<ICmpInst>(getBranchCondition(Br))
                      : nullptr;
       if (!Cmp || !Cmp->isEquality())
         continue;
@@ -2512,10 +2534,12 @@ private:
     if (isa<Constant>(Condition))
       return std::nullopt;
     for (const User *U : Condition->users())
-      if (auto Br = dyn_cast<BranchInst>(U))
+      if (isConditionalBranch(U)) {
+        auto Br = cast<Instruction>(U);
         for (unsigned Way = 0; Way < 2; Way++)
           if (DT.dominates({Br->getParent(), Br->getSuccessor(Way)}, At))
             return Way == 0;
+      }
     return std::nullopt;
   }
 
@@ -2729,8 +2753,11 @@ private:
   static bool comparesBytes(const Instruction &I) {
     auto CB = dyn_cast<CallBase>(&I);
     return CB && StringSwitch<bool>(getFuncNameFromCall(CB))
-                     .Cases("strlen", "strcmp", "strncmp", true)
-                     .Cases("memcmp", "bcmp", true)
+                     .Case("strlen", true)
+                     .Case("strcmp", true)
+                     .Case("strncmp", true)
+                     .Case("memcmp", true)
+                     .Case("bcmp", true)
                      .Default(false);
   }
 
@@ -2863,10 +2890,9 @@ private:
       }
       if (I->getNumSuccessors() == 1)
         continue;
-      auto Br = dyn_cast<BranchInst>(I), OtherBr = dyn_cast<BranchInst>(J);
       auto S = dyn_cast<SwitchInst>(I), T = dyn_cast<SwitchInst>(J);
-      if (Br && OtherBr) {
-        Todo.push_back({Br->getCondition(), OtherBr->getCondition(), false});
+      if (isConditionalBranch(I) && isConditionalBranch(J)) {
+        Todo.push_back({getBranchCondition(I), getBranchCondition(J), false});
       } else if (S && T) {
         for (auto [C, D] : zip(S->cases(), T->cases()))
           if (C.getCaseValue() != D.getCaseValue())
@@ -3041,8 +3067,8 @@ private:
                 isPotentiallyReachable(&Next->front(), &I, nullptr, &DT, &LI);
       if (Ways < 2)
         continue;
-      if (auto Br = dyn_cast<BranchInst>(BB->getTerminator()))
-        Needed.push_back(Br->getCondition());
+      if (isConditionalBranch(BB->getTerminator()))
+        Needed.push_back(getBranchCondition(BB->getTerminator()));
       else if (auto Switch = dyn_cast<SwitchInst>(BB->getTerminator()))
         Needed.push_back(Switch->getCondition());
       else
@@ -3371,10 +3397,11 @@ private:
     if (auto Store = dyn_cast<StoreInst>(&By))
       return !mayHoldPointer(Store->getValueOperand()->getType());
     return copiesNumbers(By) ||
-           (isa<AnyMemSetInst>(By) &&
-            StringSwitch<bool>(declaredType(By))
-                .Cases("float", "double", "long double", true)
-                .Default(false));
+           (isa<AnyMemSetInst>(By) && StringSwitch<bool>(declaredType(By))
+                                          .Case("float", true)
+                                          .Case("double", true)
+                                          .Case("long double", true)
+                                          .Default(false));
   }
 
   /// Whether \p By, which writes \p Length bytes, can write to the \p Size
@@ -3623,9 +3650,8 @@ private:
     for (const BasicBlock *BB : Returning) {
       auto &Here = Tested[BB];
       SmallVector<const Value *, 4> Todo;
-      if (auto Br = dyn_cast<BranchInst>(BB->getTerminator())) {
-        if (Br->isConditional())
-          Todo.push_back(Br->getCondition());
+      if (isConditionalBranch(BB->getTerminator())) {
+        Todo.push_back(getBranchCondition(BB->getTerminator()));
       } else if (auto Switch = dyn_cast<SwitchInst>(BB->getTerminator())) {
         Todo.push_back(Switch->getCondition());
       }
@@ -3761,12 +3787,11 @@ private:
   /// Follow \p At from the end of \p BB to each block that can be next.
   template <typename T>
   void followBranch(const BasicBlock *BB, const Way &At, int Of, T &&Go) {
-    auto Br = dyn_cast<BranchInst>(BB->getTerminator());
-    if (Br && Br->isConditional() &&
-        Br->getSuccessor(0) != Br->getSuccessor(1)) {
+    const Instruction *Br = BB->getTerminator();
+    if (isConditionalBranch(Br) && Br->getSuccessor(0) != Br->getSuccessor(1)) {
       for (bool Is : {true, false}) {
         Way Next = At;
-        if (assume(Br->getCondition(), Is, Next.Known, Of))
+        if (assume(getBranchCondition(Br), Is, Next.Known, Of))
           Go(Br->getSuccessor(!Is), std::move(Next));
       }
       return;
@@ -5037,9 +5062,13 @@ private:
   static bool isPrint(const CallBase &CB) {
     StringRef Name = getFuncNameFromCall(&CB);
     return isCertainPrint(Name) || StringSwitch<bool>(Name)
-                                       .Cases("fwrite", "fputs", "fputc", true)
-                                       .Cases("putc", "putchar", true)
-                                       .Cases("puts", "fflush", true)
+                                       .Case("fwrite", true)
+                                       .Case("fputs", true)
+                                       .Case("fputc", true)
+                                       .Case("putc", true)
+                                       .Case("putchar", true)
+                                       .Case("puts", true)
+                                       .Case("fflush", true)
                                        .Default(false);
   }
 
@@ -5047,8 +5076,12 @@ private:
   /// its arguments, or the format is not constant.
   static bool mayStoreCount(const CallBase &CB) {
     unsigned Idx = StringSwitch<unsigned>(getFuncNameFromCall(&CB))
-                       .Cases("printf", "vprintf", 0)
-                       .Cases("fprintf", "vfprintf", "sprintf", "dprintf", 1)
+                       .Case("printf", 0)
+                       .Case("vprintf", 0)
+                       .Case("fprintf", 1)
+                       .Case("vfprintf", 1)
+                       .Case("sprintf", 1)
+                       .Case("dprintf", 1)
                        .Case("snprintf", 2)
                        .Default(~0u);
     if (Idx == ~0u)
@@ -5067,13 +5100,20 @@ private:
   }
 
   static bool isMath(StringRef Name) {
-    return isMemFreeLibMFunction(Name) ||
-           StringSwitch<bool>(Name)
-               .Cases("sincos", "sincosf", "sincosl", true)
-               .Cases("lgamma_r", "lgammaf_r", "lgammal_r", true)
-               .Cases("frexp", "frexpf", "frexpl", true)
-               .Cases("modf", "modff", "modfl", true)
-               .Default(false);
+    return isMemFreeLibMFunction(Name) || StringSwitch<bool>(Name)
+                                              .Case("sincos", true)
+                                              .Case("sincosf", true)
+                                              .Case("sincosl", true)
+                                              .Case("lgamma_r", true)
+                                              .Case("lgammaf_r", true)
+                                              .Case("lgammal_r", true)
+                                              .Case("frexp", true)
+                                              .Case("frexpf", true)
+                                              .Case("frexpl", true)
+                                              .Case("modf", true)
+                                              .Case("modff", true)
+                                              .Case("modfl", true)
+                                              .Default(false);
   }
 
   /// Whether the call is of a function that accesses only what its arguments
@@ -5084,9 +5124,13 @@ private:
     return isAllocationCall(&CB, TLI) || isDeallocationCall(&CB, TLI) ||
            isReallocation(CB) || isMath(Name) || isPrint(CB) ||
            StringSwitch<bool>(Name)
-               .Cases("posix_memalign", "snprintf", true)
-               .Cases("strlen", "strcmp", "strncmp", true)
-               .Cases("memcmp", "bcmp", true)
+               .Case("posix_memalign", true)
+               .Case("snprintf", true)
+               .Case("strlen", true)
+               .Case("strcmp", true)
+               .Case("strncmp", true)
+               .Case("memcmp", true)
+               .Case("bcmp", true)
                .Default(false);
   }
 
