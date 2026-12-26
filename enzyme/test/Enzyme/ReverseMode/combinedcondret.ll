@@ -96,7 +96,7 @@ attributes #0 = { argmemonly noinline nounwind }
 ; CHECK-NEXT:   store double %v, double* %toreturn, align 8
 ; CHECK-NEXT:   br label %invertexit
 ; CHECK: {{^}}invertdocall:
-; CHECK-NEXT:   call fastcc void @diffesquare(double* nocapture nofree %p, double* nocapture nofree %"p'")
+; CHECK-NEXT:   call fastcc void @diffesquare(double* nofree %p, double* nofree %"p'")
 ; CHECK-NEXT:   br label %invertentry
 
 ; The call is not combined: the forward pass runs it augmented, so the load and
@@ -104,7 +104,7 @@ attributes #0 = { argmemonly noinline nounwind }
 
 ; CHECK: define internal { double, double } @diffecond_dep(double %x, double* nocapture %p, double* nocapture %"p'", i64* nocapture readonly %q, i1 %c, double %differeturn)
 ; CHECK: {{^}}docall:
-; CHECK-NEXT:   %_augmented = call {{(fast )?}}fastcc double @augmented_square(double* nocapture nofree %p, double* nocapture nofree %"p'")
+; CHECK-NEXT:   %_augmented = call {{(fast )?}}fastcc double @augmented_square(double* nofree %p, double* nofree %"p'")
 ; CHECK: {{^}}exit:
 ; CHECK-NEXT:   %n = load i64, i64* %q, align 8
 ; CHECK-NEXT:   %nf = sitofp i64 %n to double
@@ -116,7 +116,7 @@ attributes #0 = { argmemonly noinline nounwind }
 ; the other's on the path that took the other return.
 
 ; CHECK: define internal { double, double } @diffetwo_returns(double %x, double* nocapture %p, double* nocapture %"p'", i64* nocapture readonly %q, i1 %c, double %differeturn)
-; CHECK: %_augmented = call {{(fast )?}}fastcc double @augmented_square(double* nocapture nofree %p, double* nocapture nofree %"p'")
+; CHECK: %_augmented = call {{(fast )?}}fastcc double @augmented_square(double* nofree %p, double* nofree %"p'")
 ; CHECK: {{^}}first:
 ; CHECK-NEXT:   store double %nf, double* %toreturn, align 8
 ; CHECK-NEXT:   br label %invertfirst

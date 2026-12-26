@@ -57,7 +57,7 @@ pass14:
 ; CHECK-NEXT:   %a2 = alloca [1 x double]*, i64 1, align 8
 ; CHECK-NEXT:   %bc = bitcast [1 x double]** %a2 to double**
 ; CHECK-NEXT:   %val = add i64 %v, 1
-; CHECK-NEXT:   %_augmented = call fastcc i8* @augmented_d(double** nocapture nofree writeonly %bc, i64 %val)
+; CHECK-NEXT:   %_augmented = call fastcc i8* @augmented_d(double** nofree writeonly %bc, i64 %val)
 ; CHECK-NEXT:   %2 = getelementptr inbounds { i8*, double }, { i8*, double }* %tapemem, i32 0, i32 0
 ; CHECK-NEXT:   store i8* %_augmented, i8** %2, align 8
 ; CHECK-NEXT:   %ptr = load double*, double** %bc, align 8, !alias.scope ![[SCOPE_0:[0-9]+]], !noalias ![[NOALIAS_3:[0-9]+]]
@@ -80,7 +80,7 @@ pass14:
 ; CHECK-NEXT:   %tapeArg1 = extractvalue { i8*, double } %truetape, 0
 ; CHECK-NEXT:   %cst = extractvalue { i8*, double } %truetape, 1
 ; CHECK-NEXT:   %1 = fmul fast double %differeturn, %cst
-; CHECK-NEXT:   call fastcc void @diffed(double** nocapture nofree writeonly undef, i64 %val, i8* %tapeArg1)
+; CHECK-NEXT:   call fastcc void @diffed(double** nofree writeonly undef, i64 %val, i8* %tapeArg1)
 ; CHECK-NEXT:   %2 = insertvalue { double } undef, double %1, 0
 ; CHECK-NEXT:   ret { double } %2
 ; CHECK-NEXT: }

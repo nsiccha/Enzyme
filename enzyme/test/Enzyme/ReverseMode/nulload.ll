@@ -59,8 +59,8 @@ bb:
 ; CHECK-NEXT:   %getvalue = load {} addrspace(10)*, {} addrspace(10)** %stacked, align 8
 ; CHECK-NEXT:   store {} addrspace(10)* %"getvalue'ipl", {} addrspace(10)** %"outp'ai", align 8
 ; CHECK-NEXT:   store {} addrspace(10)* %getvalue, {} addrspace(10)** %outp, align 8
-; CHECK-NEXT:   call void @diffeinner({} addrspace(10)** nocapture readonly align 8 %outp, {} addrspace(10)** nocapture align 8 %"outp'ai")
-; CHECK-NEXT:   call fastcc void @diffesetter({} addrspace(10)** nocapture align 8 undef, {} addrspace(10)** nocapture align 8 undef, {} addrspace(10)* align 16 %arg2, {} addrspace(10)* align 16 %"arg2'")
+; CHECK-NEXT:   call void @diffeinner({} addrspace(10)** readonly align 8 %outp, {} addrspace(10)** align 8 %"outp'ai")
+; CHECK-NEXT:   call fastcc void @diffesetter({} addrspace(10)** align 8 undef, {} addrspace(10)** align 8 undef, {} addrspace(10)* align 16 %arg2, {} addrspace(10)* align 16 %"arg2'")
 ; CHECK-NEXT:   call void @free(i8* nonnull %"malloccall'mi")
 ; CHECK-NEXT:   call void @free(i8* %malloccall)
 ; CHECK-NEXT:   ret void
