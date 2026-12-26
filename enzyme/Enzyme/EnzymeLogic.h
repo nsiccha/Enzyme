@@ -48,6 +48,7 @@
 #include "llvm/Support/ErrorHandling.h"
 
 #include "ActivityAnalysis.h"
+#include "BatchedRules.h"
 #include "FunctionUtils.h"
 #include "TraceUtils.h"
 #include "TypeAnalysis/TypeAnalysis.h"
@@ -766,9 +767,20 @@ public:
   std::pair<llvm::Function *, llvm::Function *> CreateAnonymousRulePasses(
       llvm::Function *todiff, const AugmentedReturn &aug, llvm::Function *rev,
       llvm::Type *tapeType, llvm::ArrayRef<DIFFE_TYPE> constant_args,
-      DIFFE_TYPE retType, bool returnUsed, bool shadowReturnUsed);
+      DIFFE_TYPE retType, bool returnUsed, bool shadowReturnUsed,
+      unsigned width);
 
   std::map<AugmentedCacheKey, AugmentedReturn> AugmentedCachedFunctions;
+
+  /// The functions made here that call a custom rule once per shadow.
+  std::map<const llvm::Function *, BatchedRule> BatchedRules;
+
+  /// Report an error if \p batched, a derivative of \p todiff, calls a custom
+  /// rule once per shadow and a call of the rule could read what an earlier
+  /// one wrote, given the arguments of the call in \p context. Every request
+  /// for a derivative needs this, also one that finds it already made.
+  void checkBatchedRule(RequestContext context, llvm::Function *todiff,
+                        const llvm::Function *batched);
 
   /// Create an augmented forward pass.
   ///  \p context the instruction which requested this derivative (or null).
@@ -1017,5 +1029,5 @@ getDefaultFunctionTypeForAugmentation(llvm::FunctionType *called,
 std::pair<llvm::SmallVector<llvm::Type *, 4>,
           llvm::SmallVector<llvm::Type *, 4>>
 getDefaultFunctionTypeForGradient(llvm::FunctionType *called,
-                                  DIFFE_TYPE retType);
+                                  DIFFE_TYPE retType, unsigned width = 1);
 #endif

@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "DifferentialUseAnalysis.h"
+#include "FunctionUtils.h"
 #include "Utils.h"
 
 #include "llvm/IR/BasicBlock.h"
@@ -732,6 +733,10 @@ bool DifferentialUseAnalysis::is_use_directly_needed_in_reverse(
             break;
           }
           if (!isWriteOnly(CI, i)) {
+            writeOnlyNoCapture = false;
+            break;
+          }
+          if (!shadow && mayWriteToUntracedAddress(CI, i)) {
             writeOnlyNoCapture = false;
             break;
           }
