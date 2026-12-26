@@ -1992,7 +1992,7 @@ template <typename T> static inline bool hasCustomRuleMetadata(const T *V) {
          hasMetadata(V, "enzyme_splitderivative");
 }
 
-static inline bool shouldDisableNoWrite(const llvm::CallInst *CI) {
+static inline bool shouldDisableNoWrite(const llvm::CallBase *CI) {
   auto F = getFunctionFromCall(CI);
   auto funcName = getFuncNameFromCall(CI);
 

@@ -732,7 +732,8 @@ bool DifferentialUseAnalysis::is_use_directly_needed_in_reverse(
             writeOnlyNoCapture = false;
             break;
           }
-          if (!isWriteOnly(CI, i)) {
+          if (!isWriteOnly(CI, i) ||
+              gutils->Logic.RuleArgs.usesPrimal(*CI, i)) {
             writeOnlyNoCapture = false;
             break;
           }

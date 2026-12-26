@@ -6736,6 +6736,15 @@ Function *PreProcessCache::CloneFunctionWithReturns(
                      << " nonconstant arg " << *j << "\n";
     }
 
+#if LLVM_VERSION_MAJOR >= 20
+    // Only the augmented forward pass stores the primal results. A pass that
+    // runs after it may read them, and with this attribute the optimizer could
+    // delete the stores as overwritten.
+    if (mode == DerivativeMode::ReverseModeGradient ||
+        mode == DerivativeMode::ForwardModeSplit)
+      NewF->removeParamAttr(jj, Attribute::Initializes);
+#endif
+
     // Always remove nonnull/noundef since the caller may choose to pass
     // undef as an arg if provably it will not be used in the reverse pass
     if (constant_args[ii] == DIFFE_TYPE::DUP_NONEED ||
