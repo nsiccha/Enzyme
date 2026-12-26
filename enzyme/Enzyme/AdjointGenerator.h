@@ -2226,10 +2226,11 @@ public:
 
         if (FT) {
 
+          Type *dest = adjointType(orig_op0);
           auto rule = [&](Value *dif) {
             if (I.getOpcode() == CastInst::CastOps::FPTrunc ||
                 I.getOpcode() == CastInst::CastOps::FPExt) {
-              return Builder2.CreateFPCast(dif, orig_op0->getType());
+              return Builder2.CreateFPCast(dif, dest);
             } else if (I.getOpcode() == CastInst::CastOps::BitCast) {
               return Builder2.CreateBitCast(dif, orig_op0->getType());
             } else if (I.getOpcode() == CastInst::CastOps::Trunc) {
@@ -2250,8 +2251,7 @@ public:
           };
 
           Value *dif = diffe(&I, Builder2);
-          Value *diff =
-              applyChainRule(orig_op0->getType(), Builder2, rule, dif);
+          Value *diff = applyChainRule(dest, Builder2, rule, dif);
 
           addToDiffe(orig_op0, diff, Builder2, FT);
         }
@@ -2303,6 +2303,7 @@ public:
   void createSelectInstAdjoint(llvm::SelectInst &SI) {
     using namespace llvm;
 
+    Type *diffTy = adjointType(&SI);
     Value *op0 = gutils->getNewFromOriginal(SI.getOperand(0));
     Value *orig_op1 = SI.getOperand(1);
     Value *orig_op2 = SI.getOperand(2);
@@ -2381,11 +2382,10 @@ public:
                 Value *isSelected =
                     Builder2.CreateICmpEQ(gutils->lookupM(index, EB), inc);
                 Value *dif = applyChainRule(
-                    orig_op1->getType(), Builder2,
+                    diffTy, Builder2,
                     [&](Value *difSI) {
-                      return CreateSelect(
-                          Builder2, isSelected, difSI,
-                          Constant::getNullValue(orig_op1->getType()));
+                      return CreateSelect(Builder2, isSelected, difSI,
+                                          Constant::getNullValue(diffTy));
                     },
                     difSI);
                 addToDiffe(SI.getOperand(2 - i), dif, Builder2, addingType);
@@ -2405,19 +2405,18 @@ public:
     }
     if (!gutils->isConstantValue(orig_op1))
       dif1 = applyChainRule(
-          orig_op1->getType(), Builder2,
+          diffTy, Builder2,
           [&](Value *difSI) {
             return CreateSelect(Builder2, cond, difSI,
-                                Constant::getNullValue(orig_op1->getType()),
+                                Constant::getNullValue(diffTy),
                                 "diffe" + orig_op1->getName());
           },
           difSI);
     if (!gutils->isConstantValue(orig_op2))
       dif2 = applyChainRule(
-          orig_op2->getType(), Builder2,
+          diffTy, Builder2,
           [&](Value *difSI) {
-            return CreateSelect(Builder2, cond,
-                                Constant::getNullValue(orig_op2->getType()),
+            return CreateSelect(Builder2, cond, Constant::getNullValue(diffTy),
                                 difSI, "diffe" + orig_op2->getName());
           },
           difSI);
@@ -3134,13 +3133,29 @@ public:
     return gutils->lookupM(val, Builder);
   }
 
+  llvm::Type *adjointType(llvm::Value *val) {
+    return static_cast<DiffeGradientUtils *>(gutils)->adjointType(val);
+  }
+
+  // Only extend the values used in the derivative formula. The original
+  // computation and its cached operands retain their original precision.
+  llvm::Value *lookupForAdjoint(llvm::BinaryOperator &BO, llvm::Value *val,
+                                llvm::IRBuilder<> &B) {
+    auto *operand = lookup(val, B);
+    auto *ty = adjointType(&BO);
+    return ty == BO.getType() ? operand : B.CreateFPExt(operand, ty);
+  }
+
   void visitBinaryOperator(llvm::BinaryOperator &BO) {
     eraseIfUnused(BO);
 
     if (BO.getOpcode() == llvm::Instruction::FDiv &&
         (Mode == DerivativeMode::ReverseModeGradient ||
          Mode == DerivativeMode::ReverseModeCombined) &&
-        !gutils->isConstantValue(&BO)) {
+        !gutils->isConstantValue(&BO) &&
+        // The loop shortcut divides by a product in primal precision.
+        // Use the ordinary per-iteration rule for a wide adjoint instead.
+        adjointType(&BO) == BO.getType()) {
       using namespace llvm;
       // Required loopy phi = [in, BO, BO, ..., BO]
       //  1) phi is only used in this B0

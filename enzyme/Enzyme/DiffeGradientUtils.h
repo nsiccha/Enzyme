@@ -60,6 +60,9 @@
 #endif
 
 class DiffeGradientUtils final : public GradientUtils {
+  // Only private adjoint slots can differ from the primal's shadow type.
+  llvm::SmallPtrSet<llvm::Value *, 8> wideAdjoints;
+
   DiffeGradientUtils(
       EnzymeLogic &Logic, llvm::Function *newFunc_, llvm::Function *oldFunc_,
       llvm::TargetLibraryInfo &TLI, TypeAnalysis &TA, TypeResults TR,
@@ -87,6 +90,8 @@ public:
                   bool returnPrimal, llvm::Type *additionalArg, bool omp);
 
   llvm::AllocaInst *getDifferential(llvm::Value *val);
+  void planAdjointPrecision();
+  llvm::Type *adjointType(llvm::Value *val) const;
 
 public:
   llvm::Value *diffe(llvm::Value *val, llvm::IRBuilder<> &BuilderM);

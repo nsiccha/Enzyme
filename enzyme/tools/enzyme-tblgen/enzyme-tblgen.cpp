@@ -334,7 +334,9 @@ SmallVector<bool, 1> prepareArgs(const Twine &curIndent, raw_ostream &os,
             os << builder << ".CreateExtractValue(";
         }
 
-        if (lookup && intrinsic != MLIRDerivatives)
+        if (lookup && intrinsic == BinopDerivatives)
+          os << "lookupForAdjoint(" << origName << ", ";
+        else if (lookup && intrinsic != MLIRDerivatives)
           os << "lookup(";
 
         if (newFromOriginal && (!lookup || intrinsic != MLIRDerivatives))
@@ -1981,10 +1983,17 @@ static void emitReverseCommon(raw_ostream &os, const Record *pattern,
           if (intrinsic == MLIRDerivatives) {
             os << "assert(toadd == nullptr); toadd = tmp;\n";
           } else {
-            os << curIndent << INDENT
-               << "Value *out = "
-                  "UndefValue::get(gutils->getShadowType("
-               << origName << ".getOperand(" << argIdx << ")->getType()));\n";
+            // A batch of local contributions can be wider than the
+            // operand's shadow. Pack it before converting at the destination.
+            if (vectorValued &&
+                (intrinsic == BinopDerivatives || intrinsic == InstDerivatives))
+              os << curIndent << INDENT
+                 << "Value *out = UndefValue::get(tmp->getType());\n";
+            else
+              os << curIndent << INDENT
+                 << "Value *out = "
+                    "UndefValue::get(gutils->getShadowType("
+                 << origName << ".getOperand(" << argIdx << ")->getType()));\n";
 
             os << curIndent << INDENT
                << "for(unsigned int idx=0, W=gutils->getWidth(); "
