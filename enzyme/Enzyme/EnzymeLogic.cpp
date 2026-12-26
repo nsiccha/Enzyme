@@ -3554,7 +3554,8 @@ void calculateUnusedValuesInFunction(
                     writeOnlyNoCapture = false;
                     break;
                   }
-                  if (!isWriteOnly(CI, i)) {
+                  if (!isWriteOnly(CI, i) ||
+                      gutils->Logic.RuleArgs.usesPrimal(*CI, i)) {
                     writeOnlyNoCapture = false;
                     break;
                   }
@@ -3873,7 +3874,8 @@ void calculateUnusedValuesInFunction(
                   writeOnlyNoCapture = false;
                   break;
                 }
-                if (!isWriteOnly(CI, i)) {
+                if (!isWriteOnly(CI, i) ||
+                    gutils->Logic.RuleArgs.usesPrimal(*CI, i)) {
                   writeOnlyNoCapture = false;
                   break;
                 }
@@ -11605,6 +11607,7 @@ void EnzymeLogic::clear() {
   PPC.clear();
   LocalGlobalShadows.clear();
   IgnoredPrimalArguments.clear();
+  RuleArgs.clear();
   AugmentedCachedFunctions.clear();
   ReverseCachedFunctions.clear();
   NoFreeCachedFunctions.clear();

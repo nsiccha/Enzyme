@@ -11,6 +11,7 @@
 ;
 ; An argument that no derivative captures stays nocapture: those of @plain, which
 ; calls no rule, and those of @looking, whose rule captures nothing.
+; %y of @looking is not writeonly, as its rule may read %y in the reverse pass.
 
 @__enzyme_register_gradient_scaled = global [3 x ptr] [ptr @scaled, ptr @scaled_aug, ptr @scaled_rev]
 @__enzyme_register_gradient_ignoring = global [3 x ptr] [ptr @ignoring, ptr @ignoring_aug, ptr @ignoring_rev]
@@ -276,7 +277,7 @@ define i32 @main(i32 %argc, ptr %argv) {
 ; CHECK: define internal {{.*}}@diffecall_ignored{{.*}}(ptr {{.*}}, ptr nocapture %"aux'")
 ; CHECK: define internal {{.*}}@augmented_ignored(ptr {{.*}}, ptr nocapture readnone %"aux'")
 ; CHECK: define internal {{.*}}@diffeignored(ptr {{.*}}, ptr nocapture %"aux'")
-; CHECK: define internal {{.*}}@augmented_looking(ptr nocapture readonly %x, ptr nocapture %"x'", ptr nocapture writeonly %y, ptr nocapture %"y'")
-; CHECK: define internal {{.*}}@diffelooking(ptr nocapture readonly %x, ptr nocapture %"x'", ptr nocapture writeonly %y, ptr nocapture %"y'")
+; CHECK: define internal {{.*}}@augmented_looking(ptr nocapture readonly %x, ptr nocapture %"x'", ptr nocapture %y, ptr nocapture %"y'")
+; CHECK: define internal {{.*}}@diffelooking(ptr nocapture readonly %x, ptr nocapture %"x'", ptr nocapture %y, ptr nocapture %"y'")
 ; CHECK: define internal {{.*}}@augmented_plain(ptr nocapture readonly %x, ptr nocapture %"x'", ptr nocapture writeonly %y, ptr nocapture %"y'")
 ; CHECK: define internal {{.*}}@diffeplain(ptr nocapture readonly %x, ptr nocapture %"x'", ptr nocapture writeonly %y, ptr nocapture %"y'", double %v)

@@ -275,6 +275,16 @@ GradientUtils::GradientUtils(
   }
   for (Argument &oArg : oldFunc->args()) {
     newToOriginalFn[originalToNewFn[&oArg]] = &oArg;
+    // The derivative may read an argument that oldFunc only writes through or
+    // ignores, if it hands the argument to a rule that does.
+    auto nArg = dyn_cast<Argument>((Value *)originalToNewFn[&oArg]);
+    if (nArg &&
+        (newFunc->hasParamAttribute(nArg->getArgNo(), Attribute::WriteOnly) ||
+         newFunc->hasParamAttribute(nArg->getArgNo(), Attribute::ReadNone)) &&
+        Logic.RuleArgs.usesPrimal(oArg)) {
+      nArg->removeAttr(Attribute::WriteOnly);
+      nArg->removeAttr(Attribute::ReadNone);
+    }
   }
   for (BasicBlock &BB : *newFunc) {
     originalBlocks.push_back(&BB);
@@ -12171,6 +12181,8 @@ void GradientUtils::computeForwardingProperties(
 
   CallInst *nonRepeatableWritingCall = nullptr;
   SmallVector<Instruction *, 1> shadowPointerLoads;
+  // A call that runs a custom rule which only looks at the shadow of V.
+  CallInst *ruleLooksAtShadow = nullptr;
 
   std::set<std::pair<Instruction *, Value *>> seen;
   SmallVector<std::pair<Instruction *, Value *>, 1> todo;
@@ -12398,6 +12410,21 @@ void GradientUtils::computeForwardingProperties(
 
         // Consider shadow memory now.
         //
+        // A custom rule receives the shadow in the forward pass too. Unless it
+        // only looks at it there, it must find the same one in the reverse
+        // pass.
+        if (shadowpromotable && !isConstantValue(V)) {
+          auto use = Logic.RuleArgs.shadowUse(*CI, idx);
+          if (use == RuleArguments::Use::Looks) {
+            ruleLooksAtShadow = CI;
+          } else if (use == RuleArguments::Use::Keeps) {
+            shadowpromotable = false;
+            EmitWarning("NotPromotable", *cur,
+                        " Could not promote shadow allocation ", *V,
+                        " which a custom rule may receive from ", *cur);
+          }
+        }
+
         // If the memory is all floats, there's no issue, since besides zero
         // initialization nothing should occur for them in the forward pass
         if (TT.isFloat()) {
@@ -12474,9 +12501,28 @@ void GradientUtils::computeForwardingProperties(
     }
   }
 
-  // May now read pointers for storing into other pointers. Therefore we
-  // need to pre initialize the shadow.
-  bool primalInitializationOfShadow = shadowPointerLoads.size() > 0;
+  // The reverse of a loop takes a shadow that the primal initializes from the
+  // tape, so only outside of loops can each pass have its own. The forward pass
+  // frees its own along with the primal, which it cannot where a free may
+  // release one of several allocations.
+  bool mergedFree = false;
+  if (ruleLooksAtShadow)
+    for (auto I : frees) {
+      SmallVector<const Value *, 2> objects;
+      getUnderlyingObjects(cast<CallInst>(I)->getArgOperand(0), objects);
+      mergedFree |= objects.size() != 1;
+    }
+  if (ruleLooksAtShadow && (outer || mergedFree) && shadowpromotable) {
+    shadowpromotable = false;
+    EmitWarning("NotPromotable", *ruleLooksAtShadow,
+                " Could not promote shadow allocation ", *V,
+                " which a custom rule receives from ", *ruleLooksAtShadow);
+  }
+
+  // May now read pointers for storing into other pointers, or hand the shadow
+  // to a custom rule. Therefore we need to pre initialize the shadow.
+  bool primalInitializationOfShadow =
+      shadowPointerLoads.size() > 0 || ruleLooksAtShadow;
 
   if (shadowpromotable && !isConstantValue(V)) {
     for (auto LI : shadowPointerLoads) {
