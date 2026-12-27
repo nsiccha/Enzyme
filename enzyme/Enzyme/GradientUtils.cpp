@@ -8027,6 +8027,10 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
     }
 
     Value *newval = getNewFromOriginal(oval);
+    // Several shadows are put together here. In the reverse pass the value has
+    // to be made available first.
+    if (getWidth() > 1 && reverseBlockToPrimal.count(BuilderM.GetInsertBlock()))
+      newval = lookupM(newval, BuilderM);
 
     auto rule = [&]() { return newval; };
 
@@ -12263,6 +12267,78 @@ void GradientUtils::eraseFictiousPHIs() {
   }
 }
 
+/// Whether \p call can return the address that it gets for an argument from a
+/// function that is called through a pointer, by itself or further inside.
+static bool returnsFromPointerCall(CallBase &call,
+                                   SmallPtrSetImpl<const Value *> &seen) {
+  if (call.isInlineAsm())
+    return false;
+  auto F = getFunctionFromCall(&call);
+  // The address of a function of the runtime is a constant.
+  if (!F)
+    return !isa<Constant>(call.getCalledOperand());
+  if (F->empty() || !seen.insert(F).second)
+    return false;
+  SmallVector<Value *, 4> todo;
+  for (auto &BB : *F)
+    if (auto RI = dyn_cast<ReturnInst>(BB.getTerminator()))
+      if (auto RV = RI->getReturnValue())
+        todo.push_back(RV);
+  while (!todo.empty()) {
+    auto V = todo.pop_back_val();
+    if (!seen.insert(V).second)
+      continue;
+    if (auto CB = dyn_cast<CallBase>(V)) {
+      if (returnsFromPointerCall(*CB, seen))
+        return true;
+    } else if (auto LI = dyn_cast<LoadInst>(V)) {
+      // Unoptimized code keeps what it returns in a local variable.
+      if (auto AI =
+              dyn_cast<AllocaInst>(getBaseObject(LI->getPointerOperand())))
+        for (auto U : AI->users())
+          if (auto SI = dyn_cast<StoreInst>(U))
+            if (SI->getPointerOperand() == AI)
+              todo.push_back(SI->getValueOperand());
+    } else if (isa<CastInst>(V) || isa<GetElementPtrInst>(V) ||
+               isa<ExtractValueInst>(V) || isa<FreezeInst>(V))
+      todo.push_back(cast<Instruction>(V)->getOperand(0));
+    else if (isa<SelectInst>(V) || isa<PHINode>(V) || isa<InsertValueInst>(V))
+      for (auto &op : cast<Instruction>(V)->operands())
+        todo.push_back(op);
+  }
+  return false;
+}
+
+/// Whether the function passes a constant address to a function that is called
+/// through a pointer, and uses an address that it returns. That can be the same
+/// address, which then is its own shadow.
+static bool usesReturnedConstants(const GradientUtils &gutils) {
+  auto &DL = gutils.oldFunc->getParent()->getDataLayout();
+  for (auto &BB : *gutils.oldFunc)
+    for (auto &I : BB) {
+      auto call = dyn_cast<CallBase>(&I);
+      if (!call)
+        continue;
+      // A struct that is too large for the registers is returned in memory.
+      bool address = !call->getType()->isVoidTy() &&
+                     !gutils.isConstantValue(call) &&
+                     canHoldPointer(call->getType(), DL);
+      if (call->hasStructRetAttr())
+        address |= !gutils.isConstantValue(call->getArgOperand(0)) &&
+                   canHoldPointer(call->getParamStructRetType(0), DL);
+      if (!address || none_of(call->args(), [&](Use &arg) {
+            return arg->getType()->isPtrOrPtrVectorTy() &&
+                   !isa<ConstantPointerNull>(arg) && !isa<UndefValue>(arg) &&
+                   !isa<Function>(arg) && gutils.isConstantValue(arg);
+          }))
+        continue;
+      SmallPtrSet<const Value *, 8> seen;
+      if (returnsFromPointerCall(*call, seen))
+        return true;
+    }
+  return false;
+}
+
 void GradientUtils::forceActiveDetection() {
 
   TimeTraceScope timeScope("Activity Analysis", oldFunc->getName());
@@ -12280,6 +12356,11 @@ void GradientUtils::forceActiveDetection() {
                      << "\n";
     }
   }
+
+  // The caller of a function that is called through a pointer cannot tell which
+  // address it returns before the program runs. Compare the two then.
+  if (!runtimeActivity && usesReturnedConstants(*this))
+    runtimeActivity = true;
 }
 
 bool GradientUtils::isConstantValue(Value *val) const {

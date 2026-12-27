@@ -35,7 +35,7 @@ declare double @__enzyme_fwddiff(...)
 
 !0 = !{ptr @scale_rule}
 
-; CHECK: @"_enzyme_forward_scale'" = internal constant ptr @fixderivative_scale
+; CHECK: @"_enzyme_forward_scale'" = internal constant ptr @select_fixderivative_scale
 ; CHECK: define internal double @fwddiffeapply(ptr %x, ptr %"x'", i64 %i)
 ; CHECK:   call void %{{.+}}(i8 signext 3, ptr %x, ptr %"x'")
 

@@ -6491,14 +6491,13 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
 
     // A shadow may already contain the seed for the reverse pass. Overwriting
     // it here can silently zero the gradient, including in a combined call.
-    SmallVector<bool, 4> floating(todiff->arg_size(), false);
-    for (auto &arg : todiff->args()) {
-      auto info = oldTypeInfo.Arguments.find(&arg);
-      if (arg.getType()->isPointerTy() && info != oldTypeInfo.Arguments.end())
-        floating[arg.getArgNo()] = info->second[{0, -1}].isFloat() != nullptr;
-    }
+    auto floatAt = [&](unsigned i, int offset) {
+      auto info = oldTypeInfo.Arguments.find(todiff->getArg(i));
+      return info != oldTypeInfo.Arguments.end() &&
+             info->second[{0, offset}].isFloat() != nullptr;
+    };
     for (unsigned i : augmentedShadowWrites(*todiff, *foundcalled, width,
-                                            floating, PPC.FAM)) {
+                                            floatAt, PPC.FAM)) {
       if (!ReportedShadowWrites.insert({foundcalled, i}).second)
         continue;
       std::string text = "The augmented forward pass " + ruleName(*foundcalled) +
@@ -7538,6 +7537,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
   }
 
   SmallVector<CallInst *, 4> fnusers;
+  // The names of the globals come from the setting that was asked for.
   SmallVector<std::pair<GlobalVariable *, DerivativeMode>, 1> gfnusers;
   for (auto user : AugmentedCachedFunctions.find(tup)->second.fn->users()) {
     if (auto CI = dyn_cast<CallInst>(user)) {
@@ -7548,13 +7548,13 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
           if (auto G = dyn_cast<GlobalVariable>(cuser)) {
             if (GradientUtils::getShadowFunctionName(
                     *todiff, DerivativeMode::ReverseModeGradient, width,
-                    gutils->runtimeActivity) == G->getName()) {
+                    runtimeActivity) == G->getName()) {
               gfnusers.emplace_back(G, DerivativeMode::ReverseModeGradient);
               continue;
             }
             if (GradientUtils::getShadowFunctionName(
                     *todiff, DerivativeMode::ForwardModeSplit, width,
-                    gutils->runtimeActivity) == G->getName()) {
+                    runtimeActivity) == G->getName()) {
               gfnusers.emplace_back(G, DerivativeMode::ForwardModeSplit);
               continue;
             }
@@ -7621,7 +7621,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
     auto GV = pair.first;
     GV->setName("_tmp");
     auto R = gutils->GetOrCreateShadowFunction(
-        context, *this, TLI, TA, todiff, pair.second, gutils->runtimeActivity,
+        context, *this, TLI, TA, todiff, pair.second, runtimeActivity,
         gutils->strongZero, width, gutils->AtomicAdd);
     SmallVector<std::pair<ConstantExpr *, bool>, 1> users;
     GV->replaceAllUsesWith(ConstantExpr::getPointerCast(R, GV->getType()));

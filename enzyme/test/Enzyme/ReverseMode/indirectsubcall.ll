@@ -39,7 +39,7 @@ entry:
 !15 = !{!16, !16, i64 0}
 !16 = !{!"double", !5, i64 0}
 
-; CHECK: @"_enzyme_reverse_indirect'" = internal constant { i8* (double*, double*, double*, double*, double)*, { double } (double*, double*, double*, double*, double, i8*)* } { i8* (double*, double*, double*, double*, double)* @augmented_indirect, { double } (double*, double*, double*, double*, double, i8*)* @diffeindirect }
+; CHECK: @"_enzyme_reverse_indirect'" = internal constant { i8* (double*, double*, double*, double*, double)*, { double } (double*, double*, double*, double*, double, i8*)* } { i8* (double*, double*, double*, double*, double)* @select_augmented_indirect, { double } (double*, double*, double*, double*, double, i8*)* @select_diffeindirect }
 
 ; CHECK: define internal { double } @diffefoobard(double %init, double %differeturn)
 ; CHECK-NEXT: entry:

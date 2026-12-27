@@ -32,7 +32,7 @@ entry:
 
 declare double @__enzyme_fwddiff(...)
 
-; CHECK: @"_enzyme_forward_scale'" = internal constant ptr @fwddiffescale
+; CHECK: @"_enzyme_forward_scale'" = internal constant ptr @select_fwddiffescale
 ; CHECK: define internal double @fwddiffeapply(ptr %x, ptr %"x'", i64 %i)
 ; CHECK:   %[[f:.+]] = load ptr, ptr %"f'ipl"
 ; CHECK-NEXT:   %[[b:.+]] = call i1 %[[f]](i8 signext 3, i1 zeroext true, ptr %x, ptr %"x'", i16 signext 7, i16 signext 7)

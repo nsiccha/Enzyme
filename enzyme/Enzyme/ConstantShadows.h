@@ -22,6 +22,7 @@
 #include <string>
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/PassManager.h"
@@ -52,10 +53,11 @@ struct ConstantShadowUse {
 enum class RulePass { Augmented, Reverse, Forward };
 
 /// Which arguments have a shadow written as floating-point data by the
-/// augmented pass. Floating identifies homogeneous floating-point buffers.
+/// augmented pass. \p FloatAt says whether there is a floating-point number at
+/// a byte offset behind an argument of F, or at every offset for -1.
 llvm::SmallVector<unsigned, 4>
 augmentedShadowWrites(llvm::Function &F, llvm::Function &Rule, unsigned Width,
-                      llvm::ArrayRef<bool> Floating,
+                      llvm::function_ref<bool(unsigned, int)> FloatAt,
                       llvm::FunctionAnalysisManager &FAM);
 
 /// Find what \p Rule, the function for \p Pass of the custom rule of \p F for

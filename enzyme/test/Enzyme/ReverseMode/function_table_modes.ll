@@ -50,7 +50,7 @@ declare void @__enzyme_autodiff(...)
 ; CHECK-DAG: @[[rev2:table_shadow[.0-9]*]] = private unnamed_addr constant [2 x ptr] [ptr @"_enzyme_reverse2_square'", ptr @"_enzyme_reverse2_twice'"]
 ; CHECK-DAG: @{{shared_shadow[.0-9]*}} = internal constant [1 x ptr] [ptr @"_enzyme_forward_square'"]
 ; CHECK-DAG: @{{shared_shadow[.0-9]*}} = internal constant [1 x ptr] [ptr @"_enzyme_reverse_square'"]
-; CHECK-DAG: @"_enzyme_reverse2_square'" = internal constant { ptr, ptr } { ptr @augmented_square{{[.0-9]*}}, ptr @diffe2square }
+; CHECK-DAG: @"_enzyme_reverse2_square'" = internal constant { ptr, ptr } { ptr @select_augmented_square{{[.0-9]*}}, ptr @select_diffe2square }
 
 ; CHECK: define internal void @fwddiffeapply(ptr %x, ptr %"x'", i64 %i)
 ; CHECK: getelementptr inbounds [2 x ptr], ptr @[[fwd]], i64 0, i64 %i

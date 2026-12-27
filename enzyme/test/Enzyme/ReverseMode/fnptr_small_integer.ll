@@ -33,7 +33,7 @@ entry:
 
 declare void @__enzyme_autodiff(...)
 
-; CHECK: @"_enzyme_reverse_scale'" = internal constant { ptr, ptr } { ptr @augmented_scale, ptr @diffescale }
+; CHECK: @"_enzyme_reverse_scale'" = internal constant { ptr, ptr } { ptr @select_augmented_scale, ptr @select_diffescale }
 ; CHECK: define internal void @diffeapply(ptr %x, ptr %"x'", i64 %i, double %differeturn)
 ; CHECK:   %[[aug:.+]] = load ptr, ptr %"f'ipl"
 ; CHECK-NEXT:   %[[both:.+]] = call { ptr, i1 } %[[aug]](i8 signext 3, i1 zeroext true, ptr %x, ptr %"x'", i16 signext 7, i16 signext 7)

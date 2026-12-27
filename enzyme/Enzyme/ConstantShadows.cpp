@@ -15,6 +15,8 @@
 
 #include "ConstantShadows.h"
 
+#include <climits>
+
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -101,6 +103,50 @@ SetVector<Value *> derivedAddresses(ArrayRef<Value *> Roots) {
   return Found;
 }
 
+/// The address that an operand of a comparison holds.
+Value *comparedAddress(Value *V) {
+  if (auto Cast = dyn_cast<PtrToIntInst>(V))
+    V = Cast->getPointerOperand();
+  return V->stripPointerCasts();
+}
+
+/// Whether \p A is loaded through a shadow in the way in which \p B is loaded
+/// through the argument.
+bool corresponds(Value *A, Value *B, ArrayRef<Pair> Pairs, unsigned Depth = 0) {
+  A = A->stripPointerCasts();
+  B = B->stripPointerCasts();
+  for (const Pair &P : Pairs)
+    if (A == P.Shadow && B == P.Primal)
+      return true;
+  auto I = dyn_cast<Instruction>(A), J = dyn_cast<Instruction>(B);
+  if (Depth > 6 || !I || !J || !I->isSameOperationAs(J))
+    return false;
+  if (auto Load = dyn_cast<LoadInst>(I)) {
+    if (!Load->isSimple())
+      return false;
+  } else if (!isa<GetElementPtrInst>(I))
+    return false;
+  return corresponds(I->getOperand(0), J->getOperand(0), Pairs, Depth + 1) &&
+         std::equal(I->op_begin() + 1, I->op_end(), J->op_begin() + 1);
+}
+
+/// Add the pairs of pointers inside of structs that \p F compares, as in
+///   if (dx->data != x->data)
+void addComparedPairs(Function &F, SmallVectorImpl<Pair> &Pairs) {
+  SmallVector<Pair, 4> Found;
+  for (Instruction &I : instructions(F)) {
+    auto Cmp = dyn_cast<ICmpInst>(&I);
+    if (!Cmp || !Cmp->isEquality())
+      continue;
+    Value *A = comparedAddress(Cmp->getOperand(0)),
+          *B = comparedAddress(Cmp->getOperand(1));
+    for (const Pair &P : {Pair{A, B}, Pair{B, A}})
+      if (isa<LoadInst>(P.Shadow) && corresponds(P.Shadow, P.Primal, Pairs))
+        Found.push_back(P);
+  }
+  Pairs.append(Found.begin(), Found.end());
+}
+
 /// Add to \p Equal the pairs that are equal if \p Cond is \p Is.
 void impliedPairs(Value *Cond, bool Is, ArrayRef<Pair> Pairs,
                   SmallVectorImpl<Pair> &Equal, unsigned Depth = 0) {
@@ -119,13 +165,8 @@ void impliedPairs(Value *Cond, bool Is, ArrayRef<Pair> Pairs,
   if (!Cmp ||
       Cmp->getPredicate() != (Is ? ICmpInst::ICMP_EQ : ICmpInst::ICMP_NE))
     return;
-  auto strip = [](Value *V) {
-    if (auto Cast = dyn_cast<PtrToIntInst>(V))
-      V = Cast->getPointerOperand();
-    return V->stripPointerCasts();
-  };
-  A = strip(Cmp->getOperand(0));
-  B = strip(Cmp->getOperand(1));
+  A = comparedAddress(Cmp->getOperand(0));
+  B = comparedAddress(Cmp->getOperand(1));
   for (const Pair &P : Pairs)
     if ((A == P.Shadow && B == P.Primal) || (A == P.Primal && B == P.Shadow))
       Equal.push_back(P);
@@ -354,9 +395,37 @@ static Function *flattenRule(Function &Rule, FunctionAnalysisManager &FAM) {
   return Flat;
 }
 
+/// The place of an address behind the pointer it is computed from, or -1.
+static int offsetIn(Value *Ptr, const DataLayout &DL) {
+  int64_t At = 0;
+  if (GetPointerBaseWithConstantOffset(Ptr, At, DL) !=
+          getUnderlyingObject(Ptr) ||
+      At < 0 || At > INT_MAX / 2)
+    return -1;
+  return At;
+}
+
+/// Whether \p F reads or writes a floating-point number behind \p Base, in the
+/// bytes from \p From up to \p To. A negative \p From stands for any place.
+static bool usesFloatAt(Function &F, const Value *Base, int From, int To) {
+  auto &DL = F.getParent()->getDataLayout();
+  for (Instruction &I : instructions(F)) {
+    Value *Ptr = getLoadStorePointerOperand(&I);
+    if (!Ptr || !getLoadStoreType(&I)->isFPOrFPVectorTy() ||
+        getUnderlyingObject(Ptr) != Base)
+      continue;
+    int At = offsetIn(Ptr, DL);
+    int Size = DL.getTypeStoreSize(getLoadStoreType(&I)).getFixedValue();
+    if (From < 0 || At < 0 || (At < To && From < At + Size))
+      return true;
+  }
+  return false;
+}
+
 SmallVector<unsigned, 4>
 augmentedShadowWrites(Function &F, Function &Rule, unsigned Width,
-                      ArrayRef<bool> Floating, FunctionAnalysisManager &FAM) {
+                      function_ref<bool(unsigned, int)> FloatAt,
+                      FunctionAnalysisManager &FAM) {
   SmallVector<unsigned, 4> Result;
   if (Rule.isDeclaration() || Rule.onlyReadsMemory())
     return Result;
@@ -382,21 +451,44 @@ augmentedShadowWrites(Function &F, Function &Rule, unsigned Width,
     return Result;
 
   Function *Flat = flattenRule(Rule, FAM);
+  auto &DL = Flat->getParent()->getDataLayout();
+  // The type analysis does not look into a function that has a rule. How the
+  // rule and the function use the memory also tells what is in it.
+  Function *Self = nullptr;
+  auto holdsFloat = [&](unsigned Of, unsigned Place, int From, int To) {
+    if (From < 0 && FloatAt(Of, -1))
+      return true;
+    for (int At = std::max(From, 0); At < To; At++)
+      if (FloatAt(Of, At))
+        return true;
+    if (usesFloatAt(*Flat, Flat->getArg(Place - 1), From, To) ||
+        usesFloatAt(*Flat, Flat->getArg(Place), From, To))
+      return true;
+    if (F.isDeclaration())
+      return false;
+    if (!Self)
+      Self = flattenRule(F, FAM);
+    return usesFloatAt(*Self, Self->getArg(Of), From, To);
+  };
   for (auto [Of, Place] : Places) {
     auto *Shadow = Flat->getArg(Place);
     for (Instruction &I : instructions(Flat)) {
       Value *Dest;
+      int Size = 1;
+      bool Float = false;
       if (auto *Store = dyn_cast<StoreInst>(&I)) {
         // Integer stores may initialize tags or pointer fields in a
         // mixed record. Require a floating-point store or pointee type.
-        if (!Store->getValueOperand()->getType()->isFPOrFPVectorTy() &&
-            !Floating[Of])
-          continue;
         Dest = Store->getPointerOperand();
+        Size = DL.getTypeStoreSize(Store->getValueOperand()->getType())
+                   .getFixedValue();
+        Float = Store->getValueOperand()->getType()->isFPOrFPVectorTy();
       } else if (auto *Set = dyn_cast<MemSetInst>(&I)) {
-        if (!Floating[Of] || match(Set->getLength(), m_Zero()))
-          continue;
         Dest = Set->getRawDest();
+        if (auto *Len = dyn_cast<ConstantInt>(Set->getLength()))
+          Size = Len->getLimitedValue(4096);
+        if (!Size)
+          continue;
       } else
         continue;
       const Value *Base = getUnderlyingObject(Dest);
@@ -404,12 +496,18 @@ augmentedShadowWrites(Function &F, Function &Rule, unsigned Width,
         Base = Lane->getAggregateOperand();
       if (Base != Shadow)
         continue;
+      int From = offsetIn(Dest, DL);
+      if (!Float && !holdsFloat(Of, Place, From, From < 0 ? 0 : From + Size))
+        continue;
       Result.push_back(Of);
       break;
     }
   }
-  FAM.clear(*Flat, Flat->getName());
-  Flat->eraseFromParent();
+  for (Function *Clone : {Flat, Self})
+    if (Clone) {
+      FAM.clear(*Clone, Clone->getName());
+      Clone->eraseFromParent();
+    }
   return Result;
 }
 
@@ -476,6 +574,7 @@ findConstantShadowUses(Function &F, Function &Rule, ArrayRef<bool> Constant,
     Shadows.push_back(Shadow);
     Primals.push_back(All);
   }
+  addComparedPairs(*Flat, Pairs);
   markComparedStores(*Flat, Pairs);
   usePrimalWhereEqual(*Flat, Pairs);
   auto Comparisons = compareAsPrimal(*Flat, Shadows, Primals);

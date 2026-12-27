@@ -782,9 +782,10 @@ DiffeGradientUtils::addToDiffe(Value *val, Value *dif, IRBuilder<> &BuilderM,
     // through a pointer it can still have a place for one.
     // With several directions the first index selects a lane, not a
     // component of the argument. Keep the check for whole arguments only.
-    if (!addingType && isa<Argument>(val) &&
-        (idxs.empty() || (getWidth() > 1 && idxs.size() == 1 &&
-                          val->getType()->isIntegerTy())) &&
+    // The type of a wider integer does not tell of a number inside of it.
+    if (!addingType && isa<Argument>(val) && val->getType()->isIntegerTy() &&
+        val->getType()->getIntegerBitWidth() <= 64 &&
+        (idxs.empty() || (getWidth() > 1 && idxs.size() == 1)) &&
         TR.query(val)[{-1}] == BaseType::Integer)
       return addedSelects;
     if (!addingType) {
