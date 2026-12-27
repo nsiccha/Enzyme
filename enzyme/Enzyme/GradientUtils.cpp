@@ -6062,8 +6062,19 @@ bool GradientUtils::augmentedPrimalReturnUsed(llvm::Value *orig) const {
   return used;
 }
 
+/// Whether a function that is called through a pointer passes a derivative with
+/// an argument or a result of type \p T. The code that calls the pointer does
+/// not know which function it holds, and that function does not know who calls
+/// it, so both go by the type alone.
+static bool holdsDerivative(const Type *T) {
+  if (T->isVoidTy() || T->isEmptyTy())
+    return false;
+  // Type analysis takes every integer this small for plain data.
+  return !T->isIntegerTy() || cast<IntegerType>(T)->getBitWidth() >= 16;
+}
+
 DIFFE_TYPE GradientUtils::getDiffeType(Value *v, bool foreignFunction) const {
-  if (isConstantValue(v) && !foreignFunction) {
+  if (foreignFunction ? !holdsDerivative(v->getType()) : isConstantValue(v)) {
     return DIFFE_TYPE::CONSTANT;
   }
 
@@ -6204,6 +6215,170 @@ static GlobalVariable *getOrCreateCommonGlobalShadow(
   return shadow;
 }
 
+/// Whether the initializer of GV holds the address of a function, itself or in
+/// another global whose address it holds.
+static bool holdsFunctions(const GlobalVariable &GV) {
+  SmallPtrSet<const Constant *, 8> seen;
+  SmallVector<const Constant *, 8> todo = {&GV};
+  while (!todo.empty()) {
+    auto C = todo.pop_back_val();
+    if (!seen.insert(C).second)
+      continue;
+    if (isa<Function>(C))
+      return true;
+    // The operand of a global variable is its initializer.
+    for (auto &op : C->operands())
+      if (auto CO = dyn_cast<Constant>(op.get()))
+        todo.push_back(CO);
+  }
+  return false;
+}
+
+/// Whether another global holds the address of \p GV in its initializer. The
+/// shadow of that global holds the address of the shadow of \p GV then, so the
+/// latter has to be a global as well.
+static bool isAddressInInitializer(const GlobalVariable *GV) {
+  SmallVector<const Value *, 4> todo = {GV};
+  SmallPtrSet<const Value *, 4> seen;
+  while (!todo.empty()) {
+    for (const User *U : todo.pop_back_val()->users()) {
+      if (auto *Holder = dyn_cast<GlobalVariable>(U)) {
+        if (Holder->getName() != "llvm.used" &&
+            Holder->getName() != "llvm.compiler.used")
+          return true;
+      } else if (isa<Constant>(U) && !isa<GlobalValue>(U)) {
+        if (seen.insert(U).second)
+          todo.push_back(U);
+      }
+    }
+  }
+  return false;
+}
+
+/// Whether a derivative of the given mode takes shadows for directions. Split
+/// forward mode shares them with its augmented pass, as reverse mode does.
+static bool isForwardMode(DerivativeMode mode) {
+  return mode == DerivativeMode::ForwardMode ||
+         mode == DerivativeMode::ForwardModeError;
+}
+
+/// Whether a value of type T has room for a pointer, or if Numbers is set, for
+/// a floating-point number. An array of bytes may hold a number.
+static bool hasRoomFor(Type *T, bool Numbers) {
+  if (auto AT = dyn_cast<ArrayType>(T))
+    return (Numbers && AT->getElementType()->isIntegerTy(8)) ||
+           hasRoomFor(AT->getElementType(), Numbers);
+  if (auto ST = dyn_cast<StructType>(T))
+    return any_of(ST->elements(),
+                  [&](Type *E) { return hasRoomFor(E, Numbers); });
+  return Numbers ? T->isFPOrFPVectorTy() : T->isPtrOrPtrVectorTy();
+}
+
+/// Whether GV has a shadow of its own for each mode and width. Reverse adds to
+/// a shadow what Forward would read as the direction in which GV changes, so
+/// they share one only if the program can tell: it can name the shadow of a
+/// global that other files see, and it can reach the shadow of a global through
+/// that of a pointer to it.
+static bool hasShadowPerMode(const GlobalVariable &GV, unsigned width) {
+  if (holdsFunctions(GV))
+    return true;
+  if (isAddressInInitializer(&GV))
+    return false;
+  return GV.isConstant() || ((GV.hasLocalLinkage() || width > 1) &&
+                             !hasRoomFor(GV.getValueType(), /*Numbers*/ false));
+}
+
+/// Whether the shadow of GV for the given mode and width is a constant.
+/// Reverse adds to the shadow of a number, also where nobody reads the sum.
+static bool hasConstantShadow(const GlobalVariable &GV, DerivativeMode mode,
+                              unsigned width) {
+  return GV.isConstant() &&
+         (!hasRoomFor(GV.getValueType(), /*Numbers*/ true) ||
+          (isForwardMode(mode) && hasShadowPerMode(GV, width)));
+}
+
+/// The metadata of GV that names its shadow for derivatives of the given mode
+/// and width. The first shadow that is needed is "enzyme_shadow", which a
+/// program can also give itself. That one serves every mode and width in this
+/// case. A shadow made here has one lane for each derivative, and it may serve
+/// one mode only.
+static std::string getShadowKind(const GlobalVariable &GV, DerivativeMode mode,
+                                 unsigned width) {
+  auto md = GV.getMetadata("enzyme_shadow_purpose");
+  if (!md)
+    return "enzyme_shadow";
+  auto lanes = std::to_string(width);
+  auto purpose = getShadowPurpose(mode, width);
+  if (cast<MDString>(md->getOperand(0))->getString() == purpose)
+    return "enzyme_shadow";
+  if (hasShadowPerMode(GV, width))
+    return "enzyme_shadow_" + purpose;
+  return cast<MDString>(md->getOperand(1))->getString() == lanes
+             ? "enzyme_shadow"
+             : "enzyme_shadow_width" + lanes;
+}
+
+/// Record a shadow of GV that was made for derivatives of the given mode and
+/// width as what getShadowKind returned.
+static void setShadow(GlobalVariable &GV, StringRef kind, Constant *shadow,
+                      DerivativeMode mode, unsigned width) {
+  auto &C = GV.getContext();
+  GV.setMetadata(kind, MDTuple::get(C, {ConstantAsMetadata::get(shadow)}));
+  if (kind == "enzyme_shadow")
+    GV.setMetadata(
+        "enzyme_shadow_purpose",
+        MDTuple::get(C, {MDString::get(C, getShadowPurpose(mode, width)),
+                         MDString::get(C, std::to_string(width))}));
+}
+
+/// Note that a derivative of the given mode in F uses the shadow of GV, and
+/// warn if Forward and Reverse share a shadow that Reverse adds to and that the
+/// program does not mention.
+static void noteShadowUse(GlobalVariable &GV, DerivativeMode mode,
+                          unsigned width, const Function &F) {
+  const char *kind = "enzyme_shadow_users";
+  if (hasShadowFromProgram(GV) || hasShadowPerMode(GV, width) ||
+      !hasRoomFor(GV.getValueType(), /*Numbers*/ true))
+    return;
+  auto &C = GV.getContext();
+  std::string name = (GV.getName() + "_shadow").str();
+  StringRef user = isForwardMode(mode) ? "forward" : "reverse";
+  auto md = GV.getMetadata(kind);
+  if (!md) {
+    if (!GV.hasLocalLinkage() && GV.getParent()->getNamedValue(name))
+      user = "program";
+    GV.setMetadata(kind, MDTuple::get(C, {MDString::get(C, user)}));
+    return;
+  }
+  StringRef before = cast<MDString>(md->getOperand(0))->getString();
+  if (before != "forward" && before != "reverse")
+    return;
+  if (before == user)
+    return;
+  GV.setMetadata(kind, MDTuple::get(C, {MDString::get(C, "both")}));
+  std::string advice;
+  if (!GV.hasLocalLinkage() && !GV.isConstant())
+    advice = ", or declare \"" + name + "\" and set it to zero before Forward";
+  EmitWarningAlways(
+      "SharedGlobalShadow", F,
+      "Forward and Reverse use one buffer for the derivative of the global "
+      "variable \"",
+      GV.getName(),
+      "\". What Reverse adds there, Forward takes for the direction in which "
+      "the variable changes, and its result is wrong. If the variable does not "
+      "change, declare it const",
+      GV.hasLocalLinkage() ? "" : " or static", advice);
+}
+
+/// The linkage of a shadow of GV. The linker keeps one copy of a constant that
+/// several files define, such as a vtable, and wants one definition of any
+/// other. Their shadows can serve different modes, so each file keeps its own.
+static GlobalValue::LinkageTypes getShadowLinkage(const GlobalVariable &GV) {
+  if (GV.isConstant() && (GV.isWeakForLinker() || GV.isDeclarationForLinker()))
+    return GlobalValue::InternalLinkage;
+  return GV.getLinkage();
+}
+
 Constant *GradientUtils::GetOrCreateShadowConstant(
     RequestContext context, EnzymeLogic &Logic, TargetLibraryInfo &TLI,
     TypeAnalysis &TA, Constant *oval, DerivativeMode mode, bool runtimeActivity,
@@ -6272,8 +6447,9 @@ Constant *GradientUtils::GetOrCreateShadowConstant(
         startsWith(arg->getName(), "??_R")) // any of the MS RTTI manglings
       return arg;
 
-    if (hasMetadata(arg, "enzyme_shadow")) {
-      auto md = arg->getMetadata("enzyme_shadow");
+    const std::string kind = getShadowKind(*arg, mode, width);
+    if (hasMetadata(arg, kind)) {
+      auto md = arg->getMetadata(kind);
       if (!isa<MDTuple>(md)) {
         llvm::errs() << *arg << "\n";
         llvm::errs() << *md << "\n";
@@ -6310,25 +6486,36 @@ Constant *GradientUtils::GetOrCreateShadowConstant(
                            "at vector width greater than 1");
       Type *type = arg->getValueType();
       auto shadow = new GlobalVariable(
-          *arg->getParent(), type, arg->isConstant(), arg->getLinkage(),
-          Constant::getNullValue(type), arg->getName() + "_shadow", arg,
-          arg->getThreadLocalMode(), arg->getType()->getAddressSpace(),
-          arg->isExternallyInitialized());
-      arg->setMetadata("enzyme_shadow",
-                       MDTuple::get(shadow->getContext(),
-                                    {ConstantAsMetadata::get(shadow)}));
+          *arg->getParent(), type, hasConstantShadow(*arg, mode, width),
+          getShadowLinkage(*arg), Constant::getNullValue(type),
+          arg->getName() + "_shadow", arg, arg->getThreadLocalMode(),
+          arg->getType()->getAddressSpace(), arg->isExternallyInitialized());
+      setShadow(*arg, kind, shadow, mode, width);
       shadow->setAlignment(arg->getAlign());
       shadow->setUnnamedAddr(arg->getUnnamedAddr());
       if (arg->hasInitializer())
         shadow->setInitializer(GetOrCreateShadowConstant(
             context, Logic, TLI, TA, cast<Constant>(arg->getOperand(0)), mode,
             runtimeActivity, strongZero, width, AtomicAdd));
-      Logic.replaceLocalGlobalShadows(arg, {shadow});
+      Logic.replaceLocalGlobalShadows(arg, {shadow}, mode,
+                                      hasShadowPerMode(*arg, width));
       return shadow;
     }
   }
   llvm::errs() << " unknown constant to create shadow of: " << *oval << "\n";
   llvm_unreachable("unknown constant to create shadow of");
+}
+
+DIFFE_TYPE GradientUtils::getForwardPointerReturnType(const Type *RT) {
+  return holdsDerivative(RT) ? DIFFE_TYPE::DUP_ARG : DIFFE_TYPE::CONSTANT;
+}
+
+DIFFE_TYPE GradientUtils::getReversePointerReturnType(Type *RT) {
+  if (!holdsDerivative(RT))
+    return DIFFE_TYPE::CONSTANT;
+  std::set<Type *> seen;
+  return whatType(RT, DerivativeMode::ReverseModeCombined,
+                  /*integersAreConstant*/ false, seen);
 }
 
 Constant *GradientUtils::GetOrCreateShadowFunction(
@@ -6396,19 +6583,21 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
     TypeTree TT;
     if (a.getType()->isFPOrFPVectorTy())
       TT.insert({-1}, ConcreteType(a.getType()->getScalarType()));
+    else if (a.getType()->isIntegerTy() && !holdsDerivative(a.getType()))
+      // A registered rule is only used if Enzyme can make up the shadow that
+      // the rule takes and that nobody passes.
+      TT.insert({-1}, BaseType::Integer);
     type_args.Arguments.insert(std::pair<Argument *, TypeTree>(&a, TT));
     type_args.KnownValues.insert(
         std::pair<Argument *, std::set<int64_t>>(&a, {}));
+    // getDiffeType says the same where the function is called.
     DIFFE_TYPE typ;
     if (a.getType()->isFPOrFPVectorTy()) {
       typ = (mode == DerivativeMode::ForwardMode ||
              mode == DerivativeMode::ForwardModeError)
                 ? DIFFE_TYPE::DUP_ARG
                 : DIFFE_TYPE::OUT_DIFF;
-    } else if (a.getType()->isIntegerTy() &&
-               cast<IntegerType>(a.getType())->getBitWidth() < 16) {
-      typ = DIFFE_TYPE::CONSTANT;
-    } else if (a.getType()->isVoidTy() || a.getType()->isEmptyTy()) {
+    } else if (!holdsDerivative(a.getType())) {
       typ = DIFFE_TYPE::CONSTANT;
     } else {
       typ = DIFFE_TYPE::DUP_ARG;
@@ -6422,9 +6611,7 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
                            ? DIFFE_TYPE::OUT_DIFF
                            : DIFFE_TYPE::DUP_ARG;
 
-  if (fn->getReturnType()->isVoidTy() || fn->getReturnType()->isEmptyTy() ||
-      (fn->getReturnType()->isIntegerTy() &&
-       cast<IntegerType>(fn->getReturnType())->getBitWidth() < 16))
+  if (!holdsDerivative(fn->getReturnType()))
     retType = DIFFE_TYPE::CONSTANT;
 
   if (mode != DerivativeMode::ForwardMode &&
@@ -6448,10 +6635,14 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
   switch (mode) {
   case DerivativeMode::ForwardModeError:
   case DerivativeMode::ForwardMode: {
+    assert(retType == getForwardPointerReturnType(fn->getReturnType()));
     Constant *newf = Logic.CreateForwardDiff(
-        context, fn, retType, types, TA, false, mode, /*freeMemory*/ true,
-        runtimeActivity, strongZero, width, nullptr, type_args,
-        subsequent_calls_may_write, overwritten_args,
+        context, fn, retType, types, TA,
+        /*returnUsed*/ !fn->getReturnType()->isEmptyTy() &&
+            !fn->getReturnType()->isVoidTy(),
+        mode,
+        /*freeMemory*/ true, runtimeActivity, strongZero, width, nullptr,
+        type_args, subsequent_calls_may_write, overwritten_args,
         /*augmented*/ nullptr);
 
     assert(newf);
@@ -6565,6 +6756,25 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
         TA,
         /*map*/ &augdata);
     assert(newf);
+    if (customRule && width > 1) {
+      // The caller passes all shadows of an argument at once.
+      auto params = getDefaultFunctionTypeForAugmentation(fn->getFunctionType(),
+                                                          returnUsed, retType,
+                                                          types, width)
+                        .first;
+      if (!equal(params, augmented->getFunctionType()->params())) {
+        std::string s;
+        llvm::raw_string_ostream ss(s);
+        ss << "Custom augmented forward pass for function " << fn->getName()
+           << ", which is called through a pointer, does not take the "
+              "arguments and their shadows: it is "
+           << augmented->getName() << " of type "
+           << *augmented->getFunctionType() << "\n";
+        if (!EmitNoDerivativeError(ss.str(), fn, context))
+          EmitFailure("NoDerivative", fn->getSubprogram(), fn, ss.str());
+        return UndefValue::get(fn->getType());
+      }
+    }
     if (customRule) {
       auto passes = Logic.CreateAnonymousRulePasses(
           fn, augdata, cast<Function>(newf), tapeType, types, retType,
@@ -6588,9 +6798,9 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
         StructType::get(newf->getContext(),
                         {augmented->getType(), newf->getType()}),
         {augmented, newf});
-    // The passes of a rule for several shadows differ from those for one.
+    // The passes for several shadows differ from those for one.
     std::string prefix = "_enzyme_reverse";
-    if (customRule && width > 1)
+    if (width > 1)
       prefix += std::to_string(width);
     std::string globalname = (prefix + "_" + fn->getName() + "'").str();
     auto GV = fn->getParent()->getNamedValue(globalname);
@@ -7277,27 +7487,6 @@ Constant *getInitializedGlobalShadowInit(GlobalVariable &GV) {
   return Init;
 }
 
-/// Whether another global holds the address of \p GV in its initializer. The
-/// shadow of that global holds the address of the shadow of \p GV then, so the
-/// latter has to be a global as well.
-static bool isAddressInInitializer(const GlobalVariable *GV) {
-  SmallVector<const Value *, 4> todo = {GV};
-  SmallPtrSet<const Value *, 4> seen;
-  while (!todo.empty()) {
-    for (const User *U : todo.pop_back_val()->users()) {
-      if (auto *Holder = dyn_cast<GlobalVariable>(U)) {
-        if (Holder->getName() != "llvm.used" &&
-            Holder->getName() != "llvm.compiler.used")
-          return true;
-      } else if (isa<Constant>(U) && !isa<GlobalValue>(U)) {
-        if (seen.insert(U).second)
-          todo.push_back(U);
-      }
-    }
-  }
-  return false;
-}
-
 Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                                      TypeTree TT) {
   assert(oval && "expected non-null value to invert");
@@ -7580,9 +7769,11 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
     Value *aliasTarget = arg->getAliasee();
     return invertPointerM(aliasTarget, BuilderM, TT);
   } else if (auto arg = dyn_cast<GlobalVariable>(oval)) {
-    if (!hasMetadata(arg, "enzyme_shadow")) {
+    const std::string kind = getShadowKind(*arg, mode, width);
+    if (!hasMetadata(arg, kind)) {
 
-      if ((mode == DerivativeMode::ReverseModeCombined ||
+      if ((kind == "enzyme_shadow" || !holdsFunctions(*arg)) &&
+          (mode == DerivativeMode::ReverseModeCombined ||
            mode == DerivativeMode::ForwardMode ||
            mode == DerivativeMode::ForwardModeError) &&
           arg->getType()->getPointerAddressSpace() == 0) {
@@ -7633,7 +7824,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                 antialloca->setAlignment(*arg->getAlign());
               }
               Logic.LocalGlobalShadows[arg].push_back(
-                  {AllocaLane++, antialloca, nullptr});
+                  {AllocaLane++, getWidth(), mode, antialloca, nullptr});
               return antialloca;
             };
 
@@ -7677,6 +7868,15 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
         }
       }
 
+      // The shadow made below also takes the place of local ones.
+      const bool perMode = hasShadowPerMode(*arg, width);
+      auto locals = Logic.LocalGlobalShadows.find(arg);
+      if (!perMode && locals != Logic.LocalGlobalShadows.end())
+        for (auto &local : locals->second)
+          if (local.Width == width && local.Shadow)
+            noteShadowUse(*arg, local.Mode, width, *oldFunc);
+      noteShadowUse(*arg, mode, width, *oldFunc);
+
       auto TT = llvm::Triple(newFunc->getParent()->getTargetTriple());
       int SharedAddrSpace = getGPUSharedAddrSpace(TT);
       int AddrSpace = cast<PointerType>(arg->getType())->getAddressSpace();
@@ -7699,17 +7899,17 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
         return shadow;
       }
 
-      if (getWidth() == 1) {
+      // A program can name this shadow itself, so there is only one.
+      if (getWidth() == 1 &&
+          (kind == "enzyme_shadow" || !holdsFunctions(*arg))) {
         auto TTG = TR.query(arg).Lookup(
             DL.getTypeAllocSize(arg->getValueType()).getFixedValue(), DL);
         if (auto shadow =
                 getOrCreateCommonGlobalShadow(arg, TTG, [&](Constant *C) {
                   return invertPointerM(C, BuilderM, TTG);
                 })) {
-          arg->setMetadata("enzyme_shadow",
-                           MDTuple::get(shadow->getContext(),
-                                        {ConstantAsMetadata::get(shadow)}));
-          Logic.replaceLocalGlobalShadows(arg, {shadow});
+          setShadow(*arg, kind, shadow, mode, width);
+          Logic.replaceLocalGlobalShadows(arg, {shadow}, mode, perMode);
           invertedPointers.insert(std::make_pair(
               (const Value *)oval, InvertedPointerVH(this, shadow)));
           return shadow;
@@ -7742,9 +7942,10 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
         SmallVector<Constant *, 1> LaneShadows;
         auto rule = [&]() {
           auto shadow = new GlobalVariable(
-              *arg->getParent(), elemTy, arg->isConstant(), arg->getLinkage(),
-              Constant::getNullValue(elemTy), arg->getName() + "_shadow", arg,
-              arg->getThreadLocalMode(), arg->getType()->getAddressSpace(),
+              *arg->getParent(), elemTy, hasConstantShadow(*arg, mode, width),
+              getShadowLinkage(*arg), Constant::getNullValue(elemTy),
+              arg->getName() + "_shadow", arg, arg->getThreadLocalMode(),
+              arg->getType()->getAddressSpace(),
               arg->isExternallyInitialized());
           shadow->setAlignment(arg->getAlign());
           shadow->setUnnamedAddr(arg->getUnnamedAddr());
@@ -7753,10 +7954,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
         };
 
         Value *shadow = applyChainRule(oval->getType(), BuilderM, rule);
-        arg->setMetadata(
-            "enzyme_shadow",
-            MDTuple::get(shadow->getContext(),
-                         {ConstantAsMetadata::get(cast<Constant>(shadow))}));
+        setShadow(*arg, kind, cast<Constant>(shadow), mode, width);
         if (getWidth() != 1) {
           BuilderM.Insert(InsertValueInst::Create(shadow, arg, {0}), "tmp");
         }
@@ -7775,7 +7973,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                              TR.query(oval).Lookup(tsize, DL)));
         }
 
-        Logic.replaceLocalGlobalShadows(arg, LaneShadows);
+        Logic.replaceLocalGlobalShadows(arg, LaneShadows, mode, perMode);
         invertedPointers.insert(std::make_pair(
             (const Value *)oval, InvertedPointerVH(this, shadow)));
         return shadow;
@@ -7792,7 +7990,8 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
         return res;
       return UndefValue::get(getShadowType(arg->getType()));
     }
-    auto md = arg->getMetadata("enzyme_shadow");
+    noteShadowUse(*arg, mode, width, *oldFunc);
+    auto md = arg->getMetadata(kind);
     if (!isa<MDTuple>(md)) {
       std::string s;
       llvm::raw_string_ostream ss(s);
@@ -7811,7 +8010,8 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
     auto gvemd = cast<ConstantAsMetadata>(md2->getOperand(0));
     auto cs = cast<Constant>(gvemd->getValue());
 
-    if (width > 1) {
+    // The lanes of a shadow made here are separate globals.
+    if (width > 1 && !isa<ArrayType>(cs->getType())) {
       SmallVector<Constant *, 2> Vals;
       for (unsigned i = 0; i < width; ++i) {
 

@@ -604,6 +604,9 @@ public:
   /// shadow global, and the memset that zeroes it.
   struct LocalGlobalShadow {
     unsigned Lane;
+    /// The number of lanes, which is that of the derivative it is in.
+    unsigned Width;
+    DerivativeMode Mode;
     llvm::WeakVH Shadow;
     llvm::WeakVH Init;
   };
@@ -617,9 +620,11 @@ public:
       LocalGlobalShadows;
 
   /// Replace the local shadows of \p Global with \p Shadows, its shadow
-  /// globals (one per vector lane), and drop their zero initialization.
+  /// globals (one per vector lane), and drop their zero initialization. If
+  /// \p PerMode is set, they serve \p Mode only.
   void replaceLocalGlobalShadows(llvm::GlobalVariable *Global,
-                                 llvm::ArrayRef<llvm::Constant *> Shadows);
+                                 llvm::ArrayRef<llvm::Constant *> Shadows,
+                                 DerivativeMode Mode, bool PerMode);
 
   struct AugmentedCacheKey {
     llvm::Function *fn;
@@ -1024,7 +1029,16 @@ bool legalCombinedForwardReverse(
 std::pair<llvm::SmallVector<llvm::Type *, 4>,
           llvm::SmallVector<llvm::Type *, 4>>
 getDefaultFunctionTypeForAugmentation(llvm::FunctionType *called,
-                                      bool returnUsed, DIFFE_TYPE retType);
+                                      bool returnUsed, DIFFE_TYPE retType,
+                                      llvm::ArrayRef<DIFFE_TYPE> tys,
+                                      unsigned width = 1);
+
+std::pair<llvm::SmallVector<llvm::Type *, 4>,
+          llvm::SmallVector<llvm::Type *, 4>>
+getDefaultFunctionTypeForGradient(llvm::FunctionType *called,
+                                  DIFFE_TYPE retType,
+                                  llvm::ArrayRef<DIFFE_TYPE> tys,
+                                  unsigned width = 1);
 
 std::pair<llvm::SmallVector<llvm::Type *, 4>,
           llvm::SmallVector<llvm::Type *, 4>>

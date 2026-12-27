@@ -110,9 +110,14 @@ entry:
 ; CHECK: %order = call i32 @strcmp(ptr %name, ptr %othername)
 ; CHECK-NEXT: %same = icmp eq i32 %order, 0
 ; CHECK-NEXT: ret i1 %same
-; CHECK-LABEL: define internal ptr @fwddiffeget_deleter(
+; What is called through a pointer returns its result and the derivative of it.
+; CHECK-LABEL: define internal { ptr, ptr } @fwddiffeget_deleter(
 ; CHECK: %same = call zeroext i1 @_ZNKSt9type_infoeqERKS_(ptr %type, ptr @type)
-; CHECK: select i1 %same, ptr %"this'", ptr null
+; CHECK: %[[shadow:.+]] = select i1 %same, ptr %"this'", ptr null
+; CHECK-NEXT: %r = select i1 %same, ptr %this, ptr null
+; CHECK-NEXT: %[[first:.+]] = insertvalue { ptr, ptr } undef, ptr %r, 0
+; CHECK-NEXT: %[[both:.+]] = insertvalue { ptr, ptr } %[[first]], ptr %[[shadow]], 1
+; CHECK-NEXT: ret { ptr, ptr } %[[both]]
 
 ; CHECK-LABEL: define internal double @fwddifferegister(
 ; CHECK-NEXT: entry:

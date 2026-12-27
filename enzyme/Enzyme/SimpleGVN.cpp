@@ -391,6 +391,12 @@ bool simplifyGVN(Function &F, DominatorTree &DT, const DataLayout &DL,
     // Try to forward {stores, previous loads} to loads using simplified
     // algorithm
     for (auto &[LI, LoadOffset] : Loads) {
+      // A volatile load must read memory. A handler that `setjmp` returns to
+      // reads the variables of its function this way: it sees the stores that
+      // ran before the exception, and no edge of the CFG leads from those
+      // stores to the handler.
+      if (LI->isVolatile())
+        continue;
       uint64_t LoadSize = DL.getTypeStoreSize(LI->getType());
 
       // Step 1: Find all stores that may alias with this load

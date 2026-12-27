@@ -97,8 +97,10 @@
 #include "GradientUtils.h"
 #include "InstructionBatcher.h"
 #include "LibraryFuncs.h"
+#include "NumberParts.h"
 #include "TraceGenerator.h"
 #include "Utils.h"
+#include "VTableShadows.h"
 
 #define addAttribute addAttributeAtIndex
 #define getAttribute getAttributeAtIndex
@@ -4001,27 +4003,27 @@ std::string to_string(Function &F, const std::vector<bool> &us) {
 //! assuming not top level
 std::pair<SmallVector<Type *, 4>, SmallVector<Type *, 4>>
 getDefaultFunctionTypeForAugmentation(FunctionType *called, bool returnUsed,
-                                      DIFFE_TYPE retType) {
+                                      DIFFE_TYPE retType,
+                                      ArrayRef<DIFFE_TYPE> tys,
+                                      unsigned width) {
   SmallVector<Type *, 4> args;
   SmallVector<Type *, 4> outs;
-  for (auto &argType : called->params()) {
+  for (auto &&[argType, ty] : llvm::zip(called->params(), tys)) {
     args.push_back(argType);
 
-    if (!argType->isFPOrFPVectorTy()) {
-      args.push_back(argType);
+    if (ty == DIFFE_TYPE::DUP_ARG || ty == DIFFE_TYPE::DUP_NONEED) {
+      args.push_back(GradientUtils::getShadowType(argType, width));
     }
   }
 
   auto ret = called->getReturnType();
-  // TODO CONSIDER a.getType()->isIntegerTy() &&
-  // cast<IntegerType>(a.getType())->getBitWidth() < 16
   outs.push_back(getInt8PtrTy(called->getContext()));
   if (!ret->isVoidTy() && !ret->isEmptyTy()) {
     if (returnUsed) {
       outs.push_back(ret);
     }
     if (retType == DIFFE_TYPE::DUP_ARG || retType == DIFFE_TYPE::DUP_NONEED) {
-      outs.push_back(ret);
+      outs.push_back(GradientUtils::getShadowType(ret, width));
     }
   }
 
@@ -4031,8 +4033,7 @@ getDefaultFunctionTypeForAugmentation(FunctionType *called, bool returnUsed,
 //! assuming not top level
 std::pair<SmallVector<Type *, 4>, SmallVector<Type *, 4>>
 getDefaultFunctionTypeForGradient(FunctionType *called, DIFFE_TYPE retType,
-                                  ArrayRef<DIFFE_TYPE> tys,
-                                  unsigned width = 1) {
+                                  ArrayRef<DIFFE_TYPE> tys, unsigned width) {
   SmallVector<Type *, 4> args;
   SmallVector<Type *, 4> outs;
 
@@ -6439,6 +6440,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
   std::vector<bool> _overwritten_argsPP = _overwritten_args;
 
   gutils->forceActiveDetection();
+  checkNumberParts(gutils);
   gutils->computeGuaranteedFrees();
 
   CacheAnalysis CA(gutils->allocationsWithGuaranteedFree,
@@ -8813,6 +8815,9 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
   const std::vector<bool> &_overwritten_argsPP = key.overwritten_args;
 
   gutils->forceActiveDetection();
+  // The augmented pass reports what it shares with the reverse pass.
+  if (key.mode != DerivativeMode::ReverseModeGradient)
+    checkNumberParts(gutils);
   gutils->planAdjointPrecision();
 
   // requires is_value_needed_in_reverse, that needs unnecessaryValues
@@ -9682,6 +9687,7 @@ Function *EnzymeLogic::CreateForwardDiff(
       getGuaranteedUnreachable(gutils->oldFunc);
 
   gutils->forceActiveDetection();
+  checkNumberParts(gutils);
 
   // TODO populate with actual unnecessaryInstructions once the dependency
   // cycle with activity analysis is removed
@@ -11624,13 +11630,21 @@ llvm::Function *EnzymeLogic::CreateNoFree(RequestContext context, Function *F) {
 }
 
 void EnzymeLogic::replaceLocalGlobalShadows(GlobalVariable *Global,
-                                            ArrayRef<Constant *> Shadows) {
+                                            ArrayRef<Constant *> Shadows,
+                                            DerivativeMode Mode, bool PerMode) {
   auto Found = LocalGlobalShadows.find(Global);
   if (Found == LocalGlobalShadows.end())
     return;
+  const unsigned Width = Shadows.size();
+  auto isServed = [&](const LocalGlobalShadow &Local) {
+    return Local.Width == Width &&
+           (!PerMode || getShadowPurpose(Local.Mode, Width) ==
+                            getShadowPurpose(Mode, Width));
+  };
   for (LocalGlobalShadow &Local : Found->second) {
-    assert(Local.Lane < Shadows.size() &&
-           "a local shadow lane has no shadow global");
+    // Other derivatives have shadows of their own.
+    if (!isServed(Local))
+      continue;
     // The shadow global accumulates derivatives across functions and calls,
     // so it must not be zeroed where the local shadow was.
     if (auto *Init =
@@ -11647,7 +11661,9 @@ void EnzymeLogic::replaceLocalGlobalShadows(GlobalVariable *Global,
             dyn_cast_or_null<AllocaInst>(static_cast<Value *>(Local.Shadow)))
       Alloca->replaceAllUsesWith(Shadows[Local.Lane]);
   }
-  LocalGlobalShadows.erase(Found);
+  erase_if(Found->second, isServed);
+  if (Found->second.empty())
+    LocalGlobalShadows.erase(Found);
 }
 
 void EnzymeLogic::clear() {

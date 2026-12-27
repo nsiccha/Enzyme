@@ -242,6 +242,7 @@ cc_library(
         "Enzyme/FunctionUtils.cpp",
         "Enzyme/GradientUtils.cpp",
         "Enzyme/InstructionBatcher.cpp",
+        "Enzyme/NumberParts.cpp",
         "Enzyme/RuleArguments.cpp",
         "Enzyme/TraceGenerator.cpp",
         "Enzyme/TraceInterface.cpp",

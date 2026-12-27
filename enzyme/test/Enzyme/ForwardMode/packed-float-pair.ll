@@ -28,8 +28,9 @@ entry:
 declare float @__enzyme_fwddiff(...)
 
 ; CHECK: define internal float @fwddiffetester(float %a, float %"a'", float %b, float %"b'")
-; CHECK:   %[[dbext:.+]] = zext i32 %{{.*}} to i64
-; CHECK:   %[[dbshl:.+]] = shl i64 %[[dbext]], 32
-; CHECK:   %[[daext:.+]] = zext i32 %{{.*}} to i64
-; CHECK:   %[[dpack:.+]] = or i64 %[[dbshl]], %[[daext]]
-; CHECK:   %{{.*}} = lshr i64 %[[dpack]], 32
+; CHECK-NEXT: entry:
+; CHECK-NEXT:   %[[da:.+]] = fmul fast float %"a'", %b
+; CHECK-NEXT:   %[[db:.+]] = fmul fast float %"b'", %a
+; CHECK-NEXT:   %[[d:.+]] = fadd fast float %[[da]], %[[db]]
+; CHECK-NEXT:   ret float %[[d]]
+; CHECK-NEXT: }

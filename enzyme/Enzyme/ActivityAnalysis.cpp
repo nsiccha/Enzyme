@@ -61,6 +61,7 @@
 
 #include "ActivityAnalysis.h"
 #include "Utils.h"
+#include "VTableShadows.h"
 
 #include "llvm/Demangle/Demangle.h"
 
@@ -1874,6 +1875,22 @@ bool ActivityAnalyzer::isConstantValue(TypeResults const &TR, Value *Val) {
           hasMetadata(I, "enzyme_inactive_val")) {
         if (EnzymePrintActivity)
           llvm::errs() << "forced inactive val (MD)" << *Val << "\n";
+        InsertConstantValue(TR, Val);
+        return true;
+      }
+    }
+    // A number in constant memory never changes. The memory can still have a
+    // shadow, which holds the derivatives of functions next to the number.
+    if (auto LI = dyn_cast<LoadInst>(Val)) {
+      auto GV =
+          dyn_cast<GlobalVariable>(getBaseObject(LI->getPointerOperand()));
+      auto &DL = LI->getModule()->getDataLayout();
+      if (GV && GV->isConstant() && !hasShadowFromProgram(*GV) &&
+          (LI->getType()->isFPOrFPVectorTy() ||
+           TR.query(LI).allFloat(LI, DL))) {
+        if (EnzymePrintActivity)
+          llvm::errs() << " VALUE const number from constant memory " << *Val
+                       << "\n";
         InsertConstantValue(TR, Val);
         return true;
       }

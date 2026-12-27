@@ -79,11 +79,13 @@
 #include "EnzymeCallMarkers.h"
 #include "EnzymeLogic.h"
 #include "GradientUtils.h"
+#include "NumberParts.h"
 #include "PassUtils.h"
 #include "PoolAllocations.h"
 #include "TraceInterface.h"
 #include "TraceUtils.h"
 #include "Utils.h"
+#include "VTableShadows.h"
 
 #include "InstructionBatcher.h"
 
@@ -3206,6 +3208,15 @@ public:
           }
         }
       }
+    }
+
+    // Only a module that asks for derivatives needs this.
+    if (any_of(M,
+               [](Function &F) { return F.getName().contains("__enzyme"); })) {
+      changed |= expandRelativeTables(M);
+      for (Function &F : M)
+        if (!F.empty())
+          changed |= mergeNumberParts(F, Logic.PPC.FAM);
     }
 
     if (Logic.PostOpt && EnzymeOMPOpt) {

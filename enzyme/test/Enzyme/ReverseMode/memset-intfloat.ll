@@ -12,7 +12,8 @@ define void @f(i8* %x) {
   %xp = bitcast i8* %x to double*
   %flt = load double, double* %xp, align 8, !tbaa !7
   %g = getelementptr inbounds double, double* %xp, i32 1
-  %int = load double, double* %g, align 8, !tbaa !4
+  %gi = bitcast double* %g to i64*
+  %int = load i64, i64* %gi, align 8, !tbaa !4
   call void @g() "enzyme_inactive"
   ret void
 }

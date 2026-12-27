@@ -720,6 +720,8 @@ public:
                 unsigned width, bool omp);
 
 public:
+  /// How a call passes the derivative of its argument \p v. A \p
+  /// foreignFunction is one that is called through a pointer.
   DIFFE_TYPE getDiffeType(llvm::Value *v, bool foreignFunction) const;
 
   DIFFE_TYPE getReturnDiffeType(llvm::Value *orig, bool *primalReturnUsedP,
@@ -900,6 +902,16 @@ public:
       RequestContext context, EnzymeLogic &Logic, llvm::TargetLibraryInfo &TLI,
       TypeAnalysis &TA, llvm::Constant *F, DerivativeMode mode,
       bool runtimeActivity, bool strongZero, unsigned width, bool AtomicAdd);
+
+  /// How a function that returns \p RT passes back the derivative of its result
+  /// in forward mode when it is called through a pointer. It also returns the
+  /// result itself, unless \p RT is void or empty. The code that calls the
+  /// pointer does not know which function it holds, and that function does not
+  /// know who calls it, so both go by the type alone.
+  static DIFFE_TYPE getForwardPointerReturnType(const llvm::Type *RT);
+
+  /// The same for reverse mode.
+  static DIFFE_TYPE getReversePointerReturnType(llvm::Type *RT);
 
   static llvm::Constant *GetOrCreateShadowFunction(
       RequestContext context, EnzymeLogic &Logic, llvm::TargetLibraryInfo &TLI,

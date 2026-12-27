@@ -28,13 +28,10 @@ entry:
 declare { float, float } @__enzyme_autodiff(...)
 
 ; CHECK: define internal { float, float } @diffetester(float %a, float %b, float %differeturn)
-; CHECK:   %[[hi:.+]] = and i64 %[[d:.+]], -4294967296
-; CHECK-NEXT:   %[[lo:.+]] = and i64 %[[d]], 4294967295
-; CHECK-NEXT:   %[[lot:.+]] = trunc i64 %[[lo]] to i32
-; CHECK-NEXT:   %[[his:.+]] = lshr i64 %[[hi]], 32
-; CHECK-NEXT:   %[[hit:.+]] = trunc i64 %[[his]] to i32
-; CHECK-NEXT:   %[[db:.+]] = bitcast i32 %[[hit]] to float
-; CHECK-NEXT:   %[[da:.+]] = bitcast i32 %[[lot]] to float
+; CHECK-NEXT: entry:
+; CHECK-NEXT:   %[[da:.+]] = fmul fast float %differeturn, %b
+; CHECK-NEXT:   %[[db:.+]] = fmul fast float %differeturn, %a
 ; CHECK-NEXT:   %[[r0:.+]] = insertvalue { float, float } undef, float %[[da]], 0
 ; CHECK-NEXT:   %[[r1:.+]] = insertvalue { float, float } %[[r0]], float %[[db]], 1
 ; CHECK-NEXT:   ret { float, float } %[[r1]]
+; CHECK-NEXT: }

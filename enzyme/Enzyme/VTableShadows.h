@@ -47,6 +47,26 @@
 
 #include "EnzymeLogic.h"
 
+/// What the derivatives of a function that is called through a pointer are for,
+/// as part of a name: a mode, and the number of derivatives if there are
+/// several. A shadow that holds such derivatives serves no other purpose.
+std::string getShadowPurpose(DerivativeMode mode, unsigned width);
+
+/// Whether the program itself gives GV a shadow.
+bool hasShadowFromProgram(const llvm::GlobalVariable &GV);
+
+/// LLVM can store a constant table of addresses as distances from the table,
+/// which llvm.load.relative reads. Turn such tables back into tables of
+/// addresses, which can have a shadow. Return whether M changed.
+bool expandRelativeTables(llvm::Module &M);
+
+/// If a call through Callee loads the function from a constant that this module
+/// only declares, return that constant. The derivatives of the functions in it
+/// are not known, unless the program gives the constant a shadow. Certain is
+/// set to whether the function cannot come from anywhere else.
+llvm::GlobalVariable *getUnknownFunctionTable(llvm::Value *Callee,
+                                              bool &Certain);
+
 /// What GradientUtils::GetOrCreateShadowFunction needs to create a derivative.
 struct ShadowFunctionOptions {
   RequestContext context;

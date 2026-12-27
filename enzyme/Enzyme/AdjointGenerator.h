@@ -2820,21 +2820,29 @@ public:
         }
       }
     } else {
+      auto &DL = gutils->newFunc->getParent()->getDataLayout();
       for (InsertValueInst *iv = &IVI;;) {
+        Value *inserted = iv->getInsertedValueOperand();
         size_t size0 = 1;
-        if (iv->getInsertedValueOperand()->getType()->isSized() &&
-            (iv->getInsertedValueOperand()->getType()->isIntOrIntVectorTy() ||
-             iv->getInsertedValueOperand()->getType()->isFPOrFPVectorTy()))
-          size0 =
-              (gutils->newFunc->getParent()->getDataLayout().getTypeSizeInBits(
-                   iv->getInsertedValueOperand()->getType()) +
-               7) /
-              8;
-        auto it = TR.intType(size0, iv->getInsertedValueOperand(), iv, gutils,
+        if (inserted->getType()->isSized() &&
+            (inserted->getType()->isIntOrIntVectorTy() ||
+             inserted->getType()->isFPOrFPVectorTy()))
+          size0 = (DL.getTypeSizeInBits(inserted->getType()) + 7) / 8;
+        auto it = TR.intType(size0, inserted, iv, gutils,
                              /*err*/ nullptr);
         if (it.isFloat() || !it.isKnown()) {
           floatingInsertion = true;
           break;
+        }
+        // A struct that starts with a pointer or an integer can hold a
+        // floating-point number after it.
+        if (inserted->getType()->isAggregateType()) {
+          auto TT = TR.queryOrTrueType(inserted);
+          size_t size = (DL.getTypeSizeInBits(inserted->getType()) + 7) / 8;
+          for (size_t i = 0; i < size && !floatingInsertion; ++i)
+            floatingInsertion = TT[{(int)i}].isFloat() != nullptr;
+          if (floatingInsertion)
+            break;
         }
         Value *val = iv->getAggregateOperand();
         if (gutils->isConstantValue(val))
@@ -6178,8 +6186,17 @@ public:
 #endif
       default:
         if (!gutils->isConstantValue(&I)) {
-          auto toset =
+          Value *toset =
               Constant::getNullValue(gutils->getShadowType(I.getType()));
+          // The derivative would call a function through the null pointer.
+          if (ID == Intrinsic::load_relative) {
+            std::string s;
+            llvm::raw_string_ostream ss(s);
+            ss << "cannot find shadow for " << I;
+            if (auto shadow = EmitNoShadowError(ss.str(), I, I.getDebugLoc(),
+                                                gutils, Builder2))
+              toset = shadow;
+          }
           setDiffe(&I, toset, Builder2);
         }
         if (gutils->isConstantInstruction(&I))
@@ -7132,14 +7149,22 @@ public:
     // An indirect derivative call uses a shadow function and its fixed ABI.
     // A constant native pointer has no such shadow. Diagnose it before argument
     // classification tries to duplicate inactive allocations (or interpret the
-    // native address as a derivative-function structure).
-    // The passes that such a function structure holds take one shadow, except in
-    // forward mode.
-    const bool severalShadows = gutils->getWidth() > 1 &&
-                                Mode != DerivativeMode::ForwardMode &&
-                                Mode != DerivativeMode::ForwardModeError;
-    if (foreignFunction && (severalShadows || gutils->isConstantValue(
-                                                  call.getCalledOperand()))) {
+    // native address as a derivative-function structure). The shadow of a table
+    // that another file defines has none either.
+    bool certain = false;
+    GlobalVariable *unknown =
+        foreignFunction
+            ? getUnknownFunctionTable(call.getCalledOperand(), certain)
+            : nullptr;
+    if (unknown && !certain && Mode != DerivativeMode::ReverseModeGradient)
+      EmitWarningAlways(
+          "UnknownFunctionTable", call,
+          "The derivative of this call crashes if it calls a function "
+          "from \"",
+          unknown->getName(),
+          "\", because another file defines that constant: ", call);
+    if (foreignFunction &&
+        (certain || gutils->isConstantValue(call.getCalledOperand()))) {
       // The augmented primal must follow the original control flow. An error
       // about a missing reverse derivative belongs in the reverse pass: raising
       // it here can activate a primal exception handler and silently return the
@@ -7153,14 +7178,17 @@ public:
           getForwardBuilder(Builder2);
         std::string str;
         raw_string_ostream ss(str);
-        if (severalShadows)
-          ss << "Cannot differentiate a call through a function pointer for "
-                "several shadows at once (enzyme_width), except in forward "
-                "mode: ";
+        if (certain)
+          ss << "No derivative available for a call through \""
+             << unknown->getName()
+             << "\", because another file defines that constant. Define it "
+                "where "
+                "this function is differentiated: "
+             << call;
         else
           ss << "No derivative available for indirect call through an inactive "
-                "function pointer: ";
-        ss << call;
+                "function pointer: "
+             << call;
         EmitNoDerivativeError(ss.str(), call, gutils, Builder2);
       }
       auto found = gutils->invertedPointers.find(&call);
@@ -7364,6 +7392,8 @@ public:
 
       Value *newcalled = nullptr;
       FunctionType *FT = nullptr;
+      bool returnsPrimal = subretused;
+      bool returnsShadow = subretType != DIFFE_TYPE::CONSTANT;
 
       if (called) {
         newcalled = gutils->Logic.CreateForwardDiff(
@@ -7379,6 +7409,16 @@ public:
         FT = cast<Function>(newcalled)->getFunctionType();
       } else {
         auto callval = call.getCalledOperand();
+        // The shadow of the pointer holds what the augmented pass needs: the
+        // augmented and the reverse function, but no forward one.
+        if (Mode == DerivativeMode::ForwardModeSplit) {
+          std::string str;
+          raw_string_ostream ss(str);
+          ss << "Forward split mode cannot differentiate a call through a "
+                "function pointer: "
+             << call;
+          EmitNoDerivativeError(ss.str(), call, gutils, Builder2);
+        }
         newcalled = gutils->invertPointerM(callval, BuilderZ);
 
         if (gutils->getWidth() > 1) {
@@ -7391,13 +7431,17 @@ public:
             "whose runtime value is inactive",
             gutils->getNewFromOriginal(call.getDebugLoc()), &call);
 
+        // What the pointer returns, whether or not this call uses it.
         auto ft = call.getFunctionType();
-        bool retActive = subretType != DIFFE_TYPE::CONSTANT;
+        returnsPrimal =
+            !call.getType()->isVoidTy() && !call.getType()->isEmptyTy();
+        returnsShadow = GradientUtils::getForwardPointerReturnType(
+                            call.getType()) != DIFFE_TYPE::CONSTANT;
 
-        FT = getFunctionTypeForClone(
-            ft, Mode, gutils->getWidth(), tape ? tape->getType() : nullptr,
-            argsInverted, false, /*returnTape*/ false,
-            /*returnPrimal*/ subretused, /*returnShadow*/ retActive);
+        FT = getFunctionTypeForClone(ft, Mode, gutils->getWidth(),
+                                     tape ? tape->getType() : nullptr,
+                                     argsInverted, false, /*returnTape*/ false,
+                                     returnsPrimal, returnsShadow);
         PointerType *fptype = getUnqual(FT);
         newcalled = BuilderZ.CreatePointerCast(newcalled, getUnqual(fptype));
         newcalled = BuilderZ.CreateLoad(fptype, newcalled);
@@ -7443,10 +7487,11 @@ public:
       Value *primal = nullptr;
       Value *diffe = nullptr;
 
-      if (subretused && subretType != DIFFE_TYPE::CONSTANT) {
+      if (returnsPrimal && returnsShadow) {
         primal = Builder2.CreateExtractValue(diffes, 0);
-        diffe = Builder2.CreateExtractValue(diffes, 1);
-      } else if (subretType != DIFFE_TYPE::CONSTANT) {
+        if (subretType != DIFFE_TYPE::CONSTANT)
+          diffe = Builder2.CreateExtractValue(diffes, 1);
+      } else if (returnsShadow) {
         diffe = diffes;
       } else if (!FT->getReturnType()->isVoidTy()) {
         primal = diffes;
@@ -7815,7 +7860,10 @@ public:
              << " for use as function in " << call;
           EmitNoDerivativeError(ss.str(), call, gutils, BuilderZ);
         }
+        // Every lane holds the same function, which differentiates all of them.
         newcalled = gutils->invertPointerM(callval, BuilderZ);
+        if (gutils->getWidth() > 1)
+          newcalled = BuilderZ.CreateExtractValue(newcalled, {0});
 
         if (Mode != DerivativeMode::ReverseModeGradient)
           ErrorIfRuntimeInactive(
@@ -7826,11 +7874,11 @@ public:
 
         FunctionType *ft = call.getFunctionType();
 
-        std::set<llvm::Type *> seen;
-        DIFFE_TYPE subretType = whatType(call.getType(), Mode,
-                                         /*intAreConstant*/ false, seen);
+        DIFFE_TYPE subretType =
+            GradientUtils::getReversePointerReturnType(call.getType());
         auto res = getDefaultFunctionTypeForAugmentation(
-            ft, /*returnUsed*/ true, /*subretType*/ subretType);
+            ft, /*returnUsed*/ true, /*subretType*/ subretType, argsInverted,
+            gutils->getWidth());
         FT = FunctionType::get(
             StructType::get(newcalled->getContext(), res.second), res.first,
             ft->isVarArg());
@@ -8327,6 +8375,7 @@ public:
 
     Value *newcalled = nullptr;
     FunctionType *FT = nullptr;
+    bool takesUnusedDiffe = false;
 
     DerivativeMode subMode = (replaceFunction || !modifyPrimal)
                                  ? DerivativeMode::ReverseModeCombined
@@ -8400,11 +8449,19 @@ public:
       } else {
         newcalled = lookup(gutils->invertPointerM(callval, Builder2), Builder2);
       }
+      if (gutils->getWidth() > 1 && isa<ArrayType>(newcalled->getType()))
+        newcalled = Builder2.CreateExtractValue(newcalled, {0});
 
       auto ft = call.getFunctionType();
 
-      auto res =
-          getDefaultFunctionTypeForGradient(ft, /*subretType*/ subretType);
+      // The function takes a derivative of its result, whether or not this call
+      // uses the result.
+      takesUnusedDiffe = subretType != DIFFE_TYPE::OUT_DIFF &&
+                         GradientUtils::getReversePointerReturnType(
+                             call.getType()) == DIFFE_TYPE::OUT_DIFF;
+      auto res = getDefaultFunctionTypeForGradient(
+          ft, takesUnusedDiffe ? DIFFE_TYPE::OUT_DIFF : subretType,
+          argsInverted, gutils->getWidth());
       // TODO Note there is empty tape added here, replace with generic
       res.first.push_back(getInt8PtrTy(newcalled->getContext()));
       FT = FunctionType::get(
@@ -8418,6 +8475,9 @@ public:
 
     if (subretType == DIFFE_TYPE::OUT_DIFF) {
       args.push_back(diffe(&call, Builder2));
+    } else if (takesUnusedDiffe) {
+      args.push_back(
+          Constant::getNullValue(gutils->getShadowType(call.getType())));
     }
 
     if (tape) {

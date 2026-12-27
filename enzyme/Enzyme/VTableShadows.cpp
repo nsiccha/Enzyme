@@ -36,6 +36,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/PatternMatch.h"
 
 #include "ActivityAnalysis.h"
 #include "FunctionUtils.h"
@@ -45,6 +46,7 @@
 #include "Utils.h"
 
 using namespace llvm;
+using namespace llvm::PatternMatch;
 
 namespace {
 /// The virtual methods of the standard exception classes, in vtable order. The
@@ -139,30 +141,99 @@ static Function *getInactiveVirtualMethod(Module &M, VirtualMethod Method) {
   return F;
 }
 
-/// The name of a shadow vtable, which depends on all that the derivatives in it
-/// depend on.
-static std::string getShadowVTableName(StringRef VTable,
-                                       const ShadowFunctionOptions &options) {
-  std::string Name = (VTable + "_shadow_").str();
-  switch (options.mode) {
+std::string getShadowPurpose(DerivativeMode mode, unsigned width) {
+  std::string Name;
+  switch (mode) {
   case DerivativeMode::ForwardMode:
-    Name += "forward";
+    Name = "forward";
     break;
   case DerivativeMode::ForwardModeError:
-    Name += "forwarderror";
+    Name = "forwarderror";
     break;
+  // The augmented pass of split forward mode is that of reverse mode, and both
+  // of its passes use the same shadows.
   case DerivativeMode::ForwardModeSplit:
-    Name += "forwardsplit";
-    break;
   case DerivativeMode::ReverseModePrimal:
   case DerivativeMode::ReverseModeGradient:
   case DerivativeMode::ReverseModeCombined:
-    Name += "reverse";
+    Name = "reverse";
     break;
   }
-  if (options.width > 1)
-    Name += std::to_string(options.width);
+  if (width > 1)
+    Name += std::to_string(width);
   return Name;
+}
+
+bool hasShadowFromProgram(const GlobalVariable &GV) {
+  return GV.getMetadata("enzyme_shadow") &&
+         !GV.getMetadata("enzyme_shadow_purpose");
+}
+
+/// Return a constant with the addresses that Table holds as distances from
+/// itself, or null if it holds anything else.
+static GlobalVariable *getAddressTable(GlobalVariable &Table, Type *Ptr) {
+  if (!Table.isConstant() || !Table.hasDefinitiveInitializer())
+    return nullptr;
+  auto Distances = dyn_cast<ConstantArray>(Table.getInitializer());
+  if (!Distances || !Distances->getType()->getElementType()->isIntegerTy(32))
+    return nullptr;
+  SmallVector<Constant *, 8> Addresses;
+  for (auto &Distance : Distances->operands()) {
+    Value *Address;
+    if (!match(Distance.get(), m_Trunc(m_Sub(m_PtrToInt(m_Value(Address)),
+                                             m_PtrToInt(m_Specific(&Table))))))
+      return nullptr;
+    Addresses.push_back(ConstantExpr::getPointerBitCastOrAddrSpaceCast(
+        cast<Constant>(Address), Ptr));
+  }
+  auto AT = ArrayType::get(Ptr, Addresses.size());
+  auto GV = new GlobalVariable(*Table.getParent(), AT, /*isConstant*/ true,
+                               GlobalValue::PrivateLinkage,
+                               ConstantArray::get(AT, Addresses),
+                               Table.getName() + ".addresses", &Table);
+  GV->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+  return GV;
+}
+
+bool expandRelativeTables(Module &M) {
+  SmallVector<CallInst *, 4> Loads;
+  for (Function &F : M)
+    if (F.getIntrinsicID() == Intrinsic::load_relative)
+      for (User *U : F.users())
+        if (auto CI = dyn_cast<CallInst>(U))
+          Loads.push_back(CI);
+  bool changed = false;
+  SmallDenseMap<GlobalVariable *, GlobalVariable *> Tables;
+  for (CallInst *CI : Loads) {
+    auto Table =
+        dyn_cast<GlobalVariable>(CI->getArgOperand(0)->stripPointerCasts());
+    if (!Table)
+      continue;
+    auto Found = Tables.find(Table);
+    if (Found == Tables.end())
+      Found =
+          Tables.insert({Table, getAddressTable(*Table, CI->getType())}).first;
+    GlobalVariable *Addresses = Found->second;
+    if (!Addresses)
+      continue;
+    // The offset is in bytes, and each distance has four of them.
+    IRBuilder<> B(CI);
+    Value *Offset = CI->getArgOperand(1), *Index;
+    if (!match(Offset, m_Shl(m_Value(Index), m_SpecificInt(2))))
+      Index = B.CreateAShr(Offset, 2, "", /*isExact*/ true);
+    Value *Slot =
+        B.CreateInBoundsGEP(Addresses->getValueType(), Addresses,
+                            {ConstantInt::get(Index->getType(), 0), Index});
+    auto Load = B.CreateLoad(CI->getType(), Slot);
+    Load->takeName(CI);
+    CI->replaceAllUsesWith(Load);
+    CI->eraseFromParent();
+    changed = true;
+  }
+  for (auto &Pair : Tables)
+    if (Pair.second && Pair.first->use_empty() && Pair.first->hasLocalLinkage())
+      Pair.first->eraseFromParent();
+  return changed;
 }
 
 /// Return a shadow vtable with the given number of slots before its address
@@ -171,7 +242,9 @@ static GlobalVariable *
 getInactiveShadowVTable(Module &M, StringRef VTable, unsigned Prefix,
                         unsigned NumMethods,
                         const ShadowFunctionOptions &options) {
-  std::string Name = getShadowVTableName(VTable, options);
+  std::string Name =
+      (VTable + "_shadow_" + getShadowPurpose(options.mode, options.width))
+          .str();
   if (auto GV = M.getNamedGlobal(Name))
     return GV;
   auto Ptr = cast<PointerType>(getInt8PtrTy(M.getContext()));
@@ -278,26 +351,93 @@ getStdShadowVTablePointers(const CallBase &call,
   return Result;
 }
 
-Constant *getStdExceptionShadowVTable(GlobalVariable &vtable,
-                                      const ShadowFunctionOptions &options) {
+/// Whether vtable is the vtable of a standard exception class, which this
+/// module only declares.
+static bool isStdExceptionVTable(const GlobalVariable &vtable) {
   if (vtable.hasInitializer() || !startsWith(vtable.getName(), "_ZTV"))
-    return nullptr;
-  Module &M = *vtable.getParent();
+    return false;
+  const Module &M = *vtable.getParent();
   if (!hasKnownVTableABI(M) || vtable.getAddressSpace() != 0)
-    return nullptr;
+    return false;
   std::string Demangled = llvm::demangle(vtable.getName().str());
   StringRef Class(Demangled);
   if (!Class.consume_front("vtable for ") || !consumeStdExceptionClass(Class) ||
       !Class.empty())
-    return nullptr;
+    return false;
   // The distance to the complete object, the type information, two destructors
   // and what().
   auto &DL = M.getDataLayout();
-  if (!vtable.getValueType()->isSized() ||
-      DL.getTypeAllocSize(vtable.getValueType()) != 5 * DL.getPointerSize())
+  return vtable.getValueType()->isSized() &&
+         DL.getTypeAllocSize(vtable.getValueType()) == 5 * DL.getPointerSize();
+}
+
+Constant *getStdExceptionShadowVTable(GlobalVariable &vtable,
+                                      const ShadowFunctionOptions &options) {
+  if (!isStdExceptionVTable(vtable))
     return nullptr;
-  return getInactiveShadowVTable(M, vtable.getName(), /*Prefix*/ 2,
-                                 /*NumMethods*/ 3, options);
+  return getInactiveShadowVTable(*vtable.getParent(), vtable.getName(),
+                                 /*Prefix*/ 2, /*NumMethods*/ 3, options);
+}
+
+GlobalVariable *getUnknownFunctionTable(Value *Callee, bool &Certain) {
+  // Addresses, with the number of loads that lead from each to the function.
+  SmallVector<std::pair<Value *, unsigned>, 4> Todo = {{Callee, 0}};
+  SmallDenseSet<std::pair<Value *, unsigned>, 8> Seen;
+  GlobalVariable *Unknown = nullptr;
+  Certain = true;
+  while (!Todo.empty()) {
+    auto Next = Todo.pop_back_val();
+    Value *V = getBaseObject(Next.first);
+    const unsigned Loads = Next.second;
+    if (!Seen.insert({V, Loads}).second)
+      continue;
+    if (auto PN = dyn_cast<PHINode>(V)) {
+      for (Value *From : PN->incoming_values())
+        Todo.push_back({From, Loads});
+      continue;
+    }
+    if (auto SI = dyn_cast<SelectInst>(V)) {
+      Todo.push_back({SI->getTrueValue(), Loads});
+      Todo.push_back({SI->getFalseValue(), Loads});
+      continue;
+    }
+    // A list or a tree can lead to the function through any number of loads.
+    if (auto LI = dyn_cast<LoadInst>(V); LI && Loads < 4) {
+      Todo.push_back({LI->getPointerOperand(), Loads + 1});
+      continue;
+    }
+    auto GV = dyn_cast<GlobalVariable>(V);
+    if (!GV || Loads == 0 || !GV->isConstant() || hasShadowFromProgram(*GV)) {
+      Certain = false;
+      continue;
+    }
+    if (!GV->hasInitializer()) {
+      if (isStdExceptionVTable(*GV))
+        Certain = false;
+      else
+        Unknown = GV;
+      continue;
+    }
+    if (Loads == 1) {
+      Certain = false;
+      continue;
+    }
+    // The table holds the addresses of others.
+    SmallVector<Constant *, 4> Parts = {GV->getInitializer()};
+    SmallPtrSet<Constant *, 8> SeenParts;
+    while (!Parts.empty()) {
+      auto C = Parts.pop_back_val();
+      if (!SeenParts.insert(C).second)
+        continue;
+      if (isa<GlobalVariable>(C))
+        Todo.push_back({C, Loads - 1});
+      else if (!isa<GlobalValue>(C))
+        for (Value *Part : C->operands())
+          Parts.push_back(cast<Constant>(Part));
+    }
+  }
+  Certain &= Unknown != nullptr;
+  return Unknown;
 }
 
 namespace {

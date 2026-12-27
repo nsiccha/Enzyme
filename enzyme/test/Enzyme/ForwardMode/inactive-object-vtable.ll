@@ -187,9 +187,12 @@ define double @dended(double %x, ptr %p, ptr %dp, ptr %q, ptr %dq) {
 ; CHECK: call void @_ZdlPv(ptr %"object'ipg")
 
 ; The shadow of the text that what() returns is the text.
-; CHECK-LABEL: define internal ptr @fwddiffe__enzyme_inactive_virtual_what(
+; What is called through a pointer returns its result and the derivative of it.
+; CHECK-LABEL: define internal { ptr, ptr } @fwddiffe__enzyme_inactive_virtual_what(
 ; CHECK: %[[text:.+]] = call {{.*}}ptr %method(ptr %this)
-; CHECK-NEXT: ret ptr %[[text]]
+; CHECK-NEXT: %[[first:.+]] = insertvalue { ptr, ptr } undef, ptr %[[text]], 0
+; CHECK-NEXT: %[[both:.+]] = insertvalue { ptr, ptr } %[[first]], ptr %[[text]], 1
+; CHECK-NEXT: ret { ptr, ptr } %[[both]]
 
 ; CHECK-LABEL: define internal double @fwddiffestream(
 ; CHECK: %object = call {{.*}}ptr @_Znwm(i64 392)

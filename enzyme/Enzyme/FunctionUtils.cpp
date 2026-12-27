@@ -29,6 +29,7 @@
 #include "EnzymeLogic.h"
 #include "GradientUtils.h"
 #include "LibraryFuncs.h"
+#include "NumberParts.h"
 
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
@@ -6434,6 +6435,8 @@ Function *PreProcessCache::preprocessForClone(Function *F,
       FAM.invalidate(*NewF, PA);
     }
   }
+
+  mergeNumberParts(*NewF, FAM);
 
   {
     SplitPHIs(*NewF);

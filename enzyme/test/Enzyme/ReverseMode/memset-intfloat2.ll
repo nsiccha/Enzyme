@@ -13,9 +13,10 @@ define void @f(i8* %x, i1 %c) {
 t:
   call void @llvm.memset.p0i8.i64(i8* %x, i8 0, i64 16, i1 false)
   %xp = bitcast i8* %x to double*
-  %flt = load double, double* %xp, align 8, !tbaa !4
+  %xi = bitcast i8* %x to i64*
+  %int = load i64, i64* %xi, align 8, !tbaa !4
   %g = getelementptr inbounds double, double* %xp, i32 1
-  %int = load double, double* %g, align 8, !tbaa !7
+  %flt = load double, double* %g, align 8, !tbaa !7
   br label %exit
 
 exit:
