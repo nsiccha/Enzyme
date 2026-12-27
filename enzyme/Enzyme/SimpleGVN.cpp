@@ -66,12 +66,14 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Value.h"
 
 #include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -341,6 +343,24 @@ static bool hasInterveningMod(Instruction *Start, Instruction *End,
   return false;
 }
 
+// Whether a call that returns a second time, such as `setjmp`, may run before
+// the store. The store can then run again while a handler from before it is
+// still active, so that memory is newer than the value the handler knows.
+//
+// Julia's `julia.except_enter` is no such call. Julia leaves a `try` before it
+// can reach the same store again, and its handler ends with the `try`.
+static bool mayFollowSecondReturn(StoreInst *SI, DominatorTree &DT) {
+  for (Instruction &I : instructions(*SI->getFunction())) {
+    auto *CB = dyn_cast<CallBase>(&I);
+    if (!CB || !CB->hasFnAttr(Attribute::ReturnsTwice) ||
+        getFuncNameFromCall(CB) == "julia.except_enter")
+      continue;
+    if (isPotentiallyReachable(CB, SI, nullptr, &DT))
+      return true;
+  }
+  return false;
+}
+
 // Main optimization function
 bool simplifyGVN(Function &F, DominatorTree &DT, const DataLayout &DL,
                  AAResults &AA, TargetLibraryInfo &TLI) {
@@ -391,12 +411,6 @@ bool simplifyGVN(Function &F, DominatorTree &DT, const DataLayout &DL,
     // Try to forward {stores, previous loads} to loads using simplified
     // algorithm
     for (auto &[LI, LoadOffset] : Loads) {
-      // A volatile load must read memory. A handler that `setjmp` returns to
-      // reads the variables of its function this way: it sees the stores that
-      // ran before the exception, and no edge of the CFG leads from those
-      // stores to the handler.
-      if (LI->isVolatile())
-        continue;
       uint64_t LoadSize = DL.getTypeStoreSize(LI->getType());
 
       // Step 1: Find all stores that may alias with this load
@@ -427,6 +441,35 @@ bool simplifyGVN(Function &F, DominatorTree &DT, const DataLayout &DL,
             DominatingCoveringStores.push_back(
                 {SI, StoreOffset, SI->getValueOperand()});
           }
+      }
+
+      // A volatile load must read memory. A handler that `setjmp` returns to
+      // reads the variables of its function this way: it sees the stores that
+      // ran before the exception, and no edge of the CFG leads from those
+      // stores to the handler.
+      //
+      // The value is known all the same when a single store writes the
+      // variable and runs before the handler is set up. Keep the read, but use
+      // the known value: Julia also reads the unchanged variables of a `try`
+      // this way, and they would lose what is known about them, such as that a
+      // reference is not null.
+      if (LI->isVolatile()) {
+        if (!isa<AllocaInst>(Arg) || LI->use_empty() ||
+            AliasingStores.size() != 1 || DominatingCoveringStores.size() != 1)
+          continue;
+        auto &[I, StoreOffset, StoredVal] = DominatingCoveringStores[0];
+        if (mayFollowSecondReturn(cast<StoreInst>(I), DT))
+          continue;
+        IRBuilder<> Builder(LI);
+        if (Value *Known = extractValue(Builder, StoredVal, LI->getType(), DL,
+                                        LoadOffset, StoreOffset, LoadSize)) {
+          LLVM_DEBUG(dbgs() << "SimpleGVN: Known value of a volatile load\n"
+                            << "  Store: " << *I << "\n"
+                            << "  Load:  " << *LI << "\n");
+          LI->replaceAllUsesWith(Known);
+          Changed = true;
+        }
+        continue;
       }
 
       // Step 3: If only one aliasing store and it's dominating+covering,
