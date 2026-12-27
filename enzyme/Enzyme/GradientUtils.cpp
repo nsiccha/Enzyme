@@ -12383,6 +12383,32 @@ static bool mayWriteOwnedStorageOfReadOnlyOperand(
   return false;
 }
 
+// Whether allocation V, of type TT, comes with storage of its own that may hold
+// pointers, as the elements of a Julia array of arrays before Julia 1.11 or of
+// a Julia Memory. A pointer in a plain object leads to memory that the program
+// stored there, which has a shadow of its own.
+static bool ownsStorageWithPointers(const Instruction *V, const TypeTree &TT) {
+  if (isa<AllocaInst>(V))
+    return false;
+  if (auto CI = dyn_cast<CallInst>(V)) {
+    auto name = getFuncNameFromCall(CI);
+    if (name == "julia.gc_alloc_obj" || name == "jl_gc_alloc_typed" ||
+        name == "ijl_gc_alloc_typed")
+      return false;
+  }
+  // The type of what V's own storage holds is at the third level: V is a
+  // pointer, to a pointer, to that storage.
+  bool known = false;
+  for (const auto &pair : TT.getMapping()) {
+    if (pair.first.size() < 3)
+      continue;
+    if (!pair.second.isFloat() && pair.second != BaseType::Integer)
+      return true;
+    known = true;
+  }
+  return !known;
+}
+
 void GradientUtils::computeForwardingProperties(
     Instruction *V, ArgumentOwnedWritesCache &ownedWrites) {
   if (!EnzymeRematerialize)
@@ -12417,6 +12443,8 @@ void GradientUtils::computeForwardingProperties(
 
   CallInst *nonRepeatableWritingCall = nullptr;
   SmallVector<Instruction *, 1> shadowPointerLoads;
+  // Calls that read pointers of V and may also replace them.
+  SmallPtrSet<Instruction *, 1> replacesPointersItReads;
   // A call that runs a custom rule which only looks at the shadow of V.
   CallInst *ruleLooksAtShadow = nullptr;
   // A call that runs a custom rule which may keep the address of V.
@@ -12583,6 +12611,8 @@ void GradientUtils::computeForwardingProperties(
         bool NoCapture = isNoCapture(CI, idx);
 
         bool ReadOnly = isReadOnly(CI, idx);
+        // Whether the call may replace pointers in V, or in storage V owns.
+        bool writesPointers = !ReadOnly;
 
         // Memory that may hold pointers can lead to storage the allocation
         // owns but the operand is not based on, such as the elements of a
@@ -12597,6 +12627,7 @@ void GradientUtils::computeForwardingProperties(
                       " may have storage it owns written by readonly operand ",
                       idx, " of ", *cur);
           ReadOnly = false;
+          writesPointers = ownsStorageWithPointers(V, TR.query(V));
         }
 
         bool WriteOnly = isWriteOnly(CI, idx);
@@ -12675,6 +12706,8 @@ void GradientUtils::computeForwardingProperties(
           // shadow
         } else {
           shadowPointerLoads.push_back(cur);
+          if (writesPointers)
+            replacesPointersItReads.insert(CI);
         }
 
         idx++;
@@ -12816,6 +12849,13 @@ void GradientUtils::computeForwardingProperties(
           shadowPtrLoadSet.insert(shadowPointerLoads.begin(),
                                   shadowPointerLoads.end());
           mayExecuteAfter(results, S, shadowPtrLoadSet, outer);
+          // A call never executes after itself, but its reverse reads the
+          // shadow after its augmented primal stored to it. A callee that
+          // appends to a Julia array moves the shadow to larger storage, and
+          // its reverse would find a rebuilt shadow on the storage from
+          // before, and write past the end of that.
+          if (results.empty() && replacesPointersItReads.count(S))
+            results.push_back(S);
           if (results.size()) {
             EmitWarning("NotPromotable", *results[0],
                         " Could not promote shadow allocation ", *V,
