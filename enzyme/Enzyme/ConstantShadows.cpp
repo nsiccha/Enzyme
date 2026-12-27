@@ -17,6 +17,7 @@
 
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
@@ -335,6 +336,83 @@ public:
 };
 } // namespace
 
+/// Look at a copy so that the analysis sees through ABI wrappers and the
+/// argument spills that clang emits at -O0. Keep the actual rule unchanged.
+static Function *flattenRule(Function &Rule, FunctionAnalysisManager &FAM) {
+  ValueToValueMapTy VMap;
+  Function *Flat = CloneFunction(&Rule, VMap);
+  auto &TLI = FAM.getResult<TargetLibraryAnalysis>(Rule);
+  for (Argument &Arg : Flat->args())
+    Arg.removeAttr(Attribute::NoAlias);
+  inlineRuleCalls(*Flat, TLI);
+#if LLVM_VERSION_MAJOR >= 16
+  auto PA = SROAPass(SROAOptions::ModifyCFG).run(*Flat, FAM);
+#else
+  auto PA = SROAPass().run(*Flat, FAM);
+#endif
+  FAM.invalidate(*Flat, PA);
+  return Flat;
+}
+
+SmallVector<unsigned, 4>
+augmentedShadowWrites(Function &F, Function &Rule, unsigned Width,
+                      ArrayRef<bool> Floating, FunctionAnalysisManager &FAM) {
+  SmallVector<unsigned, 4> Result;
+  if (Rule.isDeclaration() || Rule.onlyReadsMemory())
+    return Result;
+  // A scalar floating-point argument contributes no shadow parameter. A
+  // hidden result slot belongs to the rule itself, not to F.
+  unsigned At = Rule.hasStructRetAttr() && !F.hasStructRetAttr() ? 1 : 0;
+  SmallVector<std::pair<unsigned, unsigned>, 4> Places;
+  for (Argument &Arg : F.args()) {
+    Type *T = Arg.getType();
+    if (At >= Rule.arg_size() || Rule.getArg(At)->getType() != T)
+      return Result;
+    ++At;
+    if (T->isFPOrFPVectorTy())
+      continue;
+    if (At >= Rule.arg_size() ||
+        Rule.getArg(At)->getType() != GradientUtils::getShadowType(T, Width))
+      return Result;
+    if (T->isPointerTy() && !Arg.hasByValAttr() && !isReadOnly(&Rule, At))
+      Places.push_back({Arg.getArgNo(), At});
+    ++At;
+  }
+  if (Places.empty())
+    return Result;
+
+  Function *Flat = flattenRule(Rule, FAM);
+  for (auto [Of, Place] : Places) {
+    auto *Shadow = Flat->getArg(Place);
+    for (Instruction &I : instructions(Flat)) {
+      Value *Dest;
+      if (auto *Store = dyn_cast<StoreInst>(&I)) {
+        // Integer stores may initialize tags or pointer fields in a
+        // mixed record. Require a floating-point store or pointee type.
+        if (!Store->getValueOperand()->getType()->isFPOrFPVectorTy() &&
+            !Floating[Of])
+          continue;
+        Dest = Store->getPointerOperand();
+      } else if (auto *Set = dyn_cast<MemSetInst>(&I)) {
+        if (!Floating[Of] || match(Set->getLength(), m_Zero()))
+          continue;
+        Dest = Set->getRawDest();
+      } else
+        continue;
+      const Value *Base = getUnderlyingObject(Dest);
+      if (auto *Lane = dyn_cast<ExtractValueInst>(Base))
+        Base = Lane->getAggregateOperand();
+      if (Base != Shadow)
+        continue;
+      Result.push_back(Of);
+      break;
+    }
+  }
+  FAM.clear(*Flat, Flat->getName());
+  Flat->eraseFromParent();
+  return Result;
+}
+
 SmallVector<ConstantShadowUse, 4>
 findConstantShadowUses(Function &F, Function &Rule, ArrayRef<bool> Constant,
                        unsigned Width, RulePass Pass,
@@ -370,23 +448,12 @@ findConstantShadowUses(Function &F, Function &Rule, ArrayRef<bool> Constant,
     return Uses;
   }
 
-  ValueToValueMapTy VMap;
-  Function *Flat = CloneFunction(&Rule, VMap);
+  Function *Flat = flattenRule(Rule, FAM);
   auto &TLI = FAM.getResult<TargetLibraryAnalysis>(Rule);
-  // Here, two of them are the same.
-  for (Argument &Arg : Flat->args())
-    Arg.removeAttr(Attribute::NoAlias);
-  inlineRuleCalls(*Flat, TLI);
-
   auto run = [&](auto &&Simplify) {
     auto PA = Simplify.run(*Flat, FAM);
     FAM.invalidate(*Flat, PA);
   };
-#if LLVM_VERSION_MAJOR >= 16
-  run(SROAPass(SROAOptions::ModifyCFG));
-#else
-  run(SROAPass());
-#endif
   run(EarlyCSEPass());
 
   SmallVector<Value *, 4> Shadows, Primals;

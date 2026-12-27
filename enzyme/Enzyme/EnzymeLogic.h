@@ -791,6 +791,8 @@ public:
   /// argument. The passes for several shadows and for one check the same.
   std::set<std::tuple<const llvm::Value *, const llvm::Function *, unsigned>>
       ReportedConstantShadows;
+  /// Warn once per augmented rule and argument, even across widths.
+  std::set<std::pair<const llvm::Function *, unsigned>> ReportedShadowWrites;
 
   /// Report an error if \p batched, a derivative of \p todiff, calls a custom
   /// rule once per shadow and a call of the rule could read what an earlier

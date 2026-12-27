@@ -51,6 +51,13 @@ struct ConstantShadowUse {
 /// for forward mode.
 enum class RulePass { Augmented, Reverse, Forward };
 
+/// Which arguments have a shadow written as floating-point data by the
+/// augmented pass. Floating identifies homogeneous floating-point buffers.
+llvm::SmallVector<unsigned, 4>
+augmentedShadowWrites(llvm::Function &F, llvm::Function &Rule, unsigned Width,
+                      llvm::ArrayRef<bool> Floating,
+                      llvm::FunctionAnalysisManager &FAM);
+
 /// Find what \p Rule, the function for \p Pass of the custom rule of \p F for
 /// \p Width shadows, does with the shadow of each argument of F for which \p
 /// Constant is set, if all of these are constant. The result has an entry for

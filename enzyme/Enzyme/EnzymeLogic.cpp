@@ -6489,6 +6489,31 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
           ->second;
     }
 
+    // A shadow may already contain the seed for the reverse pass. Overwriting
+    // it here can silently zero the gradient, including in a combined call.
+    SmallVector<bool, 4> floating(todiff->arg_size(), false);
+    for (auto &arg : todiff->args()) {
+      auto info = oldTypeInfo.Arguments.find(&arg);
+      if (arg.getType()->isPointerTy() && info != oldTypeInfo.Arguments.end())
+        floating[arg.getArgNo()] = info->second[{0, -1}].isFloat() != nullptr;
+    }
+    for (unsigned i : augmentedShadowWrites(*todiff, *foundcalled, width,
+                                            floating, PPC.FAM)) {
+      if (!ReportedShadowWrites.insert({foundcalled, i}).second)
+        continue;
+      std::string text = "The augmented forward pass " + ruleName(*foundcalled) +
+                         " of the custom rule for " +
+                         demangle(todiff->getName().str()) +
+                         " writes to the floating-point shadow of " +
+                         parameterName(*todiff, i) +
+                         ". This can overwrite the incoming derivative. Read "
+                         "the derivative in the reverse pass before clearing it.";
+      if (auto *call = dyn_cast_or_null<CallBase>(context.req))
+        EmitWarningAlways("AugmentedShadowWrite", *call, text);
+      else
+        EmitWarningAlways("AugmentedShadowWrite", *todiff, text);
+    }
+
     if (foundcalled->hasStructRetAttr() && !todiff->hasStructRetAttr()) {
       SmallVector<Type *, 3> args;
       Type *sretTy = nullptr;
@@ -12081,4 +12106,5 @@ void EnzymeLogic::clear() {
   BatchedRules.clear();
   ConstantShadowUses.clear();
   ReportedConstantShadows.clear();
+  ReportedShadowWrites.clear();
 }
