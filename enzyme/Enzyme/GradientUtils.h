@@ -424,6 +424,27 @@ public:
   /// (for use) as a structure which carries data.
   llvm::ValueMap<llvm::Value *, ShadowRematerializer> backwardsOnlyShadows;
 
+  /// Loads of memory that the reverse pass rebuilds, and holds, for one
+  /// iteration of a loop at a time, mapped to that loop (the innermost one, if
+  /// the load may read several allocations). The first map is about the memory
+  /// of the original function (rematerializableAllocations), the second about
+  /// its shadow (backwardsOnlyShadows).
+  llvm::DenseMap<const llvm::LoadInst *, llvm::Loop *> rematerializedLoads,
+      rematerializedShadowLoads;
+
+  /// Whether computing phi, a phi in the header of a loop of the original
+  /// function, or its shadow, from the values of the previous iteration would
+  /// load from memory that the reverse pass holds for the current iteration.
+  bool previousIterationIsOverwritten(const llvm::PHINode *phi,
+                                      bool shadow) const;
+
+private:
+  /// The answers of previousIterationIsOverwritten.
+  mutable llvm::DenseMap<llvm::PointerIntPair<const llvm::PHINode *, 1, bool>,
+                         bool>
+      overwrittenIterations;
+
+public:
   /// Whether the reverse function of split mode allocates the shadow of every
   /// object that ptr, a pointer of the original function, may point into
   /// (backwardsOnlyShadows), rather than taking it from the tape.

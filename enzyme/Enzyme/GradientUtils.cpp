@@ -5062,10 +5062,17 @@ BasicBlock *GradientUtils::prepRematerializedLoopEntry(LoopContext &lc) {
           } else if (notForAnalysis.count(BI->getSuccessor(1))) {
             NB.CreateBr(remap(BI->getSuccessor(0)));
           } else {
-            NB.CreateCondBr(lookupM(getNewFromOriginal(getBranchCondition(BI)),
-                                    NB, available),
-                            remap(BI->getSuccessor(0)),
-                            remap(BI->getSuccessor(1)));
+            auto S0 = remap(BI->getSuccessor(0));
+            auto S1 = remap(BI->getSuccessor(1));
+            // The next iteration and every exit lead to the reverse of B, so
+            // the choice between them is not needed (nor its cache).
+            if (S0 == S1 && BI->getSuccessor(0) != BI->getSuccessor(1))
+              NB.CreateBr(S0);
+            else
+              NB.CreateCondBr(
+                  lookupM(getNewFromOriginal(getBranchCondition(BI)), NB,
+                          available),
+                  S0, S1);
           }
         }
       } else if (auto SI = dyn_cast<SwitchInst>(TI)) {
@@ -5415,7 +5422,8 @@ bool GradientUtils::legalRecompute(const Value *val,
     return false;
 
   if (auto phi = dyn_cast<PHINode>(val)) {
-    if (auto uiv = hasUninverted(val)) {
+    auto uiv = hasUninverted(val);
+    if (uiv) {
       if (auto dli = dyn_cast_or_null<LoadInst>(uiv)) {
         return legalRecompute(
             dli, available, BuilderM,
@@ -5502,6 +5510,17 @@ bool GradientUtils::legalRecompute(const Value *val,
               }
             }
           }
+
+          // Nor may it read memory of which the reverse pass only holds the
+          // contents of the current iteration.
+          const PHINode *orig = phi;
+          if (tup.func == newFunc)
+            orig = dyn_cast_or_null<PHINode>(isOriginal(phi));
+          bool shadow = !orig;
+          if (shadow)
+            orig = dyn_cast_or_null<PHINode>(uiv);
+          if (orig && previousIterationIsOverwritten(orig, shadow))
+            return false;
         }
         return true;
       }
@@ -5690,6 +5709,88 @@ bool GradientUtils::legalRecompute(const Value *val,
   }
 
   return true;
+}
+
+bool GradientUtils::previousIterationIsOverwritten(const PHINode *phi,
+                                                   bool phiShadow) const {
+  if (rematerializedLoads.empty() && rematerializedShadowLoads.empty())
+    return false;
+  const Loop *L = OrigLI->getLoopFor(phi->getParent());
+  if (!L || L->getHeader() != phi->getParent())
+    return false;
+  auto known = overwrittenIterations.find({phi, phiShadow});
+  if (known != overwrittenIterations.end())
+    return known->second;
+
+  // The values of the previous iteration that the phi is computed from, each
+  // with whether its shadow is what is needed.
+  SetVector<PointerIntPair<const Instruction *, 1, bool>> todo;
+  auto need = [&](Value *V, bool shadow) {
+    auto I = dyn_cast<Instruction>(V);
+    if (I && L->contains(I->getParent()))
+      todo.insert({I, shadow && !isConstantValue(I)});
+  };
+  for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i)
+    if (L->contains(phi->getIncomingBlock(i)))
+      need(phi->getIncomingValue(i), phiShadow);
+
+  const ValueToValueMapTy noneAvailable;
+  bool overwritten = false;
+  for (size_t idx = 0; idx < todo.size() && !overwritten; ++idx) {
+    const Instruction *cur = todo[idx].getPointer();
+    bool shadow = todo[idx].getInt();
+
+    if (auto load = dyn_cast<LoadInst>(cur)) {
+      auto &loads = shadow ? rematerializedShadowLoads : rematerializedLoads;
+      auto found = loads.find(load);
+      overwritten = found != loads.end() && L->contains(found->second);
+      need(const_cast<Value *>(load->getPointerOperand()), shadow);
+      continue;
+    }
+
+    if (auto PN = dyn_cast<PHINode>(cur)) {
+      const BasicBlock *merge = PN->getParent();
+      // What leaves an inner loop is looked up rather than computed again.
+      if (llvm::any_of(PN->incoming_values(), [&](Value *V) {
+            return isPotentialLastLoopValue(V, merge, *OrigLI);
+          }))
+        continue;
+      for (Value *V : PN->incoming_values())
+        need(V, shadow);
+      if (OrigLI->isLoopHeader(merge))
+        continue;
+      // The branches that lead here choose the value.
+      SmallVector<const BasicBlock *, 4> blocks(predecessors(merge));
+      SmallPtrSet<const BasicBlock *, 4> seen;
+      while (!blocks.empty()) {
+        const BasicBlock *B = blocks.pop_back_val();
+        if (!L->contains(B) || !seen.insert(B).second)
+          continue;
+        for (Value *V : B->getTerminator()->operands())
+          need(V, /*shadow*/ false);
+        if (!OrigDT->dominates(B, merge))
+          blocks.append(pred_begin(B), pred_end(B));
+      }
+      continue;
+    }
+
+    // The forward pass keeps the result of a call that cannot run again.
+    if (cur->mayReadOrWriteMemory() &&
+        !legalRecompute(cur, noneAvailable, nullptr))
+      continue;
+
+    for (auto &use : cur->operands()) {
+      // The shadow of an address or of a choice uses the numbers of the
+      // original, and an address computed from integers may use either.
+      bool number = (isa<GetElementPtrInst>(cur) && use.getOperandNo() != 0) ||
+                    (isa<SelectInst>(cur) && use.getOperandNo() == 0);
+      need(use, shadow && !number);
+      if (shadow && isa<BinaryOperator>(cur))
+        need(use, /*shadow*/ false);
+    }
+  }
+  overwrittenIterations[{phi, phiShadow}] = overwritten;
+  return overwritten;
 }
 
 //! Given the option to recompute a value or re-use an old one, return true if
@@ -12535,6 +12636,20 @@ static bool ownsStorageWithPointers(const Instruction *V, const TypeTree &TT) {
   return !known;
 }
 
+/// Note that loads read memory which the reverse pass rebuilds in each
+/// iteration of L, if L is not null.
+static void
+recordRematerializedLoads(DenseMap<const LoadInst *, Loop *> &rematerialized,
+                          ArrayRef<LoadInst *> loads, Loop *L) {
+  if (!L)
+    return;
+  for (auto load : loads) {
+    Loop *&known = rematerialized[load];
+    if (!known || known->contains(L))
+      known = L;
+  }
+}
+
 void GradientUtils::computeForwardingProperties(
     Instruction *V, ArgumentOwnedWritesCache &ownedWrites) {
   if (!EnzymeRematerialize)
@@ -12996,6 +13111,10 @@ void GradientUtils::computeForwardingProperties(
     if (shadowpromotable) {
       backwardsOnlyShadows[V] = ShadowRematerializer(
           stores, frees, primalInitializationOfShadow, outer);
+      // The tape has the shadow of every iteration if the primal initializes
+      // it and each iteration allocates one.
+      if (!primalInitializationOfShadow || !AllocationLoop)
+        recordRematerializedLoads(rematerializedShadowLoads, loads, outer);
     }
   }
 
@@ -13042,6 +13161,7 @@ void GradientUtils::computeForwardingProperties(
   }
   rematerializableAllocations[V] = Rematerializer(
       loads, loadLikeCalls, stores, frees, outer, nonRepeatableWritingCall);
+  recordRematerializedLoads(rematerializedLoads, loads, outer);
 }
 
 BasicBlock *GradientUtils::addReverseBlock(BasicBlock *currentBlock,

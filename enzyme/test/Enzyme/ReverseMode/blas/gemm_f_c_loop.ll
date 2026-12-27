@@ -186,7 +186,7 @@ entry:
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %[[i36]]), !enzyme_cache_free ![[MD_ALLOC_3]]
 ; CHECK-NEXT:   ret void
 
-; CHECK: invertloop:                                       ; preds = %remat_loop_loop, %remat_loop_loop
+; CHECK: invertloop:                                       ; preds = %remat_loop_loop
 ; CHECK-NEXT:   %[[i37:.+]] = load i64, i64* %"iv'ac"
 ; CHECK-NEXT:   %[[i38:.+]] = load i8**, i8*** %malloccall_cache, align 8, !dereferenceable ![[deref]]
 ; CHECK-NEXT:   %[[i39:.+]] = getelementptr inbounds i8*, i8** %[[i38]], i64 %[[i37]]
@@ -353,10 +353,7 @@ entry:
 ; CHECK-NEXT:   %[[i75:.+]] = load i8*, i8** %m_p_cache, align 8
 ; CHECK-NEXT:   %m_unwrap = bitcast i8* %[[i75]] to i64*
 ; CHECK-NEXT:   store i64 4, i64* %m_unwrap, align 16
-; CHECK-NEXT:   %[[i76:.+]] = load i64, i64* %"iv'ac"
-; CHECK-NEXT:   %iv.next_unwrap = add nuw nsw i64 %[[i76]], 1
-; CHECK-NEXT:   %cmp_unwrap = icmp eq i64 %iv.next_unwrap, 10
-; CHECK-NEXT:   br i1 %cmp_unwrap, label %invertloop, label %invertloop
+; CHECK-NEXT:   br label %invertloop
 ; CHECK-NEXT: }
 
 ; CHECK: define internal void @__enzyme_memcpy_double_mat_64(double* noalias nocapture writeonly %dst, double* noalias nocapture readonly %src, i64 %M, i64 %N, i64 %LDA)
