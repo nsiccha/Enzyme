@@ -1012,7 +1012,9 @@ public:
 
     //! Store inverted pointer loads that need to be cached for use in reverse
     //! pass
-    if (TR.anyPointer(&I)) {
+    // A constant value has no placeholder. A shadow without its numbers may
+    // have been made for it already (invertPointerM).
+    if (TR.anyPointer(&I) && !gutils->isConstantValue(&I)) {
       auto found = gutils->invertedPointers.find(&I);
       if (found != gutils->invertedPointers.end()) {
         Instruction *placeholder = cast<Instruction>(&*found->second);
@@ -2209,6 +2211,9 @@ public:
           if (TR.query(orig_op0)[{-1}] == BaseType::Integer &&
               TR.query(&I)[{-1}] == BaseType::Integer)
             return;
+          if ((isa<TruncInst>(I) || isa<ZExtInst>(I)) &&
+              holdsNoNumber(orig_op0))
+            return;
           if (looseTypeAnalysis) {
             if (auto ET = I.getSrcTy()->getScalarType())
               if (ET->isIntOrIntVectorTy()) {
@@ -2321,6 +2326,36 @@ public:
                   orig_op1->getType()) +
               7) /
              8;
+
+    // A selection between an integer that holds a number and a value of unknown
+    // type has no type either. What uses it may drop the adjoint of the number
+    // without a message.
+    if (SI.getType()->isIntegerTy())
+      for (Value *arm : {orig_op1, orig_op2}) {
+        if (gutils->isConstantValue(arm))
+          continue;
+        auto &DL = gutils->oldFunc->getParent()->getDataLayout();
+        const TypeTree TT = TR.query(arm), result = TR.query(&SI);
+        // One type for the whole arm goes for all of the result, which may only
+        // say so for the bytes of one number.
+        bool typed = false;
+        for (unsigned b = 0; b < size; ++b)
+          typed |= result[{(int)b}].isFloat() != nullptr;
+        if (typed && TT[{-1}].isKnown())
+          continue;
+        for (unsigned b = 0, next; b < size; b = next) {
+          Type *number = TT[{(int)b}].isFloat();
+          next = b + (number ? DL.getTypeStoreSize(number).getFixedValue() : 1);
+          if (!number || result[{(int)b}].isKnown())
+            continue;
+          std::string str;
+          raw_string_ostream ss(str);
+          ss << "Cannot deduce type of selection " << SI
+             << ", which may hold the number at byte " << b << " of " << *arm;
+          EmitNoTypeError(ss.str(), SI, gutils, Builder2);
+          return;
+        }
+      }
     // Required loopy phi = [in, BO, BO, ..., BO]
     //  1) phi is only used in this B0
     //  2) BO dominates all latches
@@ -2713,6 +2748,8 @@ public:
 
         unsigned start = 0;
         auto vd = TR.queryOrTrueType(&EVI);
+        setUnknownFloats(vd, EVI.getType(),
+                         gutils->newFunc->getParent()->getDataLayout());
 
         while (1) {
           unsigned nextStart = storeSize;
@@ -2830,11 +2867,20 @@ public:
                    iv->getInsertedValueOperand()->getType()) +
                7) /
               8;
-        auto it = TR.intType(size0, iv->getInsertedValueOperand(), iv, gutils,
-                             /*err*/ nullptr);
-        if (it.isFloat() || !it.isKnown()) {
-          floatingInsertion = true;
-          break;
+        // What is inserted can hold a number beside something else: an
+        // aggregate, or a vector whose other elements are zero, which counts as
+        // Anything as a whole. A constant one receives no adjoint.
+        auto inserted = iv->getInsertedValueOperand();
+        if (!gutils->isConstantValue(inserted)) {
+          if (TR.anyFloat(inserted, /*anythingIsFloat*/ false)) {
+            floatingInsertion = true;
+            break;
+          }
+          auto it = TR.intType(size0, inserted, iv, gutils, /*err*/ nullptr);
+          if (it.isFloat() || !it.isKnown()) {
+            floatingInsertion = true;
+            break;
+          }
         }
         Value *val = iv->getAggregateOperand();
         if (gutils->isConstantValue(val))
@@ -2884,6 +2930,7 @@ public:
         Value *dindex = nullptr;
 
         auto &dl = gutils->newFunc->getParent()->getDataLayout();
+        setUnknownFloats(TT, orig_inserted->getType(), dl);
         while (1) {
           unsigned nextStart = size0;
 
@@ -2903,7 +2950,7 @@ public:
             }
             if (auto fltType = dt.isFloat()) {
               i += dl.getTypeSizeInBits(fltType) / 8;
-            } else if (dt == BaseType::Pointer) {
+            } else if (nex == BaseType::Pointer) {
               i += dl.getPointerSizeInBits() / 8;
             } else {
               i++;
@@ -2967,6 +3014,7 @@ public:
           TT = TypeTree::fromTrueTypeMD(MD, size1, dl);
         else
           TT = TR.queryOrTrueType(orig_agg);
+        setUnknownFloats(TT, orig_agg->getType(), dl);
 
         unsigned start = 0;
 
@@ -2991,7 +3039,7 @@ public:
             }
             if (auto fltType = dt.isFloat()) {
               i += dl.getTypeSizeInBits(fltType) / 8;
-            } else if (dt == BaseType::Pointer) {
+            } else if (nex == BaseType::Pointer) {
               i += dl.getPointerSizeInBits() / 8;
             } else {
               i++;
@@ -3286,11 +3334,33 @@ public:
     }
   }
 
+  /// Whether no byte of the integer `val` is part of a number, so that it has
+  /// no derivative: each is Integer, or Anything, as a struct's padding bytes
+  /// are.
+  bool holdsNoNumber(llvm::Value *val) {
+    if (!val->getType()->isIntegerTy())
+      return false;
+    auto &dl = gutils->oldFunc->getParent()->getDataLayout();
+    int size = (dl.getTypeSizeInBits(val->getType()) + 7) / 8;
+    const TypeTree type = TR.query(val);
+    for (int i = 0; i < size; i++) {
+      auto CT = type[{i}];
+      if (CT != BaseType::Integer && CT != BaseType::Anything)
+        return false;
+    }
+    return true;
+  }
+
   void createBinaryOperatorAdjoint(llvm::BinaryOperator &BO) {
     if (gutils->isConstantInstruction(&BO)) {
       return;
     }
     using namespace llvm;
+
+    // What was taken out of a number and an integer packed together, or is yet
+    // to be put into such a value.
+    if (holdsNoNumber(&BO))
+      return;
 
     IRBuilder<> Builder2(&BO);
     getReverseBuilder(Builder2);
@@ -3303,6 +3373,24 @@ public:
     Value *idiff = diffe(&BO, Builder2);
 
     Type *addingType = BO.getType();
+
+    int number = keepsNumberIn(BO);
+    if (number != -1) {
+      setDiffe(&BO, Constant::getNullValue(gutils->getShadowType(BO.getType())),
+               Builder2);
+      Value *x = BO.getOperand(number);
+      if (!gutils->isConstantValue(x)) {
+        auto &DL = gutils->oldFunc->getParent()->getDataLayout();
+        auto integers = bitsOfKnownType(TR.query(x), x->getType(), {},
+                                        /*numbers*/ false, DL);
+        MaskFloatLanes rule{Builder2,
+                            ConstantInt::get(BO.getContext(), ~integers)};
+        size_t size = (DL.getTypeSizeInBits(x->getType()) + 7) / 8;
+        addToDiffe(x, applyChainRule(x->getType(), Builder2, rule, idiff),
+                   Builder2, TR.addingType(size, x));
+      }
+      return;
+    }
 
     switch (BO.getOpcode()) {
     case Instruction::LShr: {
@@ -3469,29 +3557,29 @@ public:
       // (zext + shl + or): each operand receives its own bit field.
       if (isStructurallyDisjointOr(orig_op0, orig_op1)) {
         size_t size = (dl.getTypeSizeInBits(BO.getType()) + 7) / 8;
-        Type *flt = TR.addingType(size, &BO);
-        if (!flt) {
-          flt = TR.addingType(size, orig_op0);
-          if (!flt)
-            flt = TR.addingType(size, orig_op1);
-        }
+        // The two may hold numbers of different types.
+        Type *flts[2] = {TR.addingType(size, orig_op0),
+                         TR.addingType(size, orig_op1)};
+        Type *flt = flts[0] ? flts[0] : flts[1];
+        if (!flt)
+          flt = TR.addingType(size, &BO);
         if (flt) {
+          setDiffe(&BO,
+                   Constant::getNullValue(gutils->getShadowType(BO.getType())),
+                   Builder2);
           for (int i = 0; i < 2; ++i) {
-            if (gutils->isConstantValue(BO.getOperand(i)))
+            Value *op = BO.getOperand(i);
+            if (gutils->isConstantValue(op) || holdsNoNumber(op))
               continue;
-            auto keep = ConstantInt::get(
-                BO.getType(), ~structurallyZeroBits(BO.getOperand(i)));
+            auto keep =
+                ConstantInt::get(BO.getType(), ~structurallyZeroBits(op));
             auto rule = [&](Value *idiff) {
               return Builder2.CreateAnd(idiff, keep);
             };
             Value *d = applyChainRule(BO.getType(), Builder2, rule, idiff);
-            if (i == 0)
-              dif0 = d;
-            else
-              dif1 = d;
+            addToDiffe(op, d, Builder2, flts[i] ? flts[i] : flt);
           }
-          addingType = flt;
-          goto done;
+          return;
         }
       }
 
@@ -3691,6 +3779,23 @@ public:
 
     bool constantval0 = gutils->isConstantValue(orig_op0);
     bool constantval1 = gutils->isConstantValue(orig_op1);
+
+    // The shadow has the integers beside the number, too.
+    int number = keepsNumberIn(BO);
+    if (number != -1) {
+      Value *x = BO.getOperand(number);
+      auto rule = [&](Value *d) {
+        return Builder2.CreateBinOp(BO.getOpcode(), d,
+                                    BO.getOperand(1 - number));
+      };
+      setDiffe(&BO,
+               gutils->isConstantValue(x)
+                   ? Constant::getNullValue(gutils->getShadowType(BO.getType()))
+                   : applyChainRule(BO.getType(), Builder2, rule,
+                                    diffe(x, Builder2)),
+               Builder2);
+      return;
+    }
 
     switch (BO.getOpcode()) {
     case Instruction::And: {
@@ -7036,6 +7141,238 @@ public:
                : found->second.constantOriginFields;
   }
 
+  /// Whether a number in the result of `call` is used and may be active. Each
+  /// number is followed on its own to where it is stored, passed or returned.
+  /// If this function returns it, the callers of this function decide.
+  ///
+  /// An integer may hold a number, too: C returns a small struct of a float and
+  /// an int as one integer. Its bits are followed. They hold a number if they
+  /// become one, or if type analysis says so where they are stored, passed or
+  /// returned.
+  bool usesActiveNumberOf(llvm::CallInst &call) {
+    using namespace llvm;
+    if (gutils->isConstantValue(&call))
+      return false;
+    typedef std::vector<unsigned> Path;
+    typedef std::pair<Instruction *, Path> Part;
+    auto &DL = call.getModule()->getDataLayout();
+    SmallVector<Path, 2> numbers;
+    Path start;
+    floatingPointParts(call.getType(), start, numbers);
+    integerParts(call.getType(), start, numbers);
+    SmallVector<std::pair<Part, APInt>, 4> todo;
+    for (auto &number : numbers) {
+      Type *T = ExtractValueInst::getIndexedType(call.getType(), number);
+      todo.emplace_back(
+          Part(&call, number),
+          APInt::getAllOnes(DL.getTypeSizeInBits(T).getKnownMinValue()));
+    }
+    std::map<Part, APInt> seen;
+    while (!todo.empty()) {
+      auto item = todo.pop_back_val();
+      auto cur = item.first.first;
+      const Path &path = item.first.second;
+      APInt bits = item.second;
+      bool isInteger = ExtractValueInst::getIndexedType(cur->getType(), path)
+                           ->isIntOrIntVectorTy();
+      // Whether an integer is active says nothing about a number in its bits.
+      if (isInteger)
+        bits &= ~bitsOfKnownType(TR.query(cur), cur->getType(), path,
+                                 /*numbers*/ false, DL);
+      else if (gutils->isConstantValue(cur))
+        continue;
+      auto &known =
+          seen.emplace(item.first, APInt(bits.getBitWidth(), 0)).first->second;
+      bits &= ~known;
+      if (bits.isZero())
+        continue;
+      known |= bits;
+      bool holdsNumber =
+          !isInteger ||
+          bits.intersects(bitsOfKnownType(TR.query(cur), cur->getType(), path,
+                                          /*numbers*/ true, DL));
+      for (auto &U : cur->uses()) {
+        auto I = cast<Instruction>(U.getUser());
+        if (auto EVI = dyn_cast<ExtractValueInst>(I)) {
+          if (isWithin(path, EVI->getIndices()))
+            todo.emplace_back(
+                Part(I, Path(path.begin() + EVI->getNumIndices(), path.end())),
+                bits);
+        } else if (auto IVI = dyn_cast<InsertValueInst>(I)) {
+          if (U.getOperandNo() ==
+              InsertValueInst::getInsertedValueOperandIndex()) {
+            Path inserted(IVI->idx_begin(), IVI->idx_end());
+            inserted.insert(inserted.end(), path.begin(), path.end());
+            todo.emplace_back(Part(I, inserted), bits);
+          } else if (!isWithin(path, IVI->getIndices())) {
+            todo.emplace_back(Part(I, path), bits);
+          }
+        } else if (isa<FreezeInst>(I) || isa<PHINode>(I) ||
+                   isa<SelectInst>(I) || isa<UnaryOperator>(I) ||
+                   isa<BinaryOperator>(I) || isa<FPExtInst>(I) ||
+                   isa<FPTruncInst>(I) || isa<ExtractElementInst>(I) ||
+                   isa<InsertElementInst>(I) || isa<ShuffleVectorInst>(I) ||
+                   (isInteger && isa<CastInst>(I)) ||
+                   (isa<IntrinsicInst>(I) && !I->mayReadOrWriteMemory() &&
+                    (isInteger || I->getType()->isFPOrFPVectorTy()))) {
+          APInt moved = bitsMovedBy(*I, U.getOperandNo(), bits, DL);
+          if (!moved.isZero())
+            todo.emplace_back(Part(I, path), moved);
+        } else if (!holdsNumber || (isInteger && takesNoAdjoint(I, cur))) {
+          // If such an integer is passed to a call that gives it a shadow,
+          // there is no adjoint to hand on to `call`.
+          continue;
+        } else if (isa<ReturnInst>(I)) {
+          if (retType == DIFFE_TYPE::OUT_DIFF)
+            return true;
+        } else if (!gutils->isConstantInstruction(I) ||
+                   !gutils->isConstantValue(I)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /// Whether `arg`, which a call takes with a shadow, also holds a number that
+  /// may be active. A shadow does not hand the adjoint of the number back.
+  bool passesActiveNumber(llvm::Value *arg) {
+    using namespace llvm;
+    typedef std::vector<unsigned> Path;
+    if (isa<Constant>(arg))
+      return false;
+    Path start;
+    SmallVector<Path, 2> numbers;
+    floatingPointParts(arg->getType(), start, numbers);
+    for (auto path : numbers) {
+      // Where the number comes from.
+      Value *cur = arg;
+      while (true) {
+        if (auto IVI = dyn_cast<InsertValueInst>(cur)) {
+          if (isWithin(path, IVI->getIndices())) {
+            path.erase(path.begin(), path.begin() + IVI->getNumIndices());
+            cur = IVI->getInsertedValueOperand();
+          } else {
+            cur = IVI->getAggregateOperand();
+          }
+        } else if (auto EVI = dyn_cast<ExtractValueInst>(cur)) {
+          path.insert(path.begin(), EVI->idx_begin(), EVI->idx_end());
+          cur = EVI->getAggregateOperand();
+        } else if (auto FI = dyn_cast<FreezeInst>(cur)) {
+          cur = FI->getOperand(0);
+        } else {
+          break;
+        }
+      }
+      if (!isa<Constant>(cur) && !gutils->isConstantValue(cur))
+        return true;
+    }
+
+    // An integer that holds the bits of a number, such as a C struct of a float
+    // and an int.
+    auto &DL = gutils->oldFunc->getParent()->getDataLayout();
+    SmallVector<Path, 2> integers;
+    integerParts(arg->getType(), start, integers);
+    bool holdsNumber = false;
+    for (auto &path : integers)
+      holdsNumber |= !bitsOfKnownType(TR.query(arg), arg->getType(), path,
+                                      /*numbers*/ true, DL)
+                          .isZero();
+    if (!holdsNumber)
+      return false;
+    SmallVector<Value *, 4> todo = {arg};
+    SmallPtrSet<Value *, 8> seen;
+    while (!todo.empty()) {
+      auto cur = todo.pop_back_val();
+      if (isa<Constant>(cur) || !seen.insert(cur).second)
+        continue;
+      auto I = dyn_cast<Instruction>(cur);
+      if (cur->getType()->isFPOrFPVectorTy()) {
+        if (!gutils->isConstantValue(cur))
+          return true;
+      } else if (I &&
+                 (isa<CastInst>(I) || isa<BinaryOperator>(I) ||
+                  isa<FreezeInst>(I) || isa<PHINode>(I) || isa<SelectInst>(I) ||
+                  isa<InsertValueInst>(I) || isa<ExtractValueInst>(I))) {
+        for (auto &op : I->operands())
+          if (!op->getType()->isPointerTy())
+            todo.push_back(op);
+      } else if (auto LI = dyn_cast<LoadInst>(cur)) {
+        if (!gutils->isConstantValue(LI->getPointerOperand()))
+          return true;
+      } else if (!gutils->isConstantValue(cur)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Which operand of `BO` is an integer that holds a number, if `BO` is an
+  /// and, or, or xor with a constant that only changes the integers beside the
+  /// number, as where a flag in a C struct of an int and a float is set, and -1
+  /// otherwise. The result holds the same number.
+  int keepsNumberIn(llvm::BinaryOperator &BO) {
+    using namespace llvm;
+    auto opcode = BO.getOpcode();
+    if (!BO.getType()->isIntegerTy() ||
+        (opcode != Instruction::And && opcode != Instruction::Or &&
+         opcode != Instruction::Xor))
+      return -1;
+    auto &DL = gutils->oldFunc->getParent()->getDataLayout();
+    unsigned bits = DL.getTypeSizeInBits(BO.getType());
+    if (bits % 8 != 0)
+      return -1;
+    const TypeTree result = TR.query(&BO);
+    for (int i = 0; i < 2; ++i) {
+      auto CI = dyn_cast<ConstantInt>(BO.getOperand(1 - i));
+      if (!CI)
+        continue;
+      Value *x = BO.getOperand(i);
+      const TypeTree TT = TR.query(x);
+      APInt changed =
+          opcode == Instruction::And ? ~CI->getValue() : CI->getValue();
+      if (!changed.isSubsetOf(bitsOfKnownType(TT, x->getType(), {},
+                                              /*numbers*/ false, DL)))
+        continue;
+      // Where the type of the result is not known, what uses it may drop the
+      // adjoint without a message.
+      Type *number = nullptr;
+      bool known = true;
+      for (unsigned b = 0; b < bits / 8 && known;) {
+        ConcreteType CT = TT[{(int)b}], RT = result[{(int)b}];
+        known = CT.isKnown() && RT.isKnown();
+        unsigned size = CT == BaseType::Pointer ? DL.getPointerSize() : 1;
+        if (Type *FT = CT.isFloat()) {
+          known &= RT == CT && (!number || number == FT);
+          number = FT;
+          size = (DL.getTypeSizeInBits(FT) + 7) / 8;
+        }
+        b += size;
+      }
+      if (known && number && bits % DL.getTypeSizeInBits(number) == 0)
+        return i;
+    }
+    return -1;
+  }
+
+  /// Whether `I` is a call that takes `arg` as an argument without an adjoint.
+  bool takesNoAdjoint(llvm::Instruction *I, llvm::Value *arg) {
+    auto call = llvm::dyn_cast<llvm::CallInst>(I);
+    // The rule of an intrinsic, such as a masked store, has its adjoint.
+    if (!call || llvm::isa<llvm::IntrinsicInst>(I))
+      return false;
+    auto called = getFunctionFromCall(call);
+    return gutils->getDiffeType(arg, !called || called->empty()) !=
+           DIFFE_TYPE::OUT_DIFF;
+  }
+
+  /// Whether the part of an aggregate at `path` lies within the one at `outer`.
+  static bool isWithin(llvm::ArrayRef<unsigned> path,
+                       llvm::ArrayRef<unsigned> outer) {
+    return outer.size() <= path.size() &&
+           path.take_front(outer.size()) == outer;
+  }
+
   void recursivelyHandleSubfunction(llvm::CallInst &call,
                                     llvm::Function *called,
                                     uint8_t subsequent_calls_may_write,
@@ -7681,9 +8018,14 @@ public:
 
           Value *darg = nullptr;
 
+          // A call that is an inactive instruction gets here if the shadow of
+          // what it returns is used, or to free what the callee allocates. Its
+          // reverse adds to the shadows of its arguments, if only zeros.
           if (((writeOnlyNoCapture && TR.query(call.getArgOperand(
                                           i))[{-1, -1}] == BaseType::Pointer) ||
-               gutils->isConstantInstruction(&call)) &&
+               (gutils->isConstantInstruction(&call) &&
+                !DifferentialUseAnalysis::inactiveCallMayUseShadowsInReverse(
+                    gutils, call))) &&
               !replaceFunction) {
             darg = getUndefinedValueForType(
                 M, gutils->getShadowType(argi->getType()));
@@ -8326,6 +8668,7 @@ public:
 
     Value *newcalled = nullptr;
     FunctionType *FT = nullptr;
+    bool passAdjoint = subretType == DIFFE_TYPE::OUT_DIFF;
 
     DerivativeMode subMode = (replaceFunction || !modifyPrimal)
                                  ? DerivativeMode::ReverseModeCombined
@@ -8396,8 +8739,21 @@ public:
 
       auto ft = call.getFunctionType();
 
-      auto res =
-          getDefaultFunctionTypeForGradient(ft, /*subretType*/ subretType);
+      // The reverse of the function is made without its callers
+      // (GetOrCreateShadowFunction). It takes the adjoint of a result that
+      // holds only numbers, also from a call whose result is not active, and
+      // of no other result.
+      passAdjoint = isOnlyFloatingPoint(call.getType());
+      if (!passAdjoint && usesActiveNumberOf(call)) {
+        std::string s;
+        llvm::raw_string_ostream ss(s);
+        ss << "No derivative available for the result of an indirect call, "
+              "which holds more than floating-point numbers: "
+           << call;
+        EmitNoDerivativeError(ss.str(), call, gutils, Builder2);
+      }
+      auto res = getDefaultFunctionTypeForGradient(
+          ft, passAdjoint ? DIFFE_TYPE::OUT_DIFF : DIFFE_TYPE::CONSTANT);
       // TODO Note there is empty tape added here, replace with generic
       res.first.push_back(getInt8PtrTy(newcalled->getContext()));
       FT = FunctionType::get(
@@ -8409,8 +8765,11 @@ public:
           fptype, Builder2.CreateConstGEP1_64(fptype, newcalled, 1));
     }
 
-    if (subretType == DIFFE_TYPE::OUT_DIFF) {
-      args.push_back(diffe(&call, Builder2));
+    if (passAdjoint) {
+      args.push_back(
+          subretType == DIFFE_TYPE::OUT_DIFF
+              ? diffe(&call, Builder2)
+              : Constant::getNullValue(gutils->getShadowType(call.getType())));
     }
 
     if (tape) {
@@ -9228,6 +9587,55 @@ public:
       }
 
       return;
+    }
+
+    // The result holds a number beside a pointer. If only the number is used,
+    // it is differentiated like a result without a pointer. The derivative of a
+    // function cannot return a shadow and take an adjoint for the same result.
+    if (called &&
+        (Mode == DerivativeMode::ReverseModePrimal ||
+         Mode == DerivativeMode::ReverseModeGradient ||
+         Mode == DerivativeMode::ReverseModeCombined) &&
+        subretType != DIFFE_TYPE::OUT_DIFF && usesActiveNumberOf(call)) {
+      if (subretType == DIFFE_TYPE::CONSTANT) {
+        subretType = DIFFE_TYPE::OUT_DIFF;
+      } else if (Mode != DerivativeMode::ReverseModePrimal) {
+        IRBuilder<> Builder2(&call);
+        getReverseBuilder(Builder2);
+        std::string s;
+        llvm::raw_string_ostream ss(s);
+        ss << "No derivative available for the number in the result of a call "
+              "whose pointer is used, too: "
+           << call;
+        EmitNoDerivativeError(ss.str(), call, gutils, Builder2);
+      }
+    }
+
+    // An argument that MixedArgumentSplitter did not split: the callee is only
+    // known when the program runs, or the argument holds a number in a vector
+    // of integers, for example. A custom rule decides itself what it does with
+    // the number.
+    bool hasRule = called && (hasMetadata(called, "enzyme_augment") ||
+                              hasMetadata(called, "enzyme_gradient"));
+    if (!hasRule && (Mode == DerivativeMode::ReverseModeGradient ||
+                     Mode == DerivativeMode::ReverseModeCombined)) {
+      for (auto &arg : call.args()) {
+        auto type = gutils->getDiffeType(arg, /*foreignFunction*/ !called ||
+                                                  called->empty());
+        if (type == DIFFE_TYPE::OUT_DIFF ||
+            (called && type == DIFFE_TYPE::CONSTANT) ||
+            !passesActiveNumber(arg))
+          continue;
+        IRBuilder<> Builder2(&call);
+        getReverseBuilder(Builder2);
+        std::string s;
+        llvm::raw_string_ostream ss(s);
+        ss << "No derivative available for the number in an argument of a call"
+           << (called ? "" : " through a pointer")
+           << ", which holds more than the number: " << *arg << " in " << call;
+        EmitNoDerivativeError(ss.str(), call, gutils, Builder2);
+        break;
+      }
     }
 
     return recursivelyHandleSubfunction(

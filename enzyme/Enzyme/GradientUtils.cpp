@@ -6396,19 +6396,9 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
 
   if (mode != DerivativeMode::ForwardMode &&
       mode != DerivativeMode::ForwardModeError &&
-      retType == DIFFE_TYPE::DUP_ARG) {
-    if (auto ST = dyn_cast<StructType>(fn->getReturnType())) {
-      size_t numflt = 0;
-
-      for (unsigned i = 0; i < ST->getNumElements(); ++i) {
-        auto midTy = ST->getElementType(i);
-        if (midTy->isFPOrFPVectorTy())
-          numflt++;
-      }
-      if (numflt == ST->getNumElements())
-        retType = DIFFE_TYPE::OUT_DIFF;
-    }
-  }
+      retType == DIFFE_TYPE::DUP_ARG &&
+      isOnlyFloatingPoint(fn->getReturnType()))
+    retType = DIFFE_TYPE::OUT_DIFF;
 
   std::vector<bool> nowrite_shadows(fn->arg_size(), false);
 
@@ -7503,7 +7493,11 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
   if (mode != DerivativeMode::ForwardMode &&
       mode != DerivativeMode::ForwardModeError &&
       mode != DerivativeMode::ForwardModeSplit) {
-    if (TT.allFloat(oval, DL)) {
+    // Numbers are differentiated by their adjoint. Their part of a shadow, for
+    // example if they are stored beside a pointer, is zero.
+    if (TT.allFloat(oval, DL) ||
+        ((isa<CallBase>(oval) || isa<Argument>(oval)) &&
+         isOnlyFloatingPoint(oval->getType()) && !TR.anyPointer(oval))) {
       return Constant::getNullValue(getShadowType(oval->getType()));
     }
   }
@@ -7966,8 +7960,12 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
       ip = invertPointerM(arg->getOperand(0), bb, agg_look);
     }
 
-    auto rule = [&bb, &arg, &newi, this](Value *ip) -> llvm::Value * {
-      if (ip == getNewFromOriginal(arg->getOperand(0)))
+    // If a call returns only a shadow, that shadow is registered as the call's
+    // new value, too, and is still no value of `arg`.
+    bool isConstant = isConstantValue(arg->getOperand(0));
+    auto rule = [&bb, &arg, &newi, isConstant,
+                 this](Value *ip) -> llvm::Value * {
+      if (isConstant && ip == getNewFromOriginal(arg->getOperand(0)))
         return newi;
       return bb.CreateExtractValue(ip, arg->getIndices(),
                                    arg->getName() + "'ipev");
@@ -8140,7 +8138,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
     Value *ifval = nullptr;
     {
       auto fval = arg->getFalseValue();
-      if (!runtimeActivity && TT[{-1}].isPossiblePointer() &&
+      if (!runtimeActivity && TT.anyPointer(fval, DL) &&
           !isa<UndefValue>(fval) && !isa<ConstantPointerNull>(fval) &&
           !isa<ConstantAggregateZero>(fval) && isConstantValue(fval)) {
         std::string str = mismatchedActivityMessage(*arg, *fval);
@@ -8234,10 +8232,10 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
       }
     }
 
-    if (!arg->getType()->isIntOrIntVectorTy()) {
-      llvm::errs() << *oval << "\n";
-    }
-    assert(arg->getType()->isIntOrIntVectorTy());
+    // A number whose bits are part of an integer that may hold a pointer. There
+    // is no shadow for it, and its derivative would be lost.
+    if (!arg->getType()->isIntOrIntVectorTy())
+      goto end;
     IRBuilder<> bb(getNewFromOriginal(arg));
     Value *val0 = nullptr;
     Value *val1 = nullptr;
@@ -8512,7 +8510,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
           Value *preval = phi->getIncomingValue(j);
 
           Value *val = nullptr;
-          if (!runtimeActivity && TT[{-1}].isPossiblePointer() &&
+          if (!runtimeActivity && TT.anyPointer(preval, DL) &&
               !isa<UndefValue>(preval) && !isa<ConstantPointerNull>(preval) &&
               isConstantValue(preval)) {
             std::string str = mismatchedActivityMessage(*phi, *preval);
@@ -8584,7 +8582,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
           Value *preval = phi->getIncomingValue(i);
 
           Value *val = nullptr;
-          if (!runtimeActivity && TT[{-1}].isPossiblePointer() &&
+          if (!runtimeActivity && TT.anyPointer(preval, DL) &&
               !isa<UndefValue>(preval) && !isa<ConstantPointerNull>(preval) &&
               isConstantValue(preval)) {
             std::string str = mismatchedActivityMessage(*phi, *preval);
@@ -11822,6 +11820,8 @@ void GradientUtils::forceAugmentedReturns() {
         continue;
 
       if (isa<LoadInst>(inst)) {
+        if (isConstantValue(inst))
+          continue;
         IRBuilder<> BuilderZ(inst);
         getForwardBuilder(BuilderZ);
 #if LLVM_VERSION_MAJOR >= 18

@@ -138,8 +138,12 @@ bool printTypeAnalyses(llvm::Function &F) {
   TypeAnalysis TA(Logic);
   TA.analyzeFunction(type_args);
   // A query that raised a type conflict is answered at a later step
-  if (unsigned step = TA.retryStepOf(type_args))
-    llvm::outs() << F.getName() << ": memory retry step " << step << "\n";
+  auto &attempt = TA.attemptOf(type_args);
+  if (attempt.memoryRetry != 0)
+    llvm::outs() << F.getName() << ": memory retry step " << attempt.memoryRetry
+                 << "\n";
+  if (attempt.byByte)
+    llvm::outs() << F.getName() << ": byte by byte\n";
   for (Function &f : *F.getParent()) {
 
     for (auto &analysis : TA.analysesOf(type_args)) {

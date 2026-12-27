@@ -37,10 +37,12 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/KnownBits.h"
 
 #include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/DenseMapInfo.h"
@@ -5713,6 +5715,772 @@ static void separateIntegerParts(Function *F) {
   }
 }
 
+namespace {
+/// Passes a number that shares an argument with something else, such as
+/// `{ double, ptr }` or a `struct { float v; int n; }` that is passed as an
+/// i64, as an argument of its own. An argument is differentiated as a whole,
+/// either with a shadow or with an adjoint, and neither fits such a one.
+class MixedArgumentSplitter {
+  /// One floating-point number among the bits of a value.
+  struct Number {
+    uint64_t at;
+    Type *type;
+  };
+  /// Bits of an argument that become an argument: `bits` from bit `at` on of
+  /// the scalar at `path`.
+  struct Piece {
+    SmallVector<unsigned, 2> path;
+    uint64_t at;
+    uint64_t bits;
+    Type *type;
+  };
+  using Pieces = SmallVector<Piece, 4>;
+  /// A value, the place of a scalar in it, and how many bits further down that
+  /// scalar lies than in the argument.
+  using Place = std::tuple<Value *, SmallVector<unsigned, 2>, int64_t>;
+
+  static constexpr size_t MaxPieces = 16;
+  static constexpr size_t MaxPlaces = 512;
+
+  const DataLayout &DL;
+  TargetLibraryInfo &TLI;
+  DenseMap<std::pair<Argument *, uint64_t>, SmallVector<Number, 2>> known;
+
+  static bool isNumber(Type *T) { return T->isFloatingPointTy(); }
+
+  /// The scalars of a value of type `T`. False if there are too many, or if
+  /// one is neither a scalar nor a vector.
+  static bool scalarsOf(Type *T, SmallVectorImpl<unsigned> &path, Pieces &found,
+                        const DataLayout &DL) {
+    if (auto ST = dyn_cast<StructType>(T)) {
+      for (unsigned i = 0; i < ST->getNumElements(); i++) {
+        path.push_back(i);
+        if (!scalarsOf(ST->getElementType(i), path, found, DL))
+          return false;
+        path.pop_back();
+      }
+      return true;
+    }
+    if (auto AT = dyn_cast<ArrayType>(T)) {
+      if (AT->getNumElements() > MaxPieces)
+        return false;
+      for (unsigned i = 0; i < AT->getNumElements(); i++) {
+        path.push_back(i);
+        if (!scalarsOf(AT->getElementType(), path, found, DL))
+          return false;
+        path.pop_back();
+      }
+      return true;
+    }
+    if (!T->isSized() || isa<ScalableVectorType>(T))
+      return false;
+    found.push_back({SmallVector<unsigned, 2>(path.begin(), path.end()), 0,
+                     DL.getTypeSizeInBits(T).getFixedValue(), T});
+    return found.size() <= MaxPieces;
+  }
+
+  /// Add the numbers of type `T` from bit `at` on.
+  void addNumbers(Type *T, int64_t at, uint64_t bits,
+                  SmallVectorImpl<Number> &numbers) const {
+    unsigned lanes = 1;
+    if (auto VT = dyn_cast<FixedVectorType>(T)) {
+      lanes = VT->getNumElements();
+      T = VT->getElementType();
+    }
+    if (!isNumber(T))
+      return;
+    int64_t size = DL.getTypeSizeInBits(T).getFixedValue();
+    for (unsigned i = 0; i < lanes; i++, at += size)
+      if (at >= 0 && uint64_t(at + size) <= bits)
+        numbers.push_back({uint64_t(at), T});
+  }
+
+  /// The bits that `T` is wide, or 0 if it is not an integer.
+  static uint64_t widthOf(Type *T) {
+    auto IT = dyn_cast<IntegerType>(T);
+    return IT ? IT->getBitWidth() : 0;
+  }
+
+  /// The numbers that `F` takes out of the `bits` bits at `path` of its
+  /// argument `arg`.
+  void numbersTaken(Argument *arg, ArrayRef<unsigned> path, uint64_t bits,
+                    SmallVectorImpl<Number> &numbers) const {
+    std::set<Place> seen;
+    SmallVector<Place, 8> todo;
+    auto add = [&](Value *V, ArrayRef<unsigned> at, int64_t down) {
+      Place place(V, SmallVector<unsigned, 2>(at.begin(), at.end()), down);
+      if (seen.size() < MaxPlaces && seen.insert(place).second)
+        todo.push_back(place);
+    };
+    add(arg, path, 0);
+    while (!todo.empty()) {
+      auto [cur, at, down] = todo.pop_back_val();
+      for (auto &U : cur->uses()) {
+        auto I = dyn_cast<Instruction>(U.getUser());
+        if (!I)
+          continue;
+        if (auto EV = dyn_cast<ExtractValueInst>(I)) {
+          auto idx = EV->getIndices();
+          if (idx.size() <= at.size() &&
+              std::equal(idx.begin(), idx.end(), at.begin()))
+            add(EV, ArrayRef<unsigned>(at).drop_front(idx.size()), down);
+        } else if (auto IV = dyn_cast<InsertValueInst>(I)) {
+          auto idx = IV->getIndices();
+          if (U.getOperandNo() == IV->getInsertedValueOperandIndex()) {
+            SmallVector<unsigned, 2> into(idx.begin(), idx.end());
+            into.append(at.begin(), at.end());
+            add(IV, into, down);
+          } else if (idx.size() > at.size() ||
+                     !std::equal(idx.begin(), idx.end(), at.begin())) {
+            add(IV, at, down);
+          }
+        } else if (auto BC = dyn_cast<BitCastInst>(I)) {
+          if (widthOf(cur->getType()))
+            addNumbers(BC->getType(), down, bits, numbers);
+        } else if (isa<TruncInst>(I) || isa<ZExtInst>(I) || isa<SExtInst>(I) ||
+                   isa<PHINode>(I) || isa<FreezeInst>(I)) {
+          if (!I->getType()->isVectorTy())
+            add(I, at, down);
+        } else if (isa<SelectInst>(I)) {
+          if (U.getOperandNo() != 0)
+            add(I, at, down);
+        } else if (auto BO = dyn_cast<BinaryOperator>(I)) {
+          if (!widthOf(BO->getType()))
+            continue;
+          auto by = dyn_cast<ConstantInt>(BO->getOperand(1));
+          switch (BO->getOpcode()) {
+          case Instruction::And:
+          case Instruction::Or:
+          case Instruction::Xor:
+            add(BO, at, down);
+            break;
+          case Instruction::LShr:
+          case Instruction::AShr:
+          case Instruction::Shl:
+            if (by && U.getOperandNo() == 0 &&
+                by->getValue().ult(widthOf(BO->getType()))) {
+              int64_t shift = by->getZExtValue();
+              add(BO, at,
+                  BO->getOpcode() == Instruction::Shl ? down - shift
+                                                      : down + shift);
+            }
+            break;
+          default:
+            break;
+          }
+        } else if (auto SI = dyn_cast<StoreInst>(I)) {
+          if (U.getOperandNo() == 0)
+            numbersReadBack(SI, at, down, bits, numbers);
+        } else if (auto CI = dyn_cast<CallInst>(I)) {
+          auto called = CI->getCalledFunction();
+          if (called && CI->isArgOperand(&U) && mayTakePieces(*CI, *called))
+            add(called->getArg(CI->getArgOperandNo(&U)), at, down);
+        }
+      }
+    }
+  }
+
+  /// The numbers read out of the stack slot that `SI` stores to. A function
+  /// that is not optimized keeps its arguments there.
+  void numbersReadBack(StoreInst *SI, ArrayRef<unsigned> path, int64_t down,
+                       uint64_t bits, SmallVectorImpl<Number> &numbers) const {
+    if (DL.isBigEndian())
+      return;
+    APInt off(DL.getIndexTypeSizeInBits(SI->getPointerOperandType()), 0);
+    auto slot = dyn_cast<AllocaInst>(
+        SI->getPointerOperand()->stripAndAccumulateConstantOffsets(
+            DL, off, /*AllowNonInbounds*/ true));
+    if (!slot)
+      return;
+    int64_t start =
+        off.getSExtValue() + offsetOf(SI->getValueOperand()->getType(), path);
+    SmallVector<std::pair<Value *, int64_t>, 4> todo = {{slot, 0}};
+    while (!todo.empty()) {
+      auto [cur, at] = todo.pop_back_val();
+      for (auto U : cur->users()) {
+        if (auto LI = dyn_cast<LoadInst>(U)) {
+          addNumbers(LI->getType(), (at - start) * 8 + down, bits, numbers);
+        } else if (isa<BitCastInst>(U) || isa<AddrSpaceCastInst>(U)) {
+          todo.emplace_back(U, at);
+        } else if (auto GEP = dyn_cast<GetElementPtrInst>(U)) {
+          APInt by(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+          if (GEP->accumulateConstantOffset(DL, by))
+            todo.emplace_back(GEP, at + by.getSExtValue());
+        }
+      }
+    }
+  }
+
+  /// Where the scalar at `path` lies in a value of type `T` in memory.
+  int64_t offsetOf(Type *T, ArrayRef<unsigned> path) const {
+    int64_t off = 0;
+    for (unsigned i : path) {
+      if (auto ST = dyn_cast<StructType>(T)) {
+        off += DL.getStructLayout(ST)->getElementOffset(i);
+        T = ST->getElementType(i);
+      } else {
+        T = cast<ArrayType>(T)->getElementType();
+        off += i * DL.getTypeAllocSize(T).getFixedValue();
+      }
+    }
+    return off;
+  }
+
+  /// The numbers that were put into the `bits` bits at `path` of `val`.
+  void numbersPut(Value *val, ArrayRef<unsigned> path, uint64_t bits,
+                  SmallVectorImpl<Number> &numbers) const {
+    std::set<Place> seen;
+    SmallVector<Place, 8> todo;
+    auto add = [&](Value *V, ArrayRef<unsigned> at, int64_t down) {
+      Place place(V, SmallVector<unsigned, 2>(at.begin(), at.end()), down);
+      if (seen.size() < MaxPlaces && seen.insert(place).second)
+        todo.push_back(place);
+    };
+    add(val, path, 0);
+    while (!todo.empty()) {
+      auto [cur, at, down] = todo.pop_back_val();
+      auto I = dyn_cast<Instruction>(cur);
+      if (!I)
+        continue;
+      if (auto IV = dyn_cast<InsertValueInst>(I)) {
+        auto idx = IV->getIndices();
+        if (idx.size() <= at.size() &&
+            std::equal(idx.begin(), idx.end(), at.begin()))
+          add(IV->getInsertedValueOperand(),
+              ArrayRef<unsigned>(at).drop_front(idx.size()), down);
+        else
+          add(IV->getAggregateOperand(), at, down);
+      } else if (auto EV = dyn_cast<ExtractValueInst>(I)) {
+        SmallVector<unsigned, 2> in(EV->idx_begin(), EV->idx_end());
+        in.append(at.begin(), at.end());
+        add(EV->getAggregateOperand(), in, down);
+      } else if (auto BC = dyn_cast<BitCastInst>(I)) {
+        if (widthOf(I->getType()))
+          addNumbers(BC->getSrcTy(), down, bits, numbers);
+      } else if (isa<TruncInst>(I) || isa<ZExtInst>(I) || isa<SExtInst>(I) ||
+                 isa<FreezeInst>(I)) {
+        if (!I->getType()->isVectorTy())
+          add(I->getOperand(0), at, down);
+      } else if (auto PN = dyn_cast<PHINode>(I)) {
+        for (Value *in : PN->incoming_values())
+          add(in, at, down);
+      } else if (auto SI = dyn_cast<SelectInst>(I)) {
+        add(SI->getTrueValue(), at, down);
+        add(SI->getFalseValue(), at, down);
+      } else if (auto CI = dyn_cast<CallInst>(I)) {
+        auto called = CI->getCalledFunction();
+        if (called && !called->isDeclaration() && !called->isIntrinsic())
+          for (auto &BB : *called)
+            if (auto RI = dyn_cast<ReturnInst>(BB.getTerminator()))
+              add(RI->getReturnValue(), at, down);
+      } else if (auto BO = dyn_cast<BinaryOperator>(I)) {
+        if (!widthOf(BO->getType()))
+          continue;
+        auto by = dyn_cast<ConstantInt>(BO->getOperand(1));
+        switch (BO->getOpcode()) {
+        case Instruction::Or:
+        case Instruction::Xor:
+          add(BO->getOperand(0), at, down);
+          add(BO->getOperand(1), at, down);
+          break;
+        case Instruction::And:
+          add(BO->getOperand(0), at, down);
+          break;
+        case Instruction::LShr:
+        case Instruction::AShr:
+        case Instruction::Shl:
+          if (by && by->getValue().ult(widthOf(BO->getType()))) {
+            int64_t shift = by->getZExtValue();
+            add(BO->getOperand(0), at,
+                BO->getOpcode() == Instruction::Shl ? down + shift
+                                                    : down - shift);
+          }
+          break;
+        default:
+          break;
+        }
+      }
+    }
+  }
+
+  /// Whether `call` may pass the arguments of `called` in pieces: its body is
+  /// what gets differentiated, and nothing refers to its arguments by number.
+  bool mayTakePieces(const CallInst &call, const Function &called) const {
+    if (called.isDeclaration() || called.isIntrinsic() || called.isVarArg() ||
+        call.isMustTailCall() ||
+        call.getFunctionType() != called.getValueType())
+      return false;
+    if (called.hasFnAttribute(Attribute::AllocSize) ||
+        called.hasFnAttribute(Attribute::Naked) ||
+        call.hasFnAttr(Attribute::AllocSize))
+      return false;
+    auto name = called.getName();
+    LibFunc known;
+    if (name.contains("__enzyme") || startsWith(name, "enzyme_wrapmpi$$") ||
+        customCallHandlers.count(name) || TLI.getLibFunc(name, known))
+      return false;
+    for (auto attrs : {called.getAttributes(), call.getAttributes()})
+      for (unsigned i : attrs.indexes())
+        for (auto attr : attrs.getAttributes(i)) {
+          if (!attr.isStringAttribute())
+            continue;
+          auto kind = attr.getKindAsString();
+          if ((startsWith(kind, "enzyme") || startsWith(kind, "implements")) &&
+              kind != "enzyme_ReadOnlyOrThrow" &&
+              kind != "enzyme_LocalReadOnlyOrThrow" &&
+              kind != "enzyme_fresh_pointer")
+            return false;
+        }
+    SmallVector<std::pair<unsigned, MDNode *>, 4> mds;
+    called.getAllMetadata(mds);
+    SmallVector<StringRef, 32> names;
+    called.getContext().getMDKindNames(names);
+    for (auto &md : mds)
+      if (startsWith(names[md.first], "enzyme") ||
+          names[md.first] == "callback")
+        return false;
+    return true;
+  }
+
+  /// The pieces in which to pass argument `i` of `call` to `called`. Empty if
+  /// it does not hold a number beside something else.
+  Pieces piecesOf(CallInst &call, Function &called, unsigned i) {
+    auto arg = called.getArg(i);
+    Type *T = arg->getType();
+    if (!T->isAggregateType() && widthOf(T) <= 16)
+      return {};
+    // The argument must not be the memory for the result, or passed in it.
+    for (auto kind : {Attribute::ByVal, Attribute::StructRet, Attribute::Nest,
+                      Attribute::SwiftError, Attribute::InAlloca})
+      if (called.hasParamAttribute(i, kind))
+        return {};
+    Pieces scalars;
+    SmallVector<unsigned, 2> path;
+    if (!scalarsOf(T, path, scalars, DL))
+      return {};
+    Pieces pieces;
+    bool number = false, other = false;
+    for (size_t s = 0; s < scalars.size(); s++) {
+      auto &scalar = scalars[s];
+      if (!widthOf(scalar.type)) {
+        (scalar.type->isFPOrFPVectorTy() ? number : other) = true;
+        pieces.push_back(scalar);
+        continue;
+      }
+      auto found = known.find({arg, s});
+      if (found == known.end()) {
+        SmallVector<Number, 2> taken;
+        numbersTaken(arg, scalar.path, scalar.bits, taken);
+        found = known.try_emplace({arg, s}, taken).first;
+      }
+      auto numbers = found->second;
+      numbersPut(call.getArgOperand(i), scalar.path, scalar.bits, numbers);
+      llvm::sort(numbers,
+                 [](const Number &a, const Number &b) { return a.at < b.at; });
+      uint64_t end = 0;
+      auto addInteger = [&](uint64_t to) {
+        if (to == end)
+          return;
+        other = true;
+        pieces.push_back({scalar.path, end, to - end,
+                          IntegerType::get(T->getContext(), to - end)});
+      };
+      const Number *last = nullptr;
+      for (auto &number_ : numbers) {
+        if (last && last->at == number_.at && last->type == number_.type)
+          continue;
+        // Bits read as two different numbers.
+        if (number_.at < end)
+          return {};
+        addInteger(number_.at);
+        end = number_.at + DL.getTypeSizeInBits(number_.type).getFixedValue();
+        pieces.push_back(
+            {scalar.path, number_.at, end - number_.at, number_.type});
+        number = true;
+        last = &number_;
+      }
+      addInteger(scalar.bits);
+    }
+    if (!number || !other || pieces.size() > MaxPieces)
+      return {};
+    return pieces;
+  }
+
+  /// `bits` bits from bit `at` on of the integer `V`, or all of it if it is
+  /// something else, as a `T`. Looks through what put them there. New
+  /// instructions go before `before`.
+  Value *pieceOf(Value *V, uint64_t at, uint64_t bits, Type *T,
+                 Instruction *before,
+                 std::map<std::pair<PHINode *, uint64_t>, PHINode *> &phis) {
+    if (V->getType() == T)
+      return V;
+    uint64_t width = widthOf(V->getType());
+    assert(width && at + bits <= width);
+    IRBuilder<> B(before);
+    auto zero = [&]() { return Constant::getNullValue(T); };
+    if (isa<UndefValue>(V))
+      return UndefValue::get(T);
+    if (auto I = dyn_cast<Instruction>(V)) {
+      Value *op = I->getNumOperands() ? I->getOperand(0) : nullptr;
+      if (isa<BitCastInst>(I)) {
+        if (at == 0 && bits == width && op->getType() == T)
+          return op;
+      } else if (isa<ZExtInst>(I) && widthOf(op->getType())) {
+        if (at + bits <= widthOf(op->getType()))
+          return pieceOf(op, at, bits, T, before, phis);
+        if (at >= widthOf(op->getType()))
+          return zero();
+      } else if (isa<TruncInst>(I) && widthOf(op->getType())) {
+        return pieceOf(op, at, bits, T, before, phis);
+      } else if (auto SI = dyn_cast<SelectInst>(I)) {
+        Value *yes = pieceOf(SI->getTrueValue(), at, bits, T, before, phis);
+        Value *no = pieceOf(SI->getFalseValue(), at, bits, T, before, phis);
+        return B.CreateSelect(SI->getCondition(), yes, no);
+      } else if (auto PN = dyn_cast<PHINode>(I)) {
+        auto &made = phis[{PN, at}];
+        if (made && made->getType() == T)
+          return made;
+        IRBuilder<> PB(PN);
+        auto phi = made = PB.CreatePHI(T, PN->getNumIncomingValues());
+        // One block may come in more than once, with the same value.
+        SmallDenseMap<BasicBlock *, Value *> from;
+        for (unsigned i = 0; i < PN->getNumIncomingValues(); i++) {
+          auto pred = PN->getIncomingBlock(i);
+          auto &in = from[pred];
+          if (!in) {
+            Value *piece = pieceOf(PN->getIncomingValue(i), at, bits, T,
+                                   pred->getTerminator(), phis);
+            from[pred] = piece;
+          }
+          phi->addIncoming(from[pred], pred);
+        }
+        return phi;
+      } else if (auto LI = dyn_cast<LoadInst>(I)) {
+        if (LI->isSimple() && !DL.isBigEndian() && at % 8 == 0 &&
+            bits % 8 == 0 && DL.typeSizeEqualsStoreSize(T))
+          return loadPiece(LI, at / 8, T);
+      } else if (auto BO = dyn_cast<BinaryOperator>(I)) {
+        auto by = dyn_cast<ConstantInt>(BO->getOperand(1));
+        uint64_t shift =
+            by && by->getValue().ult(width) ? by->getZExtValue() : width;
+        auto fill = [&](Value *other, bool ones) {
+          auto bitsKnown = computeKnownBits(other, DL);
+          auto &same = ones ? bitsKnown.One : bitsKnown.Zero;
+          return same.extractBits(bits, at).isAllOnes();
+        };
+        switch (BO->getOpcode()) {
+        case Instruction::Or:
+        case Instruction::Xor:
+        case Instruction::Add:
+          // Adding carries nothing into the piece only if no bit is in both.
+          if (BO->getOpcode() == Instruction::Add && !haveNoCommonBitsSetIn(BO))
+            break;
+          for (unsigned i = 0; i < 2; i++)
+            if (fill(BO->getOperand(1 - i), false))
+              return pieceOf(BO->getOperand(i), at, bits, T, before, phis);
+          break;
+        case Instruction::And:
+          for (unsigned i = 0; i < 2; i++) {
+            if (fill(BO->getOperand(1 - i), true))
+              return pieceOf(BO->getOperand(i), at, bits, T, before, phis);
+            if (fill(BO->getOperand(1 - i), false))
+              return zero();
+          }
+          break;
+        case Instruction::Shl:
+          if (shift < width && at >= shift)
+            return pieceOf(op, at - shift, bits, T, before, phis);
+          if (shift < width && at + bits <= shift)
+            return zero();
+          break;
+        case Instruction::LShr:
+          if (shift < width && at + shift + bits <= width)
+            return pieceOf(op, at + shift, bits, T, before, phis);
+          break;
+        default:
+          break;
+        }
+      }
+    }
+    Value *piece = at ? B.CreateLShr(V, at) : V;
+    piece = B.CreateTrunc(piece, B.getIntNTy(bits));
+    return B.CreateBitCast(piece, T);
+  }
+
+  bool haveNoCommonBitsSetIn(BinaryOperator *BO) const {
+    auto a = computeKnownBits(BO->getOperand(0), DL);
+    auto b = computeKnownBits(BO->getOperand(1), DL);
+    return (a.Zero | b.Zero).isAllOnes();
+  }
+
+  /// Load the `T` that lies `off` bytes into what `LI` loads.
+  Value *loadPiece(LoadInst *LI, uint64_t off, Type *T) const {
+    IRBuilder<> B(LI);
+    auto ptr = LI->getPointerOperand();
+    unsigned AS = ptr->getType()->getPointerAddressSpace();
+    auto bytes = B.CreateBitCast(ptr, getInt8PtrTy(LI->getContext(), AS));
+    auto at = B.CreateConstInBoundsGEP1_64(B.getInt8Ty(), bytes, off);
+    return B.CreateAlignedLoad(T, B.CreateBitCast(at, getPointerType(T, AS)),
+                               commonAlignment(LI->getAlign(), off));
+  }
+
+  /// The scalar at `path` of `V`. Looks through what put it there.
+  Value *scalarOf(Value *V, ArrayRef<unsigned> path, Instruction *before) {
+    while (!path.empty()) {
+      if (auto C = dyn_cast<Constant>(V)) {
+        if (auto E = C->getAggregateElement(path[0])) {
+          V = E;
+          path = path.drop_front();
+          continue;
+        }
+      } else if (auto IV = dyn_cast<InsertValueInst>(V)) {
+        auto idx = IV->getIndices();
+        if (idx.size() <= path.size() &&
+            std::equal(idx.begin(), idx.end(), path.begin())) {
+          V = IV->getInsertedValueOperand();
+          path = path.drop_front(idx.size());
+          continue;
+        }
+        // Part of what is asked for was put in, but not all.
+        if (idx.size() <= path.size() ||
+            !std::equal(path.begin(), path.end(), idx.begin())) {
+          V = IV->getAggregateOperand();
+          continue;
+        }
+      } else if (auto LI = dyn_cast<LoadInst>(V)) {
+        Type *T = ExtractValueInst::getIndexedType(LI->getType(), path);
+        if (LI->isSimple() && DL.typeSizeEqualsStoreSize(T))
+          return loadPiece(LI, offsetOf(LI->getType(), path), T);
+      }
+      return IRBuilder<>(before).CreateExtractValue(V, path);
+    }
+    return V;
+  }
+
+  /// `piece` of the argument `V` of the call `before`.
+  Value *pieceOf(Value *V, const Piece &piece, Instruction *before) {
+    std::map<std::pair<PHINode *, uint64_t>, PHINode *> phis;
+    return pieceOf(scalarOf(V, piece.path, before), piece.at, piece.bits,
+                   piece.type, before, phis);
+  }
+
+  /// The function that does what `F` does and takes `split[i]` in place of
+  /// argument `i`, unless that is empty.
+  Function *takingPieces(Function &F, ArrayRef<Pieces> split,
+                         std::map<Function *, Function *> &CloneOrigin) {
+    std::string name = "preprocess_pieces";
+    SmallVector<Type *, 8> types;
+    for (auto &arg : F.args()) {
+      auto &pieces = split[arg.getArgNo()];
+      if (pieces.empty()) {
+        types.push_back(arg.getType());
+        continue;
+      }
+      name += "_" + std::to_string(arg.getArgNo());
+      for (auto &piece : pieces) {
+        types.push_back(piece.type);
+        name += "." + std::to_string(piece.bits);
+        if (isNumber(piece.type))
+          name += "f" + std::to_string(piece.type->getTypeID());
+      }
+    }
+    name += "_" + F.getName().str();
+    if (auto made = F.getParent()->getFunction(name)) {
+      auto from = CloneOrigin.find(made);
+      if (from != CloneOrigin.end() && from->second == &F)
+        return made;
+    }
+    auto FT = FunctionType::get(F.getReturnType(), types, /*isVarArg*/ false);
+    auto NewF = Function::Create(FT, F.getLinkage(), name, F.getParent());
+    ValueToValueMapTy VMap;
+    auto setup = BasicBlock::Create(F.getContext(), "pieces", NewF);
+    IRBuilder<> B(setup);
+    SmallVector<std::pair<Value *, const Pieces *>, 2> joined;
+    auto next = NewF->arg_begin();
+    for (auto &arg : F.args()) {
+      auto &pieces = split[arg.getArgNo()];
+      if (pieces.empty()) {
+        next->setName(arg.getName());
+        VMap[&arg] = &*next++;
+        continue;
+      }
+      Value *whole = UndefValue::get(arg.getType());
+      for (size_t p = 0; p < pieces.size();) {
+        auto &path = pieces[p].path;
+        Type *T = path.empty()
+                      ? arg.getType()
+                      : ExtractValueInst::getIndexedType(arg.getType(), path);
+        Value *scalar = nullptr;
+        do {
+          next->setName(arg.getName());
+          Value *piece = &*next++;
+          if (piece->getType() != T) {
+            piece = B.CreateBitCast(piece, B.getIntNTy(pieces[p].bits));
+            piece = B.CreateZExt(piece, T);
+            if (pieces[p].at)
+              piece = B.CreateShl(piece, pieces[p].at);
+          }
+          scalar = scalar ? B.CreateOr(scalar, piece) : piece;
+          p++;
+        } while (p < pieces.size() && pieces[p].path == path);
+        whole =
+            path.empty() ? scalar : B.CreateInsertValue(whole, scalar, path);
+      }
+      VMap[&arg] = whole;
+      joined.emplace_back(whole, &pieces);
+    }
+    auto end = B.CreateUnreachable();
+
+    SmallVector<ReturnInst *, 4> Returns;
+    CloneFunctionInto(NewF, &F, VMap, CloneFunctionChangeType::LocalChangesOnly,
+                      Returns, "", nullptr);
+    resetClonedGUID(NewF);
+    dropPreservedLinkage(NewF);
+    NewF->setLinkage(Function::InternalLinkage);
+    NewF->setVisibility(GlobalValue::DefaultVisibility);
+    NewF->setComdat(nullptr);
+    CloneOrigin[NewF] = &F;
+
+    end->eraseFromParent();
+    auto entry = cast<BasicBlock>(VMap[&F.getEntryBlock()]);
+    auto into = &*entry->getFirstInsertionPt();
+    while (!setup->empty())
+      setup->front().moveBefore(into);
+    setup->eraseFromParent();
+    for (auto &[whole, pieces] : joined)
+      useDirectly(whole, *pieces);
+    return NewF;
+  }
+
+  /// Use the pieces in place of what the function takes out of `whole`, which
+  /// they were joined to, or stores from it.
+  void useDirectly(Value *whole, const Pieces &pieces) {
+    SmallVector<Instruction *, 8> taken;
+    SmallVector<StoreInst *, 2> stores;
+    SmallPtrSet<Value *, 8> seen;
+    SmallVector<Value *, 8> todo = {whole};
+    while (!todo.empty()) {
+      auto cur = todo.pop_back_val();
+      for (auto U : cur->users()) {
+        auto I = cast<Instruction>(U);
+        if (auto SI = dyn_cast<StoreInst>(I)) {
+          if (cur == whole && SI->getValueOperand() == whole && SI->isSimple())
+            stores.push_back(SI);
+          continue;
+        }
+        bool shifts = I->getOpcode() == Instruction::LShr &&
+                      isa<ConstantInt>(I->getOperand(1));
+        bool takes = isa<BitCastInst>(I) || isa<TruncInst>(I) ||
+                     isa<ExtractValueInst>(I);
+        if ((!shifts && !takes) || !seen.insert(I).second)
+          continue;
+        if (takes)
+          taken.push_back(I);
+        todo.push_back(I);
+      }
+    }
+    std::map<std::pair<PHINode *, uint64_t>, PHINode *> phis;
+    // From the last use on, so that what is asked for is known in full.
+    for (auto I : llvm::reverse(taken)) {
+      Value *of = I->getOperand(0);
+      Value *piece = nullptr;
+      if (auto EV = dyn_cast<ExtractValueInst>(I))
+        piece = scalarOf(of, EV->getIndices(), I);
+      else if (widthOf(of->getType()) && !I->getType()->isVectorTy())
+        piece =
+            pieceOf(of, 0, DL.getTypeSizeInBits(I->getType()).getFixedValue(),
+                    I->getType(), I, phis);
+      if (piece && piece != I)
+        I->replaceAllUsesWith(piece);
+    }
+    for (auto SI : stores) {
+      bool splits = !DL.isBigEndian();
+      for (auto &piece : pieces)
+        splits &= piece.at % 8 == 0 && DL.typeSizeEqualsStoreSize(piece.type);
+      if (!splits)
+        continue;
+      IRBuilder<> B(SI);
+      auto ptr = SI->getPointerOperand();
+      unsigned AS = ptr->getType()->getPointerAddressSpace();
+      auto bytes = B.CreateBitCast(ptr, getInt8PtrTy(SI->getContext(), AS));
+      for (auto &piece : pieces) {
+        uint64_t off = offsetOf(whole->getType(), piece.path) + piece.at / 8;
+        auto at = B.CreateConstInBoundsGEP1_64(B.getInt8Ty(), bytes, off);
+        B.CreateAlignedStore(
+            pieceOf(whole, piece, SI),
+            B.CreateBitCast(at, getPointerType(piece.type, AS)),
+            commonAlignment(SI->getAlign(), off));
+      }
+      SI->eraseFromParent();
+    }
+    SmallVector<WeakTrackingVH, 8> unused(taken.begin(), taken.end());
+    unused.push_back(whole);
+    RecursivelyDeleteTriviallyDeadInstructionsPermissive(unused);
+  }
+
+public:
+  MixedArgumentSplitter(const DataLayout &DL, TargetLibraryInfo &TLI)
+      : DL(DL), TLI(TLI) {}
+
+  /// Change the calls in `F`. Returns whether there were any to change.
+  bool run(Function &F, std::map<Function *, Function *> &CloneOrigin) {
+    SmallVector<CallInst *, 8> calls;
+    for (auto &I : instructions(F))
+      if (auto CI = dyn_cast<CallInst>(&I))
+        if (auto called = CI->getCalledFunction())
+          if (mayTakePieces(*CI, *called))
+            calls.push_back(CI);
+    bool changed = false;
+    for (auto CI : calls) {
+      auto called = CI->getCalledFunction();
+      SmallVector<Pieces, 4> split;
+      bool any = false;
+      for (unsigned i = 0; i < CI->arg_size(); i++) {
+        split.push_back(piecesOf(*CI, *called, i));
+        any |= !split.back().empty();
+      }
+      if (!any)
+        continue;
+      auto taking = takingPieces(*called, split, CloneOrigin);
+      SmallVector<Value *, 8> args;
+      SmallVector<AttributeSet, 8> attrs;
+      auto old = CI->getAttributes();
+      for (unsigned i = 0; i < CI->arg_size(); i++) {
+        if (split[i].empty()) {
+          args.push_back(CI->getArgOperand(i));
+          attrs.push_back(old.getParamAttrs(i));
+          continue;
+        }
+        for (auto &piece : split[i]) {
+          args.push_back(pieceOf(CI->getArgOperand(i), piece, CI));
+          attrs.push_back(AttributeSet());
+        }
+      }
+      SmallVector<OperandBundleDef, 1> bundles;
+      CI->getOperandBundlesAsDefs(bundles);
+      IRBuilder<> B(CI);
+      auto call = B.CreateCall(taking, args, bundles);
+      call->setCallingConv(CI->getCallingConv());
+      call->setTailCallKind(CI->getTailCallKind());
+      call->setAttributes(AttributeList::get(F.getContext(), old.getFnAttrs(),
+                                             old.getRetAttrs(), attrs));
+      call->copyMetadata(*CI);
+      call->setDebugLoc(CI->getDebugLoc());
+      call->takeName(CI);
+      SmallVector<WeakTrackingVH, 2> unused;
+      for (unsigned i = 0; i < CI->arg_size(); i++)
+        if (!split[i].empty())
+          unused.push_back(CI->getArgOperand(i));
+      CI->replaceAllUsesWith(call);
+      CI->eraseFromParent();
+      RecursivelyDeleteTriviallyDeadInstructionsPermissive(unused);
+      changed = true;
+    }
+    return changed;
+  }
+};
+} // namespace
+
 Function *PreProcessCache::preprocessForClone(Function *F,
                                               DerivativeMode mode) {
 
@@ -5767,6 +6535,17 @@ Function *PreProcessCache::preprocessForClone(Function *F,
   NewF->addFnAttr(Attribute::MustProgress);
   setFullWillReturn(NewF);
 
+  // llvm.expect only says which value is likely and returns its argument. As a
+  // call without a derivative it would lose that of a number packed into it.
+  for (auto &I : llvm::make_early_inc_range(instructions(NewF))) {
+    auto II = dyn_cast<IntrinsicInst>(&I);
+    if (!II || (II->getIntrinsicID() != Intrinsic::expect &&
+                II->getIntrinsicID() != Intrinsic::expect_with_probability))
+      continue;
+    II->replaceAllUsesWith(II->getArgOperand(0));
+    II->eraseFromParent();
+  }
+
   if (EnzymePreopt) {
     if (EnzymeInline) {
       ForceRecursiveInlining(NewF, /*Limit*/ EnzymeInlineCount);
@@ -5799,6 +6578,14 @@ Function *PreProcessCache::preprocessForClone(Function *F,
         FAM.invalidate(*NewF, PA);
       }
     }
+  }
+
+  if (mode != DerivativeMode::ForwardMode &&
+      mode != DerivativeMode::ForwardModeError && !F->empty()) {
+    MixedArgumentSplitter splitter(F->getParent()->getDataLayout(),
+                                   FAM.getResult<TargetLibraryAnalysis>(*F));
+    if (splitter.run(*NewF, CloneOrigin))
+      FAM.invalidate(*NewF, PreservedAnalyses::none());
   }
 
   {

@@ -3864,7 +3864,9 @@ void calculateUnusedValuesInFunction(
                 return false;
             }
 
-            bool writeOnlyNoCapture = true;
+            // An intrinsic that is kept, such as a masked store, is the
+            // original one and still writes to its argument.
+            bool writeOnlyNoCapture = !isa<IntrinsicInst>(CI);
             if (shouldDisableNoWrite(CI)) {
               writeOnlyNoCapture = false;
             }
@@ -3886,8 +3888,12 @@ void calculateUnusedValuesInFunction(
               }
             }
             // Don't need the primal argument if it is write only and not
-            // captured
-            if (writeOnlyNoCapture) {
+            // captured: the differentiated call takes undef for it. An
+            // inactive call stays with its own arguments.
+            if (writeOnlyNoCapture &&
+                !DifferentialUseAnalysis::callShouldNotUseDerivative(
+                    gutils, *const_cast<CallInst *>(CI), QueryType::Primal,
+                    nullptr)) {
               return false;
             }
           }
@@ -7418,7 +7424,10 @@ void createInvertedTerminator(DiffeGradientUtils *gutils,
               7) /
              8;
 
-    const auto &PNtypeT = gutils->TR.query(orig);
+    auto PNtypeT = gutils->TR.query(orig);
+    if (orig->getType()->isAggregateType())
+      setUnknownFloats(PNtypeT, orig->getType(),
+                       gutils->newFunc->getParent()->getDataLayout());
     auto PNtype = PNtypeT[{-1}];
 
     // TODO remove explicit type check and only use PNtype
