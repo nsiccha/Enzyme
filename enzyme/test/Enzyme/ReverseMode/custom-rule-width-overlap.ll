@@ -194,7 +194,7 @@ declare void @__enzyme_autodiff(...)
 
 ; INPLACE: Enzyme: Cannot use the custom rule of square for several shadows at once (enzyme_width).
 ; INPLACE-NEXT: The augmented forward pass square_aug reads and writes the memory of parameter 1 (x).
-; INPLACE-NEXT: A rule that overwrites its input works for one shadow at a time only.
+; INPLACE-NEXT: A rule that overwrites its input works for one shadow at a time only. Register a version that takes all shadows at once with the text "width_<n>" behind its functions.
 
 ; GLOBAL: Enzyme: Cannot use the custom rule of twice for several shadows at once (enzyme_width).
 ; GLOBAL-NEXT: The augmented forward pass twice_aug reads and writes the global variable calls.

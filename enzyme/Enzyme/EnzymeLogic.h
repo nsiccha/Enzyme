@@ -49,7 +49,9 @@
 
 #include "ActivityAnalysis.h"
 #include "BatchedRules.h"
+#include "ConstantShadows.h"
 #include "FunctionUtils.h"
+#include "RuleArguments.h"
 #include "TraceUtils.h"
 #include "TypeAnalysis/TypeAnalysis.h"
 #include "Utils.h"
@@ -780,12 +782,55 @@ public:
   /// The functions made here that call a custom rule once per shadow.
   std::map<const llvm::Function *, BatchedRule> BatchedRules;
 
+  /// The results of getConstantShadowUses, by the function of the rule, what it
+  /// is for, and which arguments are constant.
+  std::map<std::tuple<const llvm::Function *, RulePass, std::vector<bool>>,
+           llvm::SmallVector<ConstantShadowUse, 4>>
+      ConstantShadowUses;
+  /// What checkConstantShadows has reported: the call, the pass and the
+  /// argument. The passes for several shadows and for one check the same.
+  std::set<std::tuple<const llvm::Value *, const llvm::Function *, unsigned>>
+      ReportedConstantShadows;
+
   /// Report an error if \p batched, a derivative of \p todiff, calls a custom
   /// rule once per shadow and a call of the rule could read what an earlier
   /// one wrote, given the arguments of the call in \p context. Every request
   /// for a derivative needs this, also one that finds it already made.
   void checkBatchedRule(RequestContext context, llvm::Function *todiff,
                         const llvm::Function *batched);
+
+  /// What the function for \p pass of the custom rule of \p todiff for \p width
+  /// shadows does with the shadow of each argument if all in \p constant are
+  /// constant.
+  const llvm::SmallVector<ConstantShadowUse, 4> &
+  getConstantShadowUses(llvm::Function *todiff, RulePass pass,
+                        llvm::ArrayRef<bool> constant, unsigned width);
+
+  /// Report an error if that pass takes a constant argument of the call in \p
+  /// context for one that has a shadow, and a warning if Enzyme cannot see
+  /// whether it does. As above, every request for a derivative needs this.
+  void checkConstantShadows(RequestContext context, llvm::Function *todiff,
+                            RulePass pass,
+                            llvm::ArrayRef<DIFFE_TYPE> constant_args,
+                            unsigned width);
+
+  /// The derivative \p active of \p todiff, made for shadows that differ from
+  /// their arguments, or \p checked, made with runtime activity, if an argument
+  /// turns out to be constant when it is called.
+  llvm::Function *selectByActivity(llvm::Function *todiff,
+                                   llvm::Function *active,
+                                   llvm::Function *checked,
+                                   llvm::ArrayRef<DIFFE_TYPE> constant_args,
+                                   unsigned width);
+
+  /// The function \p first of the custom rule of \p todiff, the augmented
+  /// forward pass or that for forward mode (\p forward), which may be called
+  /// with an argument that turns out to be constant: with an error at run time
+  /// for each that checkConstantShadows would report.
+  llvm::Function *checkRuleAtRunTime(llvm::Function *todiff,
+                                     llvm::Function *first, bool forward,
+                                     llvm::ArrayRef<DIFFE_TYPE> constant_args,
+                                     unsigned width);
 
   /// Create an augmented forward pass.
   ///  \p context the instruction which requested this derivative (or null).
@@ -1044,4 +1089,14 @@ std::pair<llvm::SmallVector<llvm::Type *, 4>,
           llvm::SmallVector<llvm::Type *, 4>>
 getDefaultFunctionTypeForGradient(llvm::FunctionType *called,
                                   DIFFE_TYPE retType, unsigned width = 1);
+
+/// Whether \p Found, a type with which C or C++ returns a struct, holds in
+/// memory the struct {Expected...} and nothing after it.
+bool customReturnIs(const llvm::DataLayout &DL, llvm::Type *Found,
+                    llvm::ArrayRef<llvm::Type *> Expected);
+
+/// Store \p V and read the same bytes as a \p To, for a struct that the C ABI
+/// returns as another type than the one in the source.
+llvm::Value *reinterpretReturn(llvm::IRBuilder<> &B, const llvm::DataLayout &DL,
+                               llvm::Value *V, llvm::Type *To);
 #endif

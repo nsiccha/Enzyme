@@ -7682,7 +7682,9 @@ public:
 
         assert(argTy == DIFFE_TYPE::DUP_ARG || argTy == DIFFE_TYPE::DUP_NONEED);
 
-        args.push_back(gutils->invertPointerM(call.getArgOperand(i), Builder2));
+        args.push_back(gutils->getShadowOfByVal(
+            call, i, argi,
+            gutils->invertPointerM(call.getArgOperand(i), Builder2), Builder2));
       }
 #if LLVM_VERSION_MAJOR >= 16
       std::optional<int> tapeIdx;
@@ -8070,7 +8072,9 @@ public:
             revType = (revType == ValueType::None) ? ValueType::Shadow
                                                    : ValueType::Both;
           }
-          args.push_back(lookup(darg, Builder2));
+          Value *primal = args.back();
+          args.push_back(gutils->getShadowOfByVal(
+              call, i, primal, lookup(darg, Builder2), Builder2));
         }
 
         auto baseOp = getBaseObject(call.getArgOperand(i));
@@ -8104,8 +8108,11 @@ public:
           nowrite_shadows.back() = true;
           pre_args.push_back(getUndefinedValueForType(M, argi->getType()));
         } else {
-          pre_args.push_back(
-              gutils->invertPointerM(call.getArgOperand(i), BuilderZ));
+          Value *primal = pre_args.back();
+          pre_args.push_back(gutils->getShadowOfByVal(
+              call, i, primal,
+              gutils->invertPointerM(call.getArgOperand(i), BuilderZ),
+              BuilderZ));
         }
         preType =
             (preType == ValueType::None) ? ValueType::Shadow : ValueType::Both;

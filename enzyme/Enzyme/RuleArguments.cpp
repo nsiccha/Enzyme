@@ -20,6 +20,7 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Metadata.h"
 
+#include "BatchedRules.h"
 #include "GradientUtils.h"
 #include "Utils.h"
 
@@ -41,7 +42,9 @@ static bool isPointerArithmeticCall(const Instruction *I) {
 /// The augmented forward pass registered for F, or null if there is none that
 /// can be looked at.
 static const Function *getAugmentedRule(const Function &F) {
-  if (hasMetadata(&F, "enzyme_splitderivative"))
+  // Other widths may capture either address even if the scalar rule does not.
+  if (hasMetadata(&F, "enzyme_splitderivative") ||
+      !ruleWidths(F, "enzyme_augment").empty())
     return nullptr;
   auto md = dyn_cast_or_null<MDTuple>(F.getMetadata("enzyme_augment"));
   if (!md || md->getNumOperands() != 1)

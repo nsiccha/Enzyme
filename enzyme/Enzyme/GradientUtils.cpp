@@ -6734,6 +6734,48 @@ DIFFE_TYPE GradientUtils::getReversePointerReturnType(Type *RT) {
   return isOnlyFloatingPoint(RT) ? DIFFE_TYPE::OUT_DIFF : DIFFE_TYPE::DUP_ARG;
 }
 
+std::string GradientUtils::getShadowFunctionName(const Function &fn,
+                                                 DerivativeMode mode,
+                                                 unsigned width,
+                                                 bool runtimeActivity) {
+  std::string name = "_enzyme_";
+  switch (mode) {
+  case DerivativeMode::ForwardMode:
+    name += "forward";
+    break;
+  case DerivativeMode::ForwardModeError:
+    name += "forwarderror";
+    break;
+  case DerivativeMode::ForwardModeSplit:
+    name += "forwardsplit";
+    break;
+  default:
+    name += "reverse";
+  }
+  // The derivatives for several shadows differ from those for one, and so do
+  // those that expect constant memory behind a pointer.
+  if (width > 1)
+    name += std::to_string(width);
+  if (runtimeActivity)
+    name += "_checked";
+  return (name + "_" + fn.getName() + "'").str();
+}
+
+/// Whether a value of type T can hold a pointer, which may have another type in
+/// a union.
+static bool canHoldPointer(Type *T, const DataLayout &DL) {
+  if (auto ST = dyn_cast<StructType>(T))
+    return any_of(ST->elements(),
+                  [&](Type *E) { return canHoldPointer(E, DL); });
+  if (auto AT = dyn_cast<ArrayType>(T))
+    return canHoldPointer(AT->getElementType(), DL) ||
+           (AT->getElementType()->isIntegerTy() &&
+            DL.getTypeStoreSize(AT) >= DL.getPointerSize());
+  return T->isPtrOrPtrVectorTy() ||
+         (T->isIntOrIntVectorTy() &&
+          DL.getTypeStoreSize(T) >= DL.getPointerSize());
+}
+
 Constant *GradientUtils::GetOrCreateShadowFunction(
     RequestContext context, EnzymeLogic &Logic, TargetLibraryInfo &TLI,
     TypeAnalysis &TA, Function *fn, DerivativeMode mode, bool runtimeActivity,
@@ -6829,39 +6871,61 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
 
   std::vector<bool> nowrite_shadows(fn->arg_size(), false);
 
+  const std::string globalname =
+      getShadowFunctionName(*fn, mode, width, runtimeActivity);
+  if (auto GV = fn->getParent()->getNamedValue(globalname))
+    return ConstantExpr::getPointerCast(GV, fn->getType());
+  auto makeGlobal = [&](Constant *init) {
+    auto GV = new GlobalVariable(*fn->getParent(), init->getType(), true,
+                                 GlobalValue::LinkageTypes::InternalLinkage,
+                                 init, globalname);
+    return ConstantExpr::getPointerCast(GV, fn->getType());
+  };
+
+  // The caller passes a constant argument as its own shadow, and only it knows
+  // which those are. A second version of the derivative, made with runtime
+  // activity, is called if the two are the same. A custom rule compares them
+  // itself.
+  bool maybeConstant = false;
+  // Of a constant struct passed by value, the caller gives a copy as the shadow
+  // (getShadowOfByVal). Only the pointers in it tell that it is constant.
+  bool constantInStruct = false;
+  for (auto &a : fn->args()) {
+    if (types[a.getArgNo()] != DIFFE_TYPE::DUP_ARG || a.use_empty() ||
+        !a.getType()->isPointerTy())
+      continue;
+    if (a.hasByValAttr())
+      constantInStruct |= canHoldPointer(fn->getParamByValType(a.getArgNo()),
+                                         fn->getParent()->getDataLayout());
+    else
+      maybeConstant = true;
+  }
+
   switch (mode) {
   case DerivativeMode::ForwardModeError:
   case DerivativeMode::ForwardMode: {
     assert(retType == getForwardPointerReturnType(fn->getReturnType()));
-    Constant *newf = Logic.CreateForwardDiff(
-        context, fn, retType, types, TA,
-        /*returnUsed*/ !fn->getReturnType()->isEmptyTy() &&
-            !fn->getReturnType()->isVoidTy(),
-        mode,
-        /*freeMemory*/ true, runtimeActivity, strongZero, width, nullptr,
-        type_args, subsequent_calls_may_write, overwritten_args,
-        /*augmented*/ nullptr);
+    auto derivative = [&](bool runtimeActivity) {
+      return Logic.CreateForwardDiff(
+          context, fn, retType, types, TA,
+          /*returnUsed*/ !fn->getReturnType()->isEmptyTy() &&
+              !fn->getReturnType()->isVoidTy(),
+          mode,
+          /*freeMemory*/ true, runtimeActivity, strongZero, width, nullptr,
+          type_args, subsequent_calls_may_write, overwritten_args,
+          /*augmented*/ nullptr);
+    };
+    const bool customRule = hasMetadata(fn, "enzyme_derivative") ||
+                            !ruleWidths(*fn, "enzyme_derivative").empty();
+    const bool checked =
+        runtimeActivity || constantInStruct || (customRule && maybeConstant);
+    Function *newf = derivative(checked);
+    if (newf && maybeConstant && !checked)
+      if (Function *other = derivative(true))
+        newf = Logic.selectByActivity(fn, newf, other, types, width);
 
     assert(newf);
-
-    std::string prefix = (mode == DerivativeMode::ForwardMode)
-                             ? "_enzyme_forward"
-                             : "_enzyme_forwarderror";
-
-    if (width > 1) {
-      prefix += std::to_string(width);
-    }
-
-    std::string globalname = (prefix + "_" + fn->getName() + "'").str();
-    auto GV = fn->getParent()->getNamedValue(globalname);
-
-    if (GV == nullptr) {
-      GV = new GlobalVariable(*fn->getParent(), newf->getType(), true,
-                              GlobalValue::LinkageTypes::InternalLinkage, newf,
-                              globalname);
-    }
-
-    return ConstantExpr::getPointerCast(GV, fn->getType());
+    return makeGlobal(newf);
   }
   case DerivativeMode::ForwardModeSplit: {
     auto &augdata = Logic.CreateAugmentedPrimal(
@@ -6880,27 +6944,12 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
 
     assert(newf);
 
-    std::string prefix = "_enzyme_forwardsplit";
-
-    if (width > 1) {
-      prefix += std::to_string(width);
-    }
-
     auto cdata = ConstantStruct::get(
         StructType::get(newf->getContext(),
                         {augdata.fn->getType(), newf->getType()}),
         {augdata.fn, newf});
 
-    std::string globalname = (prefix + "_" + fn->getName() + "'").str();
-    auto GV = fn->getParent()->getNamedValue(globalname);
-
-    if (GV == nullptr) {
-      GV = new GlobalVariable(*fn->getParent(), cdata->getType(), true,
-                              GlobalValue::LinkageTypes::InternalLinkage, cdata,
-                              globalname);
-    }
-
-    return ConstantExpr::getPointerCast(GV, fn->getType());
+    return makeGlobal(cdata);
   }
   case DerivativeMode::ReverseModeCombined:
   case DerivativeMode::ReverseModeGradient:
@@ -6913,13 +6962,21 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
                                            retType == DIFFE_TYPE::DUP_NONEED);
     // A custom rule has a tape of its own, or none.
     const bool customRule =
-        hasMetadata(fn, "enzyme_augment") && hasMetadata(fn, "enzyme_gradient");
-    auto &augdata = Logic.CreateAugmentedPrimal(
-        context, fn, retType, /*constant_args*/ types, TA, returnUsed,
-        shadowReturnUsed, type_args, subsequent_calls_may_write,
-        overwritten_args, nowrite_shadows,
-        /*forceAnonymousTape*/ !customRule, runtimeActivity, strongZero, width,
-        AtomicAdd);
+        hasMetadata(fn, "enzyme_augment") &&
+        hasMetadata(fn, "enzyme_gradient") &&
+        ruleOnlyForWidths(*fn, "enzyme_augment", width).empty() &&
+        ruleOnlyForWidths(*fn, "enzyme_gradient", width).empty();
+    auto augment = [&](bool runtimeActivity) -> const AugmentedReturn & {
+      return Logic.CreateAugmentedPrimal(
+          context, fn, retType, /*constant_args*/ types, TA, returnUsed,
+          shadowReturnUsed, type_args, subsequent_calls_may_write,
+          overwritten_args, nowrite_shadows,
+          /*forceAnonymousTape*/ !customRule, runtimeActivity, strongZero,
+          width, AtomicAdd);
+    };
+    const bool checked =
+        runtimeActivity || constantInStruct || (customRule && maybeConstant);
+    auto &augdata = augment(checked);
     Type *tapeType = getInt8PtrTy(fn->getContext());
     if (customRule) {
       tapeType = nullptr;
@@ -6931,28 +6988,40 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
       }
     }
     Function *augmented = augdata.fn;
-    Constant *newf = Logic.CreatePrimalAndGradient(
-        context,
-        (ReverseCacheKey){.todiff = fn,
-                          .retType = retType,
-                          .constant_args = types,
-                          .subsequent_calls_may_write =
-                              subsequent_calls_may_write,
-                          .overwritten_args = overwritten_args,
-                          .returnUsed = false,
-                          .shadowReturnUsed = false,
-                          .mode = DerivativeMode::ReverseModeGradient,
-                          .width = width,
-                          .freeMemory = true,
-                          .AtomicAdd = AtomicAdd,
-                          .additionalType = tapeType,
-                          .forceAnonymousTape = !customRule,
-                          .typeInfo = type_args,
-                          .runtimeActivity = runtimeActivity,
-                          .strongZero = strongZero},
-        TA,
-        /*map*/ &augdata);
+    auto gradient = [&](const AugmentedReturn &augdata, bool runtimeActivity) {
+      return Logic.CreatePrimalAndGradient(
+          context,
+          (ReverseCacheKey){.todiff = fn,
+                            .retType = retType,
+                            .constant_args = types,
+                            .subsequent_calls_may_write =
+                                subsequent_calls_may_write,
+                            .overwritten_args = overwritten_args,
+                            .returnUsed = false,
+                            .shadowReturnUsed = false,
+                            .mode = DerivativeMode::ReverseModeGradient,
+                            .width = width,
+                            .freeMemory = true,
+                            .AtomicAdd = AtomicAdd,
+                            .additionalType = tapeType,
+                            .forceAnonymousTape = !customRule,
+                            .typeInfo = type_args,
+                            .runtimeActivity = runtimeActivity,
+                            .strongZero = strongZero},
+          TA,
+          /*map*/ &augdata);
+    };
+    Function *newf = gradient(augdata, customRule ? runtimeActivity : checked);
     assert(newf);
+    // The augmented pass of a function that calls itself through a pointer is
+    // not finished here. Its completion makes this global again.
+    if (maybeConstant && !checked && augdata.isComplete) {
+      auto &other = augment(true);
+      Function *otherf = gradient(other, true);
+      assert(otherf);
+      augmented = Logic.selectByActivity(fn, augmented, other.fn, types, width);
+      newf = Logic.selectByActivity(fn, newf, otherf, types, width);
+    }
     if (customRule && width > 1) {
       // The caller passes all shadows of an argument at once.
       auto params = getDefaultFunctionTypeForAugmentation(fn->getFunctionType(),
@@ -6973,9 +7042,9 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
       }
     }
     if (customRule) {
-      auto passes = Logic.CreateAnonymousRulePasses(
-          fn, augdata, cast<Function>(newf), tapeType, types, retType,
-          returnUsed, shadowReturnUsed, width);
+      auto passes = Logic.CreateAnonymousRulePasses(fn, augdata, newf, tapeType,
+                                                    types, retType, returnUsed,
+                                                    shadowReturnUsed, width);
       if (!passes.first) {
         std::string s;
         llvm::raw_string_ostream ss(s);
@@ -6995,22 +7064,77 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
         StructType::get(newf->getContext(),
                         {augmented->getType(), newf->getType()}),
         {augmented, newf});
-    // The passes for several shadows differ from those for one.
-    std::string prefix = "_enzyme_reverse";
-    if (width > 1)
-      prefix += std::to_string(width);
-    std::string globalname = (prefix + "_" + fn->getName() + "'").str();
-    auto GV = fn->getParent()->getNamedValue(globalname);
-
-    if (GV == nullptr) {
-      GV = new GlobalVariable(*fn->getParent(), cdata->getType(), true,
-                              GlobalValue::LinkageTypes::InternalLinkage, cdata,
-                              globalname);
-    }
-    return ConstantExpr::getPointerCast(GV, fn->getType());
+    return makeGlobal(cdata);
   }
   }
   llvm_unreachable("Illegal state: unknown mode for GetOrCreateShadowFunction");
+}
+
+/// Add the parts of a value of type T, which starts at byte At, that are
+/// numbers.
+static void addNumbers(Type *T, uint64_t At, const DataLayout &DL,
+                       SmallVectorImpl<std::pair<uint64_t, uint64_t>> &Parts) {
+  if (auto ST = dyn_cast<StructType>(T)) {
+    auto SL = DL.getStructLayout(ST);
+    for (unsigned i = 0; i < ST->getNumElements(); i++)
+      addNumbers(ST->getElementType(i), At + SL->getElementOffset(i), DL,
+                 Parts);
+  } else if (auto AT = dyn_cast<ArrayType>(T)) {
+    if (AT->getElementType()->isFPOrFPVectorTy())
+      Parts.push_back({At, DL.getTypeAllocSize(AT)});
+    else
+      for (uint64_t i = 0; i < AT->getNumElements(); i++)
+        addNumbers(AT->getElementType(),
+                   At + i * DL.getTypeAllocSize(AT->getElementType()), DL,
+                   Parts);
+  } else if (T->isFPOrFPVectorTy())
+    Parts.push_back({At, DL.getTypeStoreSize(T)});
+}
+
+Value *GradientUtils::getShadowOfByVal(CallBase &orig, unsigned idx,
+                                       Value *primal, Value *shadow,
+                                       IRBuilder<> &B) {
+  Type *T = orig.isByValArgument(idx) ? orig.getParamByValType(idx) : nullptr;
+  Value *arg = orig.getArgOperand(idx);
+  const bool constant = isConstantValue(arg);
+  if (!T || (!constant && !runtimeActivity) || isa<UndefValue>(shadow) ||
+      (!constant && isa<UndefValue>(primal)))
+    return shadow;
+
+  auto &DL = oldFunc->getParent()->getDataLayout();
+  const uint64_t size = DL.getTypeAllocSize(T);
+  SmallVector<std::pair<uint64_t, uint64_t>, 4> numbers;
+  addNumbers(T, 0, DL, numbers);
+  // The declared type of a union is that of one member.
+  auto TT = TR.query(arg);
+  for (uint64_t at = 0; at < size; at++)
+    if (auto FT = TT[{-1, (int)at}].isFloat())
+      numbers.push_back({at, DL.getTypeStoreSize(FT)});
+
+  IRBuilder<> A(inversionAllocs);
+  auto align =
+      std::max(DL.getPrefTypeAlign(T), orig.getParamAlign(idx).valueOrOne());
+  return applyChainRule(
+      shadow->getType()->isArrayTy() ? arg->getType() : shadow->getType(), B,
+      [&](Value *shadow) -> Value * {
+        auto copy = A.CreateAlloca(T, nullptr, "byval.const");
+        copy->setAlignment(align);
+        auto from = constant ? shadow : primal;
+        B.CreateMemCpy(copy, align, from, orig.getParamAlign(idx), size);
+        for (auto [at, length] : numbers) {
+          Value *to = copy;
+          if (at)
+            to = B.CreateConstInBoundsGEP1_64(
+                B.getInt8Ty(),
+                B.CreatePointerCast(copy, getInt8PtrTy(B.getContext())), at);
+          B.CreateMemSet(to, B.getInt8(0), length, commonAlignment(align, at));
+        }
+        Value *res = B.CreatePointerCast(copy, shadow->getType());
+        return constant ? res
+                        : B.CreateSelect(B.CreateICmpEQ(primal, shadow), res,
+                                         shadow);
+      },
+      shadow);
 }
 
 void GradientUtils::getReverseBuilder(IRBuilder<> &Builder2, bool original) {
@@ -9486,6 +9610,11 @@ Value *GradientUtils::lookupM(Value *val, IRBuilder<> &BuilderM,
   }
   assert(inst->getParent()->getParent() == newFunc);
   assert(BuilderM.GetInsertBlock()->getParent() == newFunc);
+  // The shadows of a constant are put together where they are asked for, which
+  // can be in the reverse pass.
+  if (inst->getParent() == BuilderM.GetInsertBlock() &&
+      !isOriginalBlock(*inst->getParent()))
+    return val;
   if (scope == nullptr)
     scope = BuilderM.GetInsertBlock();
   assert(scope->getParent() == newFunc);

@@ -387,6 +387,19 @@ static bool ReplaceOriginalCall(IRBuilder<> &Builder, Value *ret,
     }
   }
 
+  // The C ABI returns a small struct in registers as another type of the same
+  // bytes, such as one vector for two floats.
+  SmallVector<Type *, 2> derivatives;
+  if (auto ST = dyn_cast<StructType>(diffretType))
+    derivatives.append(ST->element_begin(), ST->element_end());
+  else
+    derivatives.push_back(diffretType);
+  if (customReturnIs(DL, retType, derivatives)) {
+    CI->replaceAllUsesWith(reinterpretReturn(Builder, DL, diffret, retType));
+    CI->eraseFromParent();
+    return true;
+  }
+
   auto diffretsize = DL.getTypeSizeInBits(diffretType);
   auto retsize = DL.getTypeSizeInBits(retType);
   EmitFailure("IllegalReturnCast", CI->getDebugLoc(), CI,

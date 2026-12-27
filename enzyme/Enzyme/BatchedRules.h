@@ -32,6 +32,20 @@
 // its input, whose output may overlap an input, or that keeps a derivative
 // where all shadows find it, is an error rather than a wrong derivative.
 //
+// For such a rule a program can register a version that takes all shadows and
+// is called once, with the text "width_<n>" behind the functions:
+//
+//   void* square_augment2(double* x, double* dx1, double* dx2);
+//   void  square_reverse2(double* x, double* dx1, double* dx2, void* tape);
+//   void* __enzyme_register_gradient_square2[] = {
+//       (void*)square, (void*)square_augment2, (void*)square_reverse2,
+//       (void*)"width_2"};
+//
+// The shadows of a parameter come directly after it, and what the rule returns
+// for each shadow has the same order: struct { double x[2], y[2]; } for the
+// gradients of two numbers. takeShadowArrays makes the function that Enzyme
+// calls, which takes the shadows of a parameter as one array.
+//
 //===----------------------------------------------------------------------===//
 
 #ifndef ENZYME_BATCHED_RULES_H
@@ -277,6 +291,68 @@ struct BatchedRuleResult {
 /// \p Width, as a rule written in LLVM IR can.
 bool ruleTakesShadowArrays(const llvm::Function &F, bool Forward,
                            unsigned Width);
+
+/// The function registered for \p F as \p Kind, if any.
+llvm::Function *registeredRule(const llvm::Function &F, llvm::StringRef Kind);
+
+/// The metadata of \p F that names its custom rule for \p Width shadows: \p
+/// Kind itself, or "<Kind>_<Width>" if one is registered for that number of
+/// shadows.
+std::string ruleKind(const llvm::Function &F, llvm::StringRef Kind,
+                     unsigned Width);
+
+/// The attributes of parameter `i` that decide where its argument is passed,
+/// such as `byval` for a struct that the caller copies to the stack. If a call
+/// and the function it calls disagree on them, the function reads its argument
+/// from a place where the call did not put it.
+llvm::SmallVector<llvm::Attribute, 2>
+getPassingAttributes(const llvm::AttributeList &AL, unsigned i);
+
+/// The type that \p F has for parameter \p Idx of \p Rule, the augmented
+/// forward pass or the reverse pass (\p Mode) of its custom rule for \p Width
+/// shadows. It is not a parameter through which the rule returns a struct. \p
+/// ByVal is that of F if F gets the address of a copy of a struct. Null, and
+/// why in \p Error, if this parameter is not one of F, a shadow or the
+/// derivative of the result.
+llvm::Type *ruleParameterType(const llvm::Function &F,
+                              const llvm::Function &Rule, DerivativeMode Mode,
+                              unsigned Width, unsigned Idx,
+                              const llvm::Argument *&ByVal, std::string &Error);
+
+/// Inline the functions that \p Rule, a copy of a custom rule, calls.
+void inlineRuleCalls(llvm::Function &Rule, llvm::TargetLibraryInfo &TLI);
+
+/// The name of the function that was registered as \p Rule, for an error.
+std::string ruleName(const llvm::Function &Rule);
+
+/// The name that the program gives parameter \p Idx of \p F, empty if it is not
+/// known.
+std::string declaredName(const llvm::Function &F, unsigned Idx);
+
+/// How an error calls parameter \p Idx of \p F.
+std::string parameterName(const llvm::Function &F, unsigned Idx);
+
+/// The numbers of shadows for which \p F has a rule of its own of \p Kind.
+llvm::SmallVector<unsigned, 2> ruleWidths(const llvm::Function &F,
+                                          llvm::StringRef Kind);
+
+/// The numbers of shadows, as "2" or "2 and 3", for which alone \p F has a rule
+/// of \p Kind, if it has none for \p Width. Else empty.
+std::string ruleOnlyForWidths(const llvm::Function &F, llvm::StringRef Kind,
+                              unsigned Width);
+
+/// Create a function that calls \p Rule, a custom rule of \p F written in C or
+/// C++ for \p Width shadows, and takes the shadows of each argument as an
+/// array.
+/// \p Mode says which one it is: the augmented forward pass
+/// (ReverseModePrimal), the reverse pass (ReverseModeGradient), or the forward
+/// derivative (ForwardMode, ForwardModeSplit). \p NumberShadows says whether an
+/// augmented forward pass also returns the shadows of a number, as it does
+/// before a forward derivative. Null, and why in \p Error, if the rule does not
+/// have the parameters or the result for that.
+llvm::Function *takeShadowArrays(llvm::Function &F, llvm::Function &Rule,
+                                 DerivativeMode Mode, bool NumberShadows,
+                                 unsigned Width, std::string &Error);
 
 /// The parameters of the derivative of a function for one shadow: for each the
 /// argument of the original function it is, or -1 if it belongs to the shadow.

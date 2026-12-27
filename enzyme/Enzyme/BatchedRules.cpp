@@ -113,8 +113,7 @@ static GVNPass gvnWithoutPRE() {
 }
 using namespace llvm::PatternMatch;
 
-/// The function registered for \p F as \p Kind, if any.
-static Function *registeredRule(const Function &F, StringRef Kind) {
+Function *registeredRule(const Function &F, StringRef Kind) {
   auto MD = dyn_cast_or_null<MDTuple>(F.getMetadata(Kind));
   if (!MD || MD->getNumOperands() != 1)
     return nullptr;
@@ -123,12 +122,272 @@ static Function *registeredRule(const Function &F, StringRef Kind) {
              : nullptr;
 }
 
+std::string ruleKind(const Function &F, StringRef Kind, unsigned Width) {
+  if (Width > 1) {
+    std::string Own = (Kind + "_" + Twine(Width)).str();
+    if (F.getMetadata(Own))
+      return Own;
+  }
+  return Kind.str();
+}
+
+SmallVector<unsigned, 2> ruleWidths(const Function &F, StringRef Kind) {
+  SmallVector<unsigned, 2> Widths;
+  SmallVector<std::pair<unsigned, MDNode *>, 4> MDs;
+  F.getAllMetadata(MDs);
+  SmallVector<StringRef, 32> Names;
+  F.getContext().getMDKindNames(Names);
+  for (auto &MD : MDs) {
+    StringRef Name = Names[MD.first];
+    unsigned Of;
+    if (Name.consume_front(Kind) && Name.consume_front("_") &&
+        !Name.getAsInteger(10, Of))
+      Widths.push_back(Of);
+  }
+  llvm::sort(Widths);
+  return Widths;
+}
+
+std::string ruleOnlyForWidths(const Function &F, StringRef Kind,
+                              unsigned Width) {
+  if (ruleKind(F, Kind, Width) != Kind || registeredRule(F, Kind))
+    return "";
+  auto Widths = ruleWidths(F, Kind);
+  std::string Res;
+  for (unsigned i = 0; i < Widths.size(); i++) {
+    if (i)
+      Res += i + 1 == Widths.size() ? " and " : ", ";
+    Res += std::to_string(Widths[i]);
+  }
+  return Res;
+}
+
+SmallVector<Attribute, 2> getPassingAttributes(const AttributeList &AL,
+                                               unsigned i) {
+  SmallVector<Attribute, 2> attrs;
+  for (auto kind :
+       {Attribute::ByVal, Attribute::ByRef, Attribute::InReg, Attribute::ZExt,
+        Attribute::SExt, Attribute::Nest, Attribute::SwiftSelf,
+        Attribute::SwiftAsync, Attribute::SwiftError})
+    if (AL.hasParamAttr(i, kind))
+      attrs.push_back(AL.getParamAttr(i, kind));
+  if ((AL.hasParamAttr(i, Attribute::ByVal) ||
+       AL.hasParamAttr(i, Attribute::ByRef)) &&
+      AL.hasParamAttr(i, Attribute::Alignment))
+    attrs.push_back(AL.getParamAttr(i, Attribute::Alignment));
+  return attrs;
+}
+
+Type *ruleParameterType(const Function &F, const Function &Rule,
+                        DerivativeMode Mode, unsigned Width, unsigned Idx,
+                        const Argument *&ByVal, std::string &Error) {
+  const bool Reverse = Mode == DerivativeMode::ReverseModeGradient;
+  SmallVector<const Argument *, 8> Of;
+  for (const Argument &Arg : F.args())
+    Of.append(Arg.getType()->isFPOrFPVectorTy() ? 1 : 1 + Width, &Arg);
+  Type *R = F.getReturnType();
+  unsigned Seeds =
+      Reverse && !R->isVoidTy() && !R->isPointerTy() && !R->isIntegerTy()
+          ? Width
+          : 0;
+  unsigned Given = Rule.arg_size() - (Rule.hasStructRetAttr() ? 1 : 0);
+  // The C ABI passes a small struct as several parameters.
+  if (Reverse ? Given < Of.size() + Seeds : Given != Of.size()) {
+    Error = "it has " + std::to_string(Given) + " parameters and needs " +
+            std::to_string(Of.size() + Seeds) +
+            (Reverse ? " before the tape" : "") +
+            ". Take a struct by value, as the function does";
+    return nullptr;
+  }
+  ByVal = nullptr;
+  if (Idx < Of.size()) {
+    if (Of[Idx]->hasByValAttr() && (Idx == 0 || Of[Idx - 1] != Of[Idx]))
+      ByVal = Of[Idx];
+    return Of[Idx]->getType();
+  }
+  if (Idx < Of.size() + Seeds)
+    return R;
+  Error = "parameter " + std::to_string(Idx) +
+          " belongs to the tape, which cannot be taken by reference";
+  return nullptr;
+}
+
+Function *takeShadowArrays(Function &F, Function &Rule, DerivativeMode Mode,
+                           bool NumberShadows, unsigned Width,
+                           std::string &Error) {
+  LLVMContext &Ctx = F.getContext();
+  const DataLayout &DL = F.getParent()->getDataLayout();
+  const bool Forward = Mode == DerivativeMode::ForwardMode ||
+                       Mode == DerivativeMode::ForwardModeSplit;
+  const bool Reverse = Mode == DerivativeMode::ReverseModeGradient;
+  const bool Tape = Reverse || Mode == DerivativeMode::ForwardModeSplit;
+  Type *R = F.getReturnType();
+  if (F.hasStructRetAttr()) {
+    Error = "the function returns a struct in memory, which is not supported";
+    return nullptr;
+  }
+
+  // Through which parameter the rule returns a struct, if any.
+  AttributeList RuleAttrs = Rule.getAttributes();
+  int SRet = -1;
+  SmallVector<unsigned, 8> Given;
+  for (Argument &Arg : Rule.args())
+    if (Arg.hasStructRetAttr())
+      SRet = Arg.getArgNo();
+    else
+      Given.push_back(Arg.getArgNo());
+
+  // What the function made here takes. For each of its parameters the first one
+  // of the rule that it stands for, and whether there are those of all shadows.
+  SmallVector<Type *, 8> Types;
+  SmallVector<AttributeSet, 8> Attrs;
+  SmallVector<std::pair<unsigned, bool>, 8> From;
+  unsigned Next = 0;
+  auto shortOf = [&](unsigned Count) {
+    if (Next + Count <= Given.size())
+      return false;
+    unsigned Expected = 0;
+    for (Argument &Arg : F.args())
+      Expected += Forward || !Arg.getType()->isFPOrFPVectorTy() ? 1 + Width : 1;
+    if (Reverse && R->isFPOrFPVectorTy())
+      Expected += Width;
+    Error = "it has " + std::to_string(Given.size()) +
+            " parameters and needs " + std::to_string(Expected) +
+            (Tape ? " before the tape" : "");
+    return true;
+  };
+  auto take = [&](Type *T, bool PerShadow) {
+    unsigned Count = PerShadow ? Width : 1;
+    if (shortOf(Count))
+      return false;
+    for (unsigned i = 0; i < Count; i++)
+      if (Rule.getArg(Given[Next + i])->getType() != T) {
+        raw_string_ostream(Error)
+            << "its parameter " << Next + i + 1 << " has type "
+            << *Rule.getArg(Given[Next + i])->getType() << " instead of " << *T;
+        return false;
+      }
+    Types.push_back(PerShadow ? ArrayType::get(T, Width) : T);
+    Attrs.push_back(PerShadow ? AttributeSet()
+                              : RuleAttrs.getParamAttrs(Given[Next])
+                                    .removeAttribute(Ctx, Attribute::Returned));
+    From.push_back({Next, PerShadow});
+    Next += Count;
+    return true;
+  };
+  for (Argument &Arg : F.args()) {
+    if (!take(Arg.getType(), /*PerShadow*/ false))
+      return nullptr;
+    if ((Forward || !Arg.getType()->isFPOrFPVectorTy()) &&
+        !take(Arg.getType(), /*PerShadow*/ true))
+      return nullptr;
+  }
+  if (Reverse && R->isFPOrFPVectorTy() && !take(R, /*PerShadow*/ true))
+    return nullptr;
+  // The tape is that of all shadows. The C ABI can pass a struct as several.
+  if (Tape)
+    while (Next < Given.size())
+      if (!take(Rule.getArg(Given[Next])->getType(), /*PerShadow*/ false))
+        return nullptr;
+  if (Next != Given.size()) {
+    shortOf(Given.size() + 1);
+    return nullptr;
+  }
+
+  // What the rule returns, and as what this function returns the same bytes.
+  Type *Returned =
+      SRet >= 0
+          ? RuleAttrs.getParamAttr(SRet, Attribute::StructRet).getValueAsType()
+          : Rule.getReturnType();
+  Type *To = Returned;
+  auto returnedAs = [&](ArrayRef<Type *> Fields) {
+    if (Returned->isVoidTy())
+      return false;
+    auto ST = StructType::get(Ctx, Fields);
+    if (!customReturnIs(DL, Returned, Fields))
+      return false;
+    To = ST;
+    return true;
+  };
+  if (Reverse) {
+    SmallVector<Type *, 4> Fields;
+    for (Argument &Arg : F.args())
+      if (Arg.getType()->isFPOrFPVectorTy())
+        Fields.push_back(ArrayType::get(Arg.getType(), Width));
+    if (!Fields.empty() && !returnedAs(Fields)) {
+      raw_string_ostream(Error)
+          << "it returns " << *Returned << ", which are not the "
+          << std::to_string(Width) << " gradients of each number";
+      return nullptr;
+    }
+  } else if (!R->isVoidTy() &&
+             (Forward || NumberShadows || !R->isFPOrFPVectorTy())) {
+    // The result and its shadows, with the tape in front.
+    Type *Shadows = ArrayType::get(R, Width);
+    if (!returnedAs({R, Shadows}) && !Forward)
+      if (auto ST = dyn_cast<StructType>(Returned))
+        if (ST->getNumElements() > 2)
+          returnedAs({ST->getElementType(0), R, Shadows});
+    if (To == Returned && (R->isPointerTy() || R->isFPOrFPVectorTy())) {
+      raw_string_ostream(Error)
+          << "it returns " << *Returned << ", which are not the result and its "
+          << std::to_string(Width) << " shadows";
+      return nullptr;
+    }
+  }
+
+  Function *NewF = Function::Create(
+      FunctionType::get(To, Types, false), Function::InternalLinkage,
+      "allshadows_" + Rule.getName(), F.getParent());
+  NewF->setAttributes(
+      AttributeList::get(Ctx, AttributeSet(), AttributeSet(), Attrs));
+  IRBuilder<> B(BasicBlock::Create(Ctx, "entry", NewF));
+  SmallVector<Value *, 8> Args(Rule.arg_size());
+  SmallVector<AttributeSet, 8> CallAttrs;
+  for (unsigned i = 0; i < Rule.arg_size(); i++)
+    CallAttrs.push_back(RuleAttrs.getParamAttrs(i));
+  AllocaInst *Memory = nullptr;
+  if (SRet >= 0) {
+    Memory = B.CreateAlloca(Returned);
+    if (auto Alignment = RuleAttrs.getParamAlignment(SRet))
+      Memory->setAlignment(std::max(Memory->getAlign(), *Alignment));
+    Args[SRet] = B.CreatePointerBitCastOrAddrSpaceCast(
+        Memory, Rule.getArg(SRet)->getType());
+  }
+  for (Argument &Arg : NewF->args()) {
+    auto [First, PerShadow] = From[Arg.getArgNo()];
+    Arg.setName(declaredName(Rule, Given[First]));
+    for (unsigned W = 0, e = PerShadow ? Width : 1; W < e; W++)
+      Args[Given[First + W]] =
+          PerShadow ? B.CreateExtractValue(&Arg, {W}) : (Value *)&Arg;
+  }
+  CallInst *Call = B.CreateCall(&Rule, Args);
+  Call->setCallingConv(Rule.getCallingConv());
+  Call->setAttributes(AttributeList::get(Ctx, AttributeSet(),
+                                         RuleAttrs.getRetAttrs(), CallAttrs));
+  if (Memory)
+    B.CreateRet(B.CreateLoad(
+        To, B.CreatePointerCast(
+                Memory, getPointerType(
+                            To, Memory->getType()->getPointerAddressSpace()))));
+  else if (To->isVoidTy())
+    B.CreateRetVoid();
+  else if (To != Returned)
+    B.CreateRet(reinterpretReturn(B, DL, Call, To));
+  else
+    B.CreateRet(Call);
+  return NewF;
+}
+
 bool ruleTakesShadowArrays(const Function &F, bool Forward, unsigned Width) {
   SmallVector<StringRef, 3> Kinds;
   if (Forward)
     Kinds = {"enzyme_derivative"};
   else
     Kinds = {"enzyme_augment", "enzyme_gradient", "enzyme_splitderivative"};
+  for (auto Kind : Kinds)
+    if (ruleKind(F, Kind, Width) != Kind)
+      return true;
   for (auto Kind : Kinds) {
     Function *Rule = registeredRule(F, Kind);
     if (!Rule)
@@ -328,11 +587,11 @@ static bool isRestrict(const Function *F, unsigned Idx) {
   }
 }
 
-/// The name of the function that was registered, for an error.
-static std::string ruleName(const Function &Rule) {
+std::string ruleName(const Function &Rule) {
   // Skip the wrappers that Enzyme made to adapt its ABI.
   const Function *F = &Rule;
-  while (startsWith(F->getName(), "fix"))
+  while (startsWith(F->getName(), "fix") ||
+         startsWith(F->getName(), "allshadows_"))
     if (const CallBase *Call = forwardedCall(*F))
       F = Call->getCalledFunction();
     else
@@ -597,14 +856,7 @@ static void branchToAddresses(Function &F, FunctionAnalysisManager &FAM) {
     FAM.invalidate(F, PreservedAnalyses::none());
 }
 
-/// Return a copy of \p Rule with the functions it calls inlined, simplified so
-/// that a rule that compares a shadow with the original pointer, to see whether
-/// the argument is constant, has only the case that applies.
-static Function *flattenRule(Function &Rule, FunctionAnalysisManager &FAM) {
-  ValueToValueMapTy VMap;
-  Function *Flat = CloneFunction(&Rule, VMap);
-  auto &TLI = FAM.getResult<TargetLibraryAnalysis>(Rule);
-
+void inlineRuleCalls(Function &Rule, TargetLibraryInfo &TLI) {
   // A function with a custom rule is weak until Enzyme has run, so that nothing
   // is inlined in it. Its rule often calls it.
   auto isReplaceable = [](const Function &G) {
@@ -644,7 +896,7 @@ static Function *flattenRule(Function &Rule, FunctionAnalysisManager &FAM) {
   while (Changed && Budget) {
     Changed = false;
     SmallVector<WeakTrackingVH, 8> Calls;
-    for (Instruction &I : instructions(*Flat))
+    for (Instruction &I : instructions(Rule))
       if (auto CB = dyn_cast<CallBase>(&I)) {
         Function *G = CB->getCalledFunction();
         if (G && !G->isDeclaration() && !isReplaceable(*G) &&
@@ -664,6 +916,17 @@ static Function *flattenRule(Function &Rule, FunctionAnalysisManager &FAM) {
         Failed.insert(CB);
     }
   }
+}
+
+/// Return a copy of \p Rule with the functions it calls inlined, simplified so
+/// that a rule that compares a shadow with the original pointer, to see whether
+/// the argument is constant, has only the case that applies.
+static Function *flattenRule(Function &Rule, FunctionAnalysisManager &FAM) {
+  ValueToValueMapTy VMap;
+  Function *Flat = CloneFunction(&Rule, VMap);
+  auto &TLI = FAM.getResult<TargetLibraryAnalysis>(Rule);
+
+  inlineRuleCalls(*Flat, TLI);
 
   auto run = [&](auto &&Pass) {
     auto PA = Pass.run(*Flat, FAM);
@@ -5697,8 +5960,7 @@ BatchedRule analyzeBatchedRule(EnzymeLogic &Logic, Function &F, Function &Rule,
   return Result;
 }
 
-/// How the program calls parameter \p Idx of \p F.
-static std::string parameterName(const Function &F, unsigned Idx) {
+std::string declaredName(const Function &F, unsigned Idx) {
   std::string Name = F.getArg(Idx)->getName().str();
   // Release builds of clang drop the names. Take them from the debug info,
   // whose numbers match unless the ABI split or added a parameter.
@@ -5710,6 +5972,11 @@ static std::string parameterName(const Function &F, unsigned Idx) {
             if (auto Var = dyn_cast<DILocalVariable>(Node))
               if (Var->getArg() == Idx + 1)
                 Name = Var->getName().str();
+  return Name;
+}
+
+std::string parameterName(const Function &F, unsigned Idx) {
+  std::string Name = declaredName(F, Idx);
   std::string Res = "parameter " + std::to_string(Idx + 1);
   if (!Name.empty())
     Res += " (" + Name + ")";
@@ -5848,8 +6115,9 @@ void EnzymeLogic::checkBatchedRule(RequestContext context, Function *todiff,
     SS << "\n  If the parameters never overlap, declare them __restrict.";
   if (InPlace)
     SS << "\n  A rule that overwrites its input works for one shadow at a "
-          "time only. One that reads back its own result can compute it in a "
-          "local variable instead.";
+          "time only. Register a version that takes all shadows at once with "
+          "the text \"width_<n>\" behind its functions. One that reads back "
+          "its own result can compute it in a local variable instead.";
   if (Keeps)
     SS << "\n  What a pass keeps for later belongs in the tape or in a shadow, "
           "which each shadow has its own of.";

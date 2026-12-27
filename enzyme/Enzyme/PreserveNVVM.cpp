@@ -32,6 +32,7 @@
 
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
+#include "llvm/Demangle/Demangle.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
@@ -50,6 +51,7 @@
 
 #include <map>
 
+#include "BatchedRules.h"
 #include "CApi.h"
 #include "EnzymeCallMarkers.h"
 #include "PreserveNVVM.h"
@@ -416,6 +418,49 @@ bool isTargetNVPTX(llvm::Module &M) {
 #endif
 }
 
+/// The text that an entry of a registration points to, or none.
+static StringRef getRegisteredText(Value *V) {
+  while (auto CE = dyn_cast<ConstantExpr>(V))
+    V = CE->getOperand(0);
+  if (auto CA = dyn_cast<ConstantAggregate>(V))
+    V = CA->getOperand(0);
+  while (auto CE = dyn_cast<ConstantExpr>(V))
+    V = CE->getOperand(0);
+  if (auto GV = dyn_cast<GlobalVariable>(V))
+    if (GV->isConstant() && GV->hasInitializer())
+      if (auto CA = dyn_cast<ConstantDataArray>(GV->getInitializer()))
+        if (CA->getType()->getElementType()->isIntegerTy(8) && CA->isCString())
+          return CA->getAsCString();
+  return "";
+}
+
+/// Record \p Rule as the custom rule of \p F of \p Kind, a metadata name.
+static void registerRule(Function &F, Function &Rule, StringRef Kind,
+                         DerivativeMode Mode, bool NumberShadows,
+                         unsigned Width, bool PreserveCustomRuleLinkage) {
+  LLVMContext &Ctx = F.getContext();
+  Function *Used = &Rule;
+  std::string Name = Kind.str();
+  if (Width > 1) {
+    std::string Error;
+    Used = takeShadowArrays(F, Rule, Mode, NumberShadows, Width, Error);
+    if (!Used) {
+      Ctx.emitError("Cannot use " + demangle(Rule.getName().str()) +
+                    " as a custom rule of " + demangle(F.getName().str()) +
+                    " for " + Twine(Width) + " shadows at once (\"width_" +
+                    Twine(Width) + "\"): " + Error);
+      return;
+    }
+    // This says that there is a rule, also where none is for one shadow.
+    if (!F.getMetadata(Kind))
+      F.setMetadata(Kind, MDTuple::get(Ctx, {nullptr}));
+    Name += "_" + std::to_string(Width);
+  }
+  if (PreserveCustomRuleLinkage)
+    preserveLinkage(true, *Used, false);
+  F.setMetadata(Name, MDTuple::get(Ctx, {ValueAsMetadata::get(Used)}));
+}
+
 template <const char *handlername, DerivativeMode Mode, int numargs>
 static void
 handleCustomDerivative(llvm::Module &M, llvm::GlobalVariable &g,
@@ -462,54 +507,39 @@ handleCustomDerivative(llvm::Module &M, llvm::GlobalVariable &g,
         KeepRegistration = Begin && Fs[0]->isDeclaration();
 
         SmallSet<size_t, 1> byref;
+        // For how many shadows at once the rule is written.
+        unsigned width = 1;
+
+        assert(Mode != DerivativeMode::ReverseModeGradient || numargs >= 3);
+        for (size_t i = numargs; i < CA->getNumOperands(); i++) {
+          StringRef str = getRegisteredText(CA->getOperand(i));
+          StringRef number = str;
+          if (number.consume_front("width_") &&
+              !number.getAsInteger(10, width) && width > 0)
+            continue;
+          size_t argnum = 0;
+          number = str;
+          const bool isByRef = number.consume_front("byref_") &&
+                               !number.getAsInteger(10, argnum);
+          if (Mode == DerivativeMode::ReverseModeGradient) {
+            if (isByRef) {
+              byref.insert(argnum);
+              continue;
+            }
+          } else if (str.empty() || isByRef)
+            continue; // The other two never read what follows the functions.
+          llvm::errs() << M << "\n";
+          llvm::errs() << "Use of " << handlername
+                       << " possible post args include "
+                       << (Mode == DerivativeMode::ReverseModeGradient
+                               ? "'byref_<parameter>' and "
+                               : "")
+                       << "'width_<shadows>'"
+                       << "\n";
+          llvm_unreachable(handlername);
+        }
 
         if constexpr (Mode == DerivativeMode::ReverseModeGradient) {
-          assert(numargs >= 3);
-          for (size_t i = numargs; i < CA->getNumOperands(); i++) {
-            Value *V = CA->getOperand(i);
-            while (auto CE = dyn_cast<ConstantExpr>(V)) {
-              V = CE->getOperand(0);
-            }
-            if (auto CA = dyn_cast<ConstantAggregate>(V))
-              V = CA->getOperand(0);
-            while (auto CE = dyn_cast<ConstantExpr>(V)) {
-              V = CE->getOperand(0);
-            }
-            if (auto GV = dyn_cast<GlobalVariable>(V)) {
-              if (GV->isConstant())
-                if (auto C = GV->getInitializer())
-                  if (auto CA = dyn_cast<ConstantDataArray>(C))
-                    if (CA->getType()->getElementType()->isIntegerTy(8) &&
-                        CA->isCString()) {
-
-                      auto str = CA->getAsCString();
-                      bool legal = startsWith(str, "byref_");
-                      size_t argnum = 0;
-                      if (legal) {
-                        for (size_t i = str.size() - 1, len = strlen("byref_");
-                             i >= len; i--) {
-                          char c = str[i];
-                          if (c < '0' || c > '9') {
-                            legal = false;
-                            break;
-                          }
-                          argnum *= 10;
-                          argnum += c - '0';
-                        }
-                      }
-                      if (legal) {
-                        byref.insert(argnum);
-                        continue;
-                      }
-                    }
-            }
-            llvm::errs() << M << "\n";
-            llvm::errs() << "Use of " << handlername
-                         << " possible post args include 'byref_ret'"
-                         << "\n";
-            llvm_unreachable(handlername);
-          }
-
           if (byref.size())
             for (size_t fn = 1; fn <= 2; fn++) {
               Function *F = Fs[fn];
@@ -525,6 +555,8 @@ handleCustomDerivative(llvm::Module &M, llvm::GlobalVariable &g,
                 continue;
 
               SmallVector<Type *, 3> args;
+              // The structs of which F gets the address of a copy.
+              std::map<size_t, const Argument *> byval;
               Type *sretTy = nullptr;
               size_t realidx = 0;
               size_t i = 0;
@@ -533,12 +565,38 @@ handleCustomDerivative(llvm::Module &M, llvm::GlobalVariable &g,
                   if (!byref.count(realidx))
                     args.push_back(arg.getType());
                   else {
-                    // TODO in opaque pointers
                     Type *subTy = nullptr;
 #if LLVM_VERSION_MAJOR < 17
-                    subTy = arg.getType()->getPointerElementType();
+                    if (auto PT = dyn_cast<PointerType>(arg.getType()))
+                      if (!PT->isOpaque())
+                        subTy = arg.getType()->getPointerElementType();
 #endif
-                    assert(subTy);
+                    if (!subTy) {
+                      std::string error;
+                      const Argument *copied = nullptr;
+                      if (!arg.getType()->isPointerTy())
+                        error = "parameter " + std::to_string(realidx) +
+                                " is not a pointer";
+                      else
+                        subTy = ruleParameterType(
+                            *Fs[0], *F,
+                            fn == 1 ? DerivativeMode::ReverseModePrimal
+                                    : DerivativeMode::ReverseModeGradient,
+                            width, realidx, copied, error);
+                      if (!subTy) {
+                        M.getContext().emitError(
+                            "Cannot use " + demangle(F->getName().str()) +
+                            " as a custom rule of " +
+                            demangle(Fs[0]->getName().str()) +
+                            " that takes parameter " + Twine(realidx) +
+                            " by reference (\"byref_" + Twine(realidx) +
+                            "\"): " + error);
+                        globalsToErase.push_back(&g);
+                        return;
+                      }
+                      if (copied)
+                        byval[realidx] = copied;
+                    }
                     args.push_back(subTy);
                   }
                   realidx++;
@@ -577,7 +635,13 @@ handleCustomDerivative(llvm::Module &M, llvm::GlobalVariable &g,
               for (size_t i = 0; i < F->arg_size(); i++) {
                 if (!F->hasParamAttribute(i, Attribute::StructRet)) {
                   arg->setName("arg" + Twine(realidx));
-                  if (!byref.count(realidx))
+                  auto copied = byval.find(realidx);
+                  if (copied != byval.end())
+                    for (auto attr :
+                         getPassingAttributes(Fs[0]->getAttributes(),
+                                              copied->second->getArgNo()))
+                      NewF->addParamAttr(realidx, attr);
+                  if (!byref.count(realidx) || copied != byval.end())
                     argVs.push_back(arg);
                   else {
                     auto A = bb.CreateAlloca(arg->getType());
@@ -592,6 +656,18 @@ handleCustomDerivative(llvm::Module &M, llvm::GlobalVariable &g,
               }
               auto cal = bb.CreateCall(F, argVs);
               cal->setCallingConv(F->getCallingConv());
+              realidx = 0;
+              for (size_t i = 0; i < F->arg_size(); i++) {
+                if (F->hasParamAttribute(i, Attribute::StructRet))
+                  continue;
+                if (!byref.count(realidx))
+                  for (auto attr :
+                       getPassingAttributes(F->getAttributes(), i)) {
+                    cal->addParamAttr(i, attr);
+                    NewF->addParamAttr(realidx, attr);
+                  }
+                realidx++;
+              }
 
               if (sretTy) {
                 Value *res = bb.CreateLoad(sretTy, AI);
@@ -604,40 +680,28 @@ handleCustomDerivative(llvm::Module &M, llvm::GlobalVariable &g,
               Fs[fn] = NewF;
             }
 
-          if (PreserveCustomRuleLinkage)
-            preserveLinkage(true, *Fs[1], false);
-          Fs[0]->setMetadata(
-              "enzyme_augment",
-              llvm::MDTuple::get(Fs[0]->getContext(),
-                                 {llvm::ValueAsMetadata::get(Fs[1])}));
-          if (PreserveCustomRuleLinkage)
-            preserveLinkage(true, *Fs[2], false);
-          Fs[0]->setMetadata(
-              "enzyme_gradient",
-              llvm::MDTuple::get(Fs[0]->getContext(),
-                                 {llvm::ValueAsMetadata::get(Fs[2])}));
+          registerRule(*Fs[0], *Fs[1], "enzyme_augment",
+                       DerivativeMode::ReverseModePrimal,
+                       /*NumberShadows*/ false, width,
+                       PreserveCustomRuleLinkage);
+          registerRule(*Fs[0], *Fs[2], "enzyme_gradient",
+                       DerivativeMode::ReverseModeGradient,
+                       /*NumberShadows*/ false, width,
+                       PreserveCustomRuleLinkage);
         } else if constexpr (Mode == DerivativeMode::ForwardMode) {
           assert(numargs == 2);
-          if (PreserveCustomRuleLinkage)
-            preserveLinkage(true, *Fs[1], false);
-          Fs[0]->setMetadata(
-              "enzyme_derivative",
-              llvm::MDTuple::get(Fs[0]->getContext(),
-                                 {llvm::ValueAsMetadata::get(Fs[1])}));
+          registerRule(*Fs[0], *Fs[1], "enzyme_derivative", Mode,
+                       /*NumberShadows*/ true, width,
+                       PreserveCustomRuleLinkage);
         } else if constexpr (Mode == DerivativeMode::ForwardModeSplit) {
           assert(numargs == 3);
-          if (PreserveCustomRuleLinkage)
-            preserveLinkage(true, *Fs[1], false);
-          Fs[0]->setMetadata(
-              "enzyme_augment",
-              llvm::MDTuple::get(Fs[0]->getContext(),
-                                 {llvm::ValueAsMetadata::get(Fs[1])}));
-          if (PreserveCustomRuleLinkage)
-            preserveLinkage(true, *Fs[2], false);
-          Fs[0]->setMetadata(
-              "enzyme_splitderivative",
-              llvm::MDTuple::get(Fs[0]->getContext(),
-                                 {llvm::ValueAsMetadata::get(Fs[2])}));
+          registerRule(*Fs[0], *Fs[1], "enzyme_augment",
+                       DerivativeMode::ReverseModePrimal,
+                       /*NumberShadows*/ true, width,
+                       PreserveCustomRuleLinkage);
+          registerRule(*Fs[0], *Fs[2], "enzyme_splitderivative", Mode,
+                       /*NumberShadows*/ true, width,
+                       PreserveCustomRuleLinkage);
         } else
           assert("Unknown mode");
       }

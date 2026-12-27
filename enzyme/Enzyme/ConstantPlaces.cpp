@@ -50,6 +50,7 @@
 
 #include "ConstantPlaces.h"
 
+#include "BatchedRules.h"
 #include "LibraryFuncs.h"
 
 #include "llvm/ADT/DenseMap.h"
@@ -850,6 +851,9 @@ private:
     // arguments too.
     if (F.getMetadata("enzyme_derivative") ||
         F.getMetadata("enzyme_splitderivative"))
+      return false;
+    // Nor is a version for several shadows followed.
+    if (!ruleWidths(F, "enzyme_augment").empty())
       return false;
     Function *Augment = ruleFunction(F, "enzyme_augment");
     Function *Gradient = ruleFunction(F, "enzyme_gradient");

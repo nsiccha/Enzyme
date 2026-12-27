@@ -938,6 +938,22 @@ public:
   /// The same for reverse mode.
   static DIFFE_TYPE getReversePointerReturnType(llvm::Type *RT);
 
+  /// The name of the global that holds the derivative of fn, where fn is used
+  /// as a pointer.
+  static std::string getShadowFunctionName(const llvm::Function &fn,
+                                           DerivativeMode mode, unsigned width,
+                                           bool runtimeActivity);
+
+  /// The shadow to pass for argument idx of a call, given its primal and its
+  /// shadow in the block of B. If the argument is a struct passed by value, the
+  /// called function gets a copy, whose address differs from the shadow even if
+  /// the struct is constant. The shadow is then the constant struct itself,
+  /// which must not change. Pass another copy, in which the numbers are zero
+  /// and the pointers are their own shadows.
+  llvm::Value *getShadowOfByVal(llvm::CallBase &orig, unsigned idx,
+                                llvm::Value *primal, llvm::Value *shadow,
+                                llvm::IRBuilder<> &B);
+
   static llvm::Constant *GetOrCreateShadowFunction(
       RequestContext context, EnzymeLogic &Logic, llvm::TargetLibraryInfo &TLI,
       TypeAnalysis &TA, llvm::Function *F, DerivativeMode mode,

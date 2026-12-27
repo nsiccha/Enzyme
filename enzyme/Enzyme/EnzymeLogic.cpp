@@ -4170,10 +4170,25 @@ static bool customReverseReturnFits(const DataLayout &DL, Type *Found,
   return true;
 }
 
-/// Store \p V, which a custom rule returned, and read the same bytes as a
-/// \p To, which is how the C ABI built it from the struct in the source.
-static Value *reinterpretReturn(IRBuilder<> &B, const DataLayout &DL, Value *V,
-                                Type *To) {
+bool customReturnIs(const DataLayout &DL, Type *Found,
+                    ArrayRef<Type *> Expected) {
+  if (!customReverseReturnFits(DL, Found, Expected))
+    return false;
+  uint64_t Size =
+      DL.getTypeAllocSize(StructType::get(Found->getContext(), Expected));
+  SmallVector<std::pair<uint64_t, Type *>, 4> Leaves;
+  appendScalarLeaves(DL, Found, 0, Leaves);
+  // An integer that holds the last fields can be longer than they are.
+  return all_of(Leaves, [&](const auto &Leaf) {
+    return Leaf.first + (Leaf.second->isIntegerTy()
+                             ? 1
+                             : (uint64_t)DL.getTypeStoreSize(Leaf.second)) <=
+           Size;
+  });
+}
+
+Value *reinterpretReturn(IRBuilder<> &B, const DataLayout &DL, Value *V,
+                         Type *To) {
   Type *From = V->getType();
   auto AI = B.CreateAlloca((uint64_t)DL.getTypeAllocSize(From) >=
                                    (uint64_t)DL.getTypeAllocSize(To)
@@ -5622,27 +5637,63 @@ static void coalesceTapeSlots(const GradientUtils *gutils,
       pair.second = slotOf[pair.second];
 }
 
-// The attributes of parameter `i` that decide where its argument is passed,
-// such as `byval` for a struct that the caller copies to the stack. If a call
-// and the function it calls disagree on them, the function reads its argument
-// from a place where the call did not put it.
-static SmallVector<Attribute, 2> getPassingAttributes(const AttributeList &AL,
-                                                      unsigned i) {
-  SmallVector<Attribute, 2> attrs;
-  for (auto kind :
-       {Attribute::ByVal, Attribute::ByRef, Attribute::InReg, Attribute::ZExt,
-        Attribute::SExt, Attribute::Nest, Attribute::SwiftSelf,
-        Attribute::SwiftAsync, Attribute::SwiftError})
-    if (AL.hasParamAttr(i, kind))
-      attrs.push_back(AL.getParamAttr(i, kind));
-  if ((AL.hasParamAttr(i, Attribute::ByVal) ||
-       AL.hasParamAttr(i, Attribute::ByRef)) &&
-      AL.hasParamAttr(i, Attribute::Alignment))
-    attrs.push_back(AL.getParamAttr(i, Attribute::Alignment));
-  return attrs;
+// Call a pass of a custom rule, or a wrapper of one, from a wrapper.
+/// The shadows of a constant argument \p V for a rule that takes those of all
+/// \p Width shadows at once.
+static Value *shadowsOfConstant(IRBuilder<> &B, Value *V, unsigned Width) {
+  if (Width == 1)
+    return V;
+  Value *Res = UndefValue::get(ArrayType::get(V->getType(), Width));
+  for (unsigned W = 0; W < Width; W++)
+    Res = B.CreateInsertValue(Res, V, {W});
+  return Res;
 }
 
-// Call a pass of a custom rule, or a wrapper of one, from a wrapper.
+/// What a custom rule for forward mode gets as the shadow of a constant
+/// argument.
+enum class ConstantShadow {
+  /// Zero, as the argument is a floating-point number.
+  Zero,
+  /// The argument itself, as it is an integer or null.
+  Itself,
+  /// There is none for memory. The rule cannot be used.
+  None
+};
+
+/// The same for an argument of type \p T, given what type analysis found.
+static ConstantShadow forwardShadowOfConstant(Type *T, ConcreteType TT) {
+  if (T->isFPOrFPVectorTy() || TT.isFloat())
+    return ConstantShadow::Zero;
+  // A literal 0 or null can be anything. An integer that the function does not
+  // use has no known type.
+  if (TT == BaseType::Integer || TT == BaseType::Anything ||
+      (T->isIntOrIntVectorTy() && TT != BaseType::Pointer))
+    return ConstantShadow::Itself;
+  return ConstantShadow::None;
+}
+
+/// Report an error if \p F has custom rules of \p Kind, but none for \p Width
+/// shadows, or one that does not belong to its augmented forward pass.
+static bool reportRuleForOtherWidths(RequestContext context, Function *F,
+                                     StringRef Kind, unsigned Width) {
+  std::string S = "No custom rule of " + demangle(F->getName().str()) +
+                  " for " + std::to_string(Width) +
+                  (Width == 1 ? " shadow" : " shadows");
+  std::string Others = ruleOnlyForWidths(*F, Kind, Width);
+  if (!Others.empty())
+    S += ": it is registered only for " + Others +
+         " shadows at once (\"width_<n>\")";
+  else if (Kind != "enzyme_derivative" && ruleKind(*F, Kind, Width) == Kind &&
+           ruleKind(*F, "enzyme_augment", Width) != "enzyme_augment")
+    S += " at once (\"width_" + std::to_string(Width) +
+         "\"): only its augmented forward pass is registered";
+  else
+    return false;
+  if (!EmitNoDerivativeError(S, F, context))
+    EmitFailure("NoDerivative", F->getSubprogram(), F, S);
+  return true;
+}
+
 static CallInst *createCustomRuleCall(IRBuilder<> &B, Function *F,
                                       ArrayRef<Value *> args) {
   auto cal = B.CreateCall(F, args);
@@ -5687,6 +5738,276 @@ static void takeArgumentsLike(Function *NewF, Function *todiff,
               ? 2
               : 1;
   }
+}
+
+/// The metadata with which \p F names the function for \p pass of its custom
+/// rule for \p width shadows.
+static std::string ruleKind(const Function &F, RulePass pass, unsigned width) {
+  return ruleKind(F,
+                  pass == RulePass::Augmented ? "enzyme_augment"
+                  : pass == RulePass::Reverse ? "enzyme_gradient"
+                                              : "enzyme_derivative",
+                  width);
+}
+
+const SmallVector<ConstantShadowUse, 4> &
+EnzymeLogic::getConstantShadowUses(Function *todiff, RulePass pass,
+                                   ArrayRef<bool> constant, unsigned width) {
+  auto rule = registeredRule(*todiff, ruleKind(*todiff, pass, width));
+  auto &uses = ConstantShadowUses[{
+      rule, pass, std::vector<bool>(constant.begin(), constant.end())}];
+  if (rule && uses.empty())
+    uses = findConstantShadowUses(
+        *todiff, *rule, constant,
+        ruleTakesShadowArrays(*todiff, pass == RulePass::Forward, width) ? width
+                                                                         : 1,
+        pass, PPC.FAM);
+  return uses;
+}
+
+/// Say what the function for \p pass of the custom rule of \p todiff does with
+/// the shadow of argument \p idx, which is constant, and how to change that.
+static std::string describeConstantShadow(const Function &todiff,
+                                          const Function &rule, RulePass pass,
+                                          unsigned idx,
+                                          const ConstantShadowUse &use) {
+  // Its place among the parameters of the rule. That of the argument is the one
+  // before.
+  unsigned place = 0;
+  for (unsigned i = 0; i <= idx; i++)
+    place += todiff.getArg(i)->getType()->isFPOrFPVectorTy() &&
+                     pass != RulePass::Forward
+                 ? 1
+                 : 2;
+  place--;
+  std::string arg = declaredName(todiff, idx), shadow, primal;
+  // The names in a wrapper that Enzyme made are not those of the program.
+  if (!startsWith(rule.getName(), "fix")) {
+    primal = declaredName(rule, place - 1);
+    shadow = declaredName(rule, place);
+  }
+  std::string text;
+  raw_string_ostream ss(text);
+  ss << "Constant memory has no derivative, so the "
+     << (pass == RulePass::Augmented ? "augmented forward pass "
+         : pass == RulePass::Reverse ? "reverse pass "
+                                     : "forward mode derivative ")
+     << ruleName(rule) << " gets the address of "
+     << (arg.empty() ? "the argument" : arg) << " itself as "
+     << (shadow.empty() ? "parameter " + std::to_string(place + 1) : shadow)
+     << ". ";
+  bool compares = false;
+  switch (use.Kind) {
+  case ConstantShadowUse::Writes:
+    ss << "It writes there without a check, which would change the constant "
+          "memory";
+    break;
+  case ConstantShadowUse::Reads:
+    ss << "It reads from there without a check, which would take the constant "
+          "values for derivatives";
+    break;
+  default:
+    compares = true;
+    ss << "Enzyme cannot see whether it uses that as a derivative";
+    if (use.Callee == ruleName(rule))
+      ss << ", because it is defined elsewhere";
+    else if (!use.Callee.empty())
+      ss << ", because it passes the address to " << use.Callee;
+    break;
+  }
+  if (!use.Where.empty())
+    ss << " (" << use.Where << ")";
+  ss << ". " << (compares ? "It has to" : "Let it") << " compare the two "
+     << "addresses first";
+  if (!shadow.empty() && !primal.empty())
+    ss << ": if (" << shadow << " != " << primal << ")";
+  return ss.str();
+}
+
+void EnzymeLogic::checkConstantShadows(RequestContext context, Function *todiff,
+                                       RulePass pass,
+                                       ArrayRef<DIFFE_TYPE> constant_args,
+                                       unsigned width) {
+  auto rule = registeredRule(*todiff, ruleKind(*todiff, pass, width));
+  if (!rule)
+    return;
+  // The derivative can also be used without a call of the function, for example
+  // that of the function given to __enzyme_autodiff.
+  auto call = dyn_cast_or_null<CallBase>(context.req);
+  if (call && (getFunctionFromCall(call) != todiff ||
+               call->arg_size() != todiff->arg_size()))
+    call = nullptr;
+  SmallVector<bool, 4> constant(todiff->arg_size(), false);
+  for (auto &arg : todiff->args()) {
+    unsigned i = arg.getArgNo();
+    if (constant_args[i] != DIFFE_TYPE::CONSTANT ||
+        !arg.getType()->isPointerTy())
+      continue;
+    // There is nothing at a null pointer.
+    constant[i] = !call || !(isa<ConstantPointerNull, UndefValue>(
+                               call->getArgOperand(i)->stripPointerCasts()));
+  }
+  if (none_of(constant, [](bool is) { return is; }))
+    return;
+  auto &uses = getConstantShadowUses(todiff, pass, constant, width);
+  for (unsigned i = 0; i < uses.size(); i++) {
+    auto &use = uses[i];
+    if (use.Kind == ConstantShadowUse::None ||
+        !ReportedConstantShadows.insert({context.req, rule, i}).second)
+      continue;
+    const bool error = use.Kind != ConstantShadowUse::Unknown;
+    std::string text =
+        (error ? "Cannot use the custom rule of " : "The custom rule of ") +
+        demangle(todiff->getName().str()) +
+        (error ? " where " : " is used where ") + parameterName(*todiff, i) +
+        " points to constant memory. " +
+        describeConstantShadow(*todiff, *rule, pass, i, use);
+    if (!error) {
+      if (call)
+        EmitWarningAlways("ConstantShadow", *call, text);
+      else
+        EmitWarningAlways("ConstantShadow", *todiff, text);
+    } else if (!EmitNoDerivativeError(text, todiff, context))
+      EmitFailure("NoDerivative", todiff->getSubprogram(), todiff, text);
+  }
+}
+
+/// Whether \p arg, a pointer that \p shadow belongs to, is constant in this
+/// call of a derivative: then the shadow is the argument itself. There is
+/// nothing at a null pointer.
+static Value *isConstantHere(IRBuilder<> &B, Value *arg, Value *shadow,
+                             unsigned width) {
+  if (width > 1)
+    shadow = B.CreateExtractValue(shadow, {0});
+  return B.CreateAnd(B.CreateICmpEQ(arg, shadow), B.CreateIsNotNull(arg));
+}
+
+/// The places, among the parameters of a derivative of \p todiff, of the
+/// pointers that can turn out to be constant when it runs. The shadow of each
+/// follows it. A function gets a copy of a struct passed by value, so that its
+/// address says nothing.
+static SmallVector<std::pair<unsigned, unsigned>, 4>
+maybeConstantPointers(Function &todiff, ArrayRef<DIFFE_TYPE> constant_args) {
+  SmallVector<std::pair<unsigned, unsigned>, 4> places;
+  unsigned at = 0;
+  for (auto &arg : todiff.args()) {
+    auto type = constant_args[arg.getArgNo()];
+    bool shadowed =
+        type == DIFFE_TYPE::DUP_ARG || type == DIFFE_TYPE::DUP_NONEED;
+    if (shadowed && arg.getType()->isPointerTy() && !arg.hasByValAttr())
+      places.push_back({arg.getArgNo(), at});
+    at += shadowed ? 2 : 1;
+  }
+  return places;
+}
+
+Function *EnzymeLogic::selectByActivity(Function *todiff, Function *active,
+                                        Function *checked,
+                                        ArrayRef<DIFFE_TYPE> constant_args,
+                                        unsigned width) {
+  if (active == checked)
+    return active;
+  assert(active->getFunctionType() == checked->getFunctionType());
+  auto places = maybeConstantPointers(*todiff, constant_args);
+  if (places.empty())
+    return active;
+  auto &C = todiff->getContext();
+  Function *F = Function::Create(
+      active->getFunctionType(), Function::LinkageTypes::InternalLinkage,
+      "select_" + active->getName(), todiff->getParent());
+  takeArgumentsLike(F, active);
+  IRBuilder<> B(BasicBlock::Create(C, "entry", F));
+  Value *constant = nullptr;
+  for (auto &place : places) {
+    Value *is = isConstantHere(B, F->getArg(place.second),
+                               F->getArg(place.second + 1), width);
+    constant = constant ? B.CreateOr(constant, is) : is;
+  }
+  BasicBlock *blocks[] = {BasicBlock::Create(C, "constant", F),
+                          BasicBlock::Create(C, "active", F)};
+  B.CreateCondBr(constant, blocks[0], blocks[1]);
+  SmallVector<Value *, 4> args;
+  for (auto &a : F->args())
+    args.push_back(&a);
+  for (auto [block, to] : {std::make_pair(blocks[0], checked),
+                           std::make_pair(blocks[1], active)}) {
+    B.SetInsertPoint(block);
+    auto cal = createCustomRuleCall(B, to, args);
+    if (F->getReturnType()->isVoidTy())
+      B.CreateRetVoid();
+    else
+      B.CreateRet(cal);
+  }
+  return F;
+}
+
+Function *EnzymeLogic::checkRuleAtRunTime(Function *todiff, Function *first,
+                                          bool forward,
+                                          ArrayRef<DIFFE_TYPE> constant_args,
+                                          unsigned width) {
+  Function *F = nullptr;
+  IRBuilder<> B(todiff->getContext());
+  for (auto &place : maybeConstantPointers(*todiff, constant_args)) {
+    unsigned i = place.first;
+    SmallVector<bool, 4> constant(constant_args.size(), false);
+    constant[i] = true;
+    ConstantShadowUse use;
+    RulePass worst = RulePass::Forward;
+    for (auto pass :
+         {RulePass::Augmented, RulePass::Reverse, RulePass::Forward}) {
+      if ((pass == RulePass::Forward) != forward)
+        continue;
+      auto &uses = getConstantShadowUses(todiff, pass, constant, width);
+      if (i < uses.size() && uses[i].Kind > use.Kind) {
+        use = uses[i];
+        worst = pass;
+      }
+    }
+    if (use.Kind == ConstantShadowUse::None)
+      continue;
+    auto rule = registeredRule(*todiff, ruleKind(*todiff, worst, width));
+    std::string text = demangle(todiff->getName().str()) +
+                       ", which has a custom rule, is called where " +
+                       parameterName(*todiff, i) +
+                       " points to constant memory. " +
+                       describeConstantShadow(*todiff, *rule, worst, i, use);
+    if (use.Kind == ConstantShadowUse::Unknown) {
+      // The passes for several shadows and for one check the same.
+      if (ReportedConstantShadows.insert({nullptr, rule, i}).second)
+        EmitWarningAlways("ConstantShadow", *todiff,
+                          "This can happen when the program runs: ", text);
+      continue;
+    }
+    if (!F) {
+      F = Function::Create(first->getFunctionType(),
+                           Function::LinkageTypes::InternalLinkage,
+                           "check_" + first->getName(), todiff->getParent());
+      takeArgumentsLike(F, first);
+      B.SetInsertPoint(BasicBlock::Create(F->getContext(), "entry", F));
+    }
+    Value *arg = F->getArg(place.second), *shadow = F->getArg(place.second + 1);
+    auto check = BasicBlock::Create(F->getContext(), "constant", F);
+    auto next = BasicBlock::Create(F->getContext(), "next", F);
+    B.CreateCondBr(isConstantHere(B, arg, shadow, width), check, next);
+    B.SetInsertPoint(check);
+    if (width > 1)
+      shadow = B.CreateExtractValue(shadow, {0});
+    ErrorIfRuntimeInactive(B, arg, shadow, ("Enzyme: " + text).c_str(),
+                           DebugLoc(), &*rule->getEntryBlock().begin());
+    B.CreateBr(next);
+    B.SetInsertPoint(next);
+  }
+  if (!F)
+    return first;
+  SmallVector<Value *, 4> args;
+  for (auto &a : F->args())
+    args.push_back(&a);
+  auto cal = createCustomRuleCall(B, first, args);
+  if (F->getReturnType()->isVoidTy())
+    B.CreateRetVoid();
+  else
+    B.CreateRet(cal);
+  return F;
 }
 
 std::pair<Function *, Function *> EnzymeLogic::CreateAnonymousRulePasses(
@@ -5917,6 +6238,8 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
   }
   if (found != AugmentedCachedFunctions.end()) {
     checkBatchedRule(context, todiff, found->second.fn);
+    checkConstantShadows(context, todiff, RulePass::Augmented, constant_args,
+                         width);
     return found->second;
   }
 
@@ -5971,7 +6294,10 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
 
   // TODO make default typing (not just constant)
 
-  if (auto md = hasMetadata(todiff, "enzyme_augment")) {
+  const std::string augmentKind = ruleKind(*todiff, "enzyme_augment", width);
+  auto md = hasMetadata(todiff, augmentKind);
+  if (md &&
+      !reportRuleForOtherWidths(context, todiff, "enzyme_augment", width)) {
     if (!isa<MDTuple>(md)) {
       llvm::errs() << *todiff << "\n";
       llvm::errs() << *md << "\n";
@@ -5982,6 +6308,24 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
     assert(md2->getNumOperands() == 1);
     auto gvemd = cast<ConstantAsMetadata>(md2->getOperand(0));
     auto foundcalled = cast<Function>(gvemd->getValue());
+
+    // The program can say that an argument may turn out to be constant when it
+    // runs. Only the rule itself can handle that.
+    if (runtimeActivity) {
+      auto &rule = CreateAugmentedPrimal(
+          context, todiff, retType, constant_args, TA, returnUsed,
+          shadowReturnUsed, oldTypeInfo_, subsequent_calls_may_write,
+          _overwritten_args, nowrite_shadows, forceAnonymousTape,
+          /*runtimeActivity*/ false, strongZero, width, AtomicAdd, omp,
+          /*callerProvidesStorage*/ false, subsequent_write_tags, disjointViews,
+          constantOriginArgs, constantOriginFields);
+      auto checked = rule;
+      checked.fn = checkRuleAtRunTime(todiff, rule.fn, /*forward*/ false,
+                                      constant_args, width);
+      return insert_or_assign<AugmentedCacheKey, AugmentedReturn>(
+                 AugmentedCachedFunctions, tup, std::move(checked))
+          ->second;
+    }
 
     // A rule written for one shadow is called once per shadow, each time with
     // its own tape.
@@ -6047,6 +6391,8 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
     }
 
     if (hasconstant) {
+      checkConstantShadows(context, todiff, RulePass::Augmented, constant_args,
+                           width);
       EmitWarningAlways(
           "NoCustom", *todiff,
           "Massaging provided custom augmented forward pass to handle "
@@ -6063,7 +6409,8 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
             break;
           case DIFFE_TYPE::DUP_ARG:
           case DIFFE_TYPE::DUP_NONEED:
-            dupargs.push_back(OFT->getParamType(act_idx));
+            dupargs.push_back(GradientUtils::getShadowType(
+                OFT->getParamType(act_idx), width));
             break;
           case DIFFE_TYPE::CONSTANT:
             if (!OFT->getParamType(act_idx)->isFPOrFPVectorTy()) {
@@ -6111,7 +6458,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
           break;
         case DIFFE_TYPE::CONSTANT:
           if (next_constant_args[act_idx] != DIFFE_TYPE::OUT_DIFF) {
-            fwdargs.push_back(arg);
+            fwdargs.push_back(shadowsOfConstant(bb, arg, width));
           }
           break;
         }
@@ -6186,9 +6533,8 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
       bb.CreateRet(res);
 
       todiff->setMetadata(
-          "enzyme_augment",
-          llvm::MDTuple::get(todiff->getContext(),
-                             {llvm::ValueAsMetadata::get(NewF)}));
+          augmentKind, llvm::MDTuple::get(todiff->getContext(),
+                                          {llvm::ValueAsMetadata::get(NewF)}));
       foundcalled = NewF;
     }
 
@@ -6280,7 +6626,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
           bb.CreateRet(res);
 
           todiff->setMetadata(
-              "enzyme_augment",
+              augmentKind,
               llvm::MDTuple::get(todiff->getContext(),
                                  {llvm::ValueAsMetadata::get(NewF)}));
           foundcalled = NewF;
@@ -6357,7 +6703,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
           bb.CreateRet(res);
 
           todiff->setMetadata(
-              "enzyme_augment",
+              augmentKind,
               llvm::MDTuple::get(todiff->getContext(),
                                  {llvm::ValueAsMetadata::get(NewF)}));
           foundcalled = NewF;
@@ -7175,13 +7521,15 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
       if (auto CS = dyn_cast<ConstantStruct>(user)) {
         for (auto cuser : CS->users()) {
           if (auto G = dyn_cast<GlobalVariable>(cuser)) {
-            if (("_enzyme_reverse_" + todiff->getName() + "'").str() ==
-                G->getName()) {
+            if (GradientUtils::getShadowFunctionName(
+                    *todiff, DerivativeMode::ReverseModeGradient, width,
+                    gutils->runtimeActivity) == G->getName()) {
               gfnusers.emplace_back(G, DerivativeMode::ReverseModeGradient);
               continue;
             }
-            if (("_enzyme_forwardsplit_" + todiff->getName() + "'").str() ==
-                G->getName()) {
+            if (GradientUtils::getShadowFunctionName(
+                    *todiff, DerivativeMode::ForwardModeSplit, width,
+                    gutils->runtimeActivity) == G->getName()) {
               gfnusers.emplace_back(G, DerivativeMode::ForwardModeSplit);
               continue;
             }
@@ -7898,6 +8246,11 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
     prevFunction = ReverseCachedFunctions.find(key)->second;
     if (!hasMetadata(prevFunction, "enzyme_placeholder")) {
       checkBatchedRule(context, key.todiff, prevFunction);
+      if (key.mode != DerivativeMode::ReverseModeGradient)
+        checkConstantShadows(context, key.todiff, RulePass::Augmented,
+                             key.constant_args, key.width);
+      checkConstantShadows(context, key.todiff, RulePass::Reverse,
+                           key.constant_args, key.width);
       return prevFunction;
     }
     if (augmenteddata && !augmenteddata->isComplete)
@@ -7970,7 +8323,11 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
     }
   }
 
-  if (hasMetadata(key.todiff, "enzyme_gradient")) {
+  const std::string gradientKind =
+      ruleKind(*key.todiff, "enzyme_gradient", key.width);
+  if (hasMetadata(key.todiff, gradientKind) &&
+      !reportRuleForOtherWidths(context, key.todiff, "enzyme_gradient",
+                                key.width)) {
     std::set<llvm::Type *> seen;
     DIFFE_TYPE subretType = whatType(key.todiff->getReturnType(),
                                      DerivativeMode::ReverseModeGradient,
@@ -8237,7 +8594,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
           ->second;
     }
 
-    auto md = key.todiff->getMetadata("enzyme_gradient");
+    auto md = key.todiff->getMetadata(gradientKind);
     if (!isa<MDTuple>(md)) {
       llvm::errs() << *key.todiff << "\n";
       llvm::errs() << *md << "\n";
@@ -8297,7 +8654,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
         bb.CreateRet(bb.CreateLoad(sretTy, AI));
 
         key.todiff->setMetadata(
-            "enzyme_gradient",
+            gradientKind,
             llvm::MDTuple::get(key.todiff->getContext(),
                                {llvm::ValueAsMetadata::get(NewF)}));
         foundcalled = NewF;
@@ -8305,6 +8662,8 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
     }
 
     if (hasconstant) {
+      checkConstantShadows(context, key.todiff, RulePass::Reverse,
+                           key.constant_args, key.width);
       EmitWarning("NoCustom", *key.todiff,
                   "Massaging provided custom reverse pass");
       SmallVector<Type *, 3> dupargs;
@@ -8319,7 +8678,8 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
             break;
           case DIFFE_TYPE::DUP_ARG:
           case DIFFE_TYPE::DUP_NONEED:
-            dupargs.push_back(OFT->getParamType(act_idx));
+            dupargs.push_back(GradientUtils::getShadowType(
+                OFT->getParamType(act_idx), key.width));
             break;
           case DIFFE_TYPE::CONSTANT:
             if (!OFT->getParamType(act_idx)->isFPOrFPVectorTy()) {
@@ -8435,7 +8795,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
           break;
         case DIFFE_TYPE::CONSTANT:
           if (next_constant_args[act_idx] != DIFFE_TYPE::OUT_DIFF) {
-            revargs.push_back(arg);
+            revargs.push_back(shadowsOfConstant(bb, arg, key.width));
           }
           break;
         }
@@ -8444,9 +8804,11 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
       }
       size_t pa = 0;
       if (nextRetType != key.retType) {
-        revargs.push_back(getUndefinedValueForType(*revfn->getParent(),
-                                                   key.todiff->getReturnType(),
-                                                   /*forceZero*/ true));
+        revargs.push_back(getUndefinedValueForType(
+            *revfn->getParent(),
+            GradientUtils::getShadowType(key.todiff->getReturnType(),
+                                         key.width),
+            /*forceZero*/ true));
       }
       while (arg != NewF->arg_end()) {
         revargs.push_back(arg);
@@ -9358,10 +9720,13 @@ Function *EnzymeLogic::CreateForwardDiff(
     }
   }
 
-  if (auto md = hasMetadata(todiff, (mode == DerivativeMode::ForwardMode ||
-                                     mode == DerivativeMode::ForwardModeError)
-                                        ? "enzyme_derivative"
-                                        : "enzyme_splitderivative")) {
+  const StringRef baseKind = (mode == DerivativeMode::ForwardMode ||
+                              mode == DerivativeMode::ForwardModeError)
+                                 ? "enzyme_derivative"
+                                 : "enzyme_splitderivative";
+  const std::string forwardKind = ruleKind(*todiff, baseKind, width);
+  auto md = hasMetadata(todiff, forwardKind);
+  if (md && !reportRuleForOtherWidths(context, todiff, baseKind, width)) {
     if (!isa<MDTuple>(md)) {
       llvm::errs() << *todiff << "\n";
       llvm::errs() << *md << "\n";
@@ -9424,30 +9789,66 @@ Function *EnzymeLogic::CreateForwardDiff(
         foundcalled = NewF;
         // Every later request for a derivative takes the same function.
         todiff->setMetadata(
-            (mode == DerivativeMode::ForwardMode ||
-             mode == DerivativeMode::ForwardModeError)
-                ? "enzyme_derivative"
-                : "enzyme_splitderivative",
+            forwardKind,
             llvm::MDTuple::get(todiff->getContext(),
                                {llvm::ValueAsMetadata::get(NewF)}));
       }
     }
 
-    // A constant argument other than a number has no shadow to give the rule,
-    // which is then not used (below).
-    bool constantsAreNumbers = true;
+    // Constant memory has no shadow to give the rule, which is then not used
+    // (below).
+    auto constantShadow = [&](Argument &arg) {
+      return forwardShadowOfConstant(
+          arg.getType(), oldTypeInfo.Arguments.find(&arg)->second[{-1}]);
+    };
+    const Argument *constantMemory = nullptr;
     for (auto &&[arg, act] : llvm::zip(todiff->args(), constant_args))
-      if (act == DIFFE_TYPE::CONSTANT) {
-        auto TT = oldTypeInfo.Arguments.find(&arg)->second[{-1}];
-        if (!TT.isFloat() && TT != BaseType::Integer)
-          constantsAreNumbers = false;
-      }
+      if (act == DIFFE_TYPE::CONSTANT && !constantMemory &&
+          constantShadow(arg) == ConstantShadow::None)
+        constantMemory = &arg;
     bool takesTape =
         augmenteddata && augmenteddata->returns.find(AugmentedStruct::Tape) !=
                              augmenteddata->returns.end();
 
+    // The same is done for an argument that turns out to be constant when the
+    // program runs.
+    if (runtimeActivity && !constantMemory &&
+        mode != DerivativeMode::ForwardModeSplit &&
+        !maybeConstantPointers(*todiff, constant_args).empty()) {
+      auto derivative = [&](Function *F, const FnTypeInfo &info, bool runtime) {
+        return CreateForwardDiff(context, F, retType, constant_args, TA,
+                                 returnUsed, mode, freeMemory, runtime,
+                                 strongZero, width, additionalArg, info,
+                                 subsequent_calls_may_write, _overwritten_args,
+                                 augmenteddata, omp, subsequent_write_tags);
+      };
+      Function *rule = derivative(todiff, oldTypeInfo_, false);
+      if (rule && todiff->empty())
+        return ForwardCachedFunctions[tup] = checkRuleAtRunTime(
+                   todiff, rule, /*forward*/ true, constant_args, width);
+      ValueToValueMapTy VMap;
+      Function *itself = CloneFunction(todiff, VMap);
+      itself->setName("itself_" + todiff->getName());
+      itself->setLinkage(Function::LinkageTypes::InternalLinkage);
+      itself->setMetadata(baseKind, nullptr);
+      itself->setMetadata(forwardKind, nullptr);
+      FnTypeInfo info(itself);
+      info.Return = oldTypeInfo_.Return;
+      for (auto &arg : todiff->args()) {
+        auto to = itself->getArg(arg.getArgNo());
+        info.Arguments[to] = oldTypeInfo_.Arguments.find(&arg)->second;
+        info.KnownValues[to] = oldTypeInfo_.KnownValues.find(&arg)->second;
+      }
+      Function *checked = derivative(itself, info, true);
+      if (!rule || !checked ||
+          rule->getFunctionType() != checked->getFunctionType())
+        return rule;
+      return ForwardCachedFunctions[tup] =
+                 selectByActivity(todiff, rule, checked, constant_args, width);
+    }
+
     // A rule written for one shadow is called once per shadow.
-    if (width > 1 && constantsAreNumbers &&
+    if (width > 1 && !constantMemory &&
         !ruleTakesShadowArrays(*todiff, /*Forward*/ mode !=
                                             DerivativeMode::ForwardModeSplit,
                                width)) {
@@ -9504,7 +9905,8 @@ Function *EnzymeLogic::CreateForwardDiff(
       }
       if (!returnUsed && retType != DIFFE_TYPE::CONSTANT && !hasconstant) {
         FunctionType *FTy = FunctionType::get(
-            todiff->getReturnType(), foundcalled->getFunctionType()->params(),
+            GradientUtils::getShadowType(todiff->getReturnType(), width),
+            foundcalled->getFunctionType()->params(),
             foundcalled->getFunctionType()->isVarArg());
         Function *NewF = Function::Create(
             FTy, Function::LinkageTypes::InternalLinkage,
@@ -9524,41 +9926,35 @@ Function *EnzymeLogic::CreateForwardDiff(
         bb.CreateRet(bb.CreateExtractValue(cal, 1));
         return ForwardCachedFunctions[tup] = NewF;
       }
-      assert(returnUsed);
+      // Below, a value without a derivative is taken from what the rule
+      // returns, or dropped if it is not used.
     }
 
     SmallVector<Type *, 2> curTypes;
-    bool legal = true;
     SmallVector<DIFFE_TYPE, 4> nextConstantArgs;
     for (auto tup : llvm::zip(todiff->args(), constant_args)) {
       auto &arg = std::get<0>(tup);
       curTypes.push_back(arg.getType());
       if (std::get<1>(tup) != DIFFE_TYPE::CONSTANT) {
-        curTypes.push_back(arg.getType());
+        curTypes.push_back(GradientUtils::getShadowType(arg.getType(), width));
         nextConstantArgs.push_back(std::get<1>(tup));
         continue;
       }
-      auto TT = oldTypeInfo.Arguments.find(&arg)->second[{-1}];
-      if (TT.isFloat()) {
-        nextConstantArgs.push_back(DIFFE_TYPE::DUP_ARG);
-        continue;
-      } else if (TT == BaseType::Integer) {
-        nextConstantArgs.push_back(DIFFE_TYPE::DUP_ARG);
-        continue;
-      } else {
-        legal = false;
-        break;
-      }
+      nextConstantArgs.push_back(DIFFE_TYPE::DUP_ARG);
     }
     if (augmenteddata && augmenteddata->returns.find(AugmentedStruct::Tape) !=
                              augmenteddata->returns.end()) {
       assert(additionalArg);
       curTypes.push_back(additionalArg);
     }
-    if (legal) {
+    if (!constantMemory) {
       Type *RT = todiff->getReturnType();
+      Type *shadowRT =
+          RT->isVoidTy() ? RT : GradientUtils::getShadowType(RT, width);
       if (returnUsed && retType != DIFFE_TYPE::CONSTANT) {
-        RT = StructType::get(RT->getContext(), {RT, RT});
+        RT = StructType::get(RT->getContext(), {RT, shadowRT});
+      } else if (retType != DIFFE_TYPE::CONSTANT) {
+        RT = shadowRT;
       }
       if (!returnUsed && retType == DIFFE_TYPE::CONSTANT) {
         RT = Type::getVoidTy(RT->getContext());
@@ -9571,6 +9967,8 @@ Function *EnzymeLogic::CreateForwardDiff(
           FTy, Function::LinkageTypes::InternalLinkage,
           "fixderivative_" + todiff->getName(), todiff->getParent());
       takeArgumentsLike(NewF, todiff, constant_args);
+      BasicBlock *BB = BasicBlock::Create(NewF->getContext(), "entry", NewF);
+      IRBuilder<> bb(BB);
 
       auto foundArg = NewF->arg_begin();
       SmallVector<Value *, 2> nextArgs;
@@ -9586,19 +9984,12 @@ Function *EnzymeLogic::CreateForwardDiff(
           foundArg++;
           continue;
         }
-        auto TT = oldTypeInfo.Arguments.find(&arg)->second[{-1}];
-        if (TT.isFloat()) {
-          nextArgs.push_back(Constant::getNullValue(arg.getType()));
-          nextConstantArgs.push_back(DIFFE_TYPE::DUP_ARG);
-          continue;
-        } else if (TT == BaseType::Integer) {
-          nextArgs.push_back(nextArgs.back());
-          nextConstantArgs.push_back(DIFFE_TYPE::DUP_ARG);
-          continue;
-        } else {
-          legal = false;
-          break;
-        }
+        nextArgs.push_back(
+            constantShadow(arg) == ConstantShadow::Zero
+                ? Constant::getNullValue(
+                      GradientUtils::getShadowType(arg.getType(), width))
+                : shadowsOfConstant(bb, nextArgs.back(), width));
+        nextConstantArgs.push_back(DIFFE_TYPE::DUP_ARG);
       }
       if (augmenteddata && augmenteddata->returns.find(AugmentedStruct::Tape) !=
                                augmenteddata->returns.end()) {
@@ -9607,8 +9998,6 @@ Function *EnzymeLogic::CreateForwardDiff(
         foundArg++;
       }
 
-      BasicBlock *BB = BasicBlock::Create(NewF->getContext(), "entry", NewF);
-      IRBuilder<> bb(BB);
       auto cal = createCustomRuleCall(bb, foundcalled, nextArgs);
 
       if (returnUsed && retType != DIFFE_TYPE::CONSTANT) {
@@ -9624,8 +10013,13 @@ Function *EnzymeLogic::CreateForwardDiff(
       return ForwardCachedFunctions[tup] = NewF;
     }
 
-    EmitWarning("NoCustom", *todiff,
-                "Cannot use provided custom derivative pass");
+    EmitWarningAlways(
+        "NoCustom", *todiff, "The custom rule of ",
+        demangle(todiff->getName().str()),
+        " for forward mode is not used where ",
+        parameterName(*todiff, constantMemory->getArgNo()),
+        " points to constant memory, because that has no shadow to give the "
+        "rule. Enzyme differentiates the function itself instead.");
   }
 
   bool retActive = retType != DIFFE_TYPE::CONSTANT;
@@ -11685,4 +12079,6 @@ void EnzymeLogic::clear() {
   ForwardCachedFunctions.clear();
   BatchCachedFunctions.clear();
   BatchedRules.clear();
+  ConstantShadowUses.clear();
+  ReportedConstantShadows.clear();
 }

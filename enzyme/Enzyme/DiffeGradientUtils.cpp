@@ -778,6 +778,11 @@ DiffeGradientUtils::addToDiffe(Value *val, Value *dif, IRBuilder<> &BuilderM,
           addingType = Type::getFloatTy(old->getContext());
       }
     }
+    // An integer has no derivative. As an argument of a function that is called
+    // through a pointer it can still have a place for one.
+    if (!addingType && isa<Argument>(val) && idxs.empty() &&
+        TR.query(val)[{-1}] == BaseType::Integer)
+      return addedSelects;
     if (!addingType) {
       std::string s;
       llvm::raw_string_ostream ss(s);
