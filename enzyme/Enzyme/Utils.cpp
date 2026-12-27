@@ -7488,6 +7488,20 @@ static MemoryLocation widenLocationIfLoopVarying(const MemoryLocation &location,
   return location;
 }
 
+/// Whether \p I marks the start or the end of a region that keeps Julia objects
+/// alive. The markers access no memory of the program. The end consumes the
+/// token of the start, and no token can be cached, so an end that counted as a
+/// reader of the memory a call writes could not move to the reverse pass with
+/// that call. It can stay: the reverse pass has a region of its own.
+static bool isJuliaGCPreserve(const llvm::Instruction *I) {
+  auto call = llvm::dyn_cast_or_null<llvm::CallInst>(I);
+  if (!call)
+    return false;
+  llvm::StringRef name = getFuncNameFromCall(call);
+  return name == "llvm.julia.gc_preserve_begin" ||
+         name == "llvm.julia.gc_preserve_end";
+}
+
 static bool writesToMemoryReadBy(const TypeResults *TR, llvm::AAResults &AA,
                                  llvm::TargetLibraryInfo &TLI,
                                  const llvm::MemoryLocation *maybeReaderLoc,
@@ -7501,10 +7515,15 @@ static bool writesToMemoryReadBy(const TypeResults *TR, llvm::AAResults &AA,
   if (isa_and_nonnull<FenceInst>(maybeReader)) {
     return false;
   }
+  if (isJuliaGCPreserve(maybeReader))
+    return false;
   if (auto call = dyn_cast<CallInst>(maybeWriter)) {
     StringRef funcName = getFuncNameFromCall(call);
 
     if (isDebugFunction(call->getCalledFunction()))
+      return false;
+
+    if (isJuliaGCPreserve(call))
       return false;
 
     if (isCertainPrint(funcName) || isAllocationFunction(funcName, TLI) ||
