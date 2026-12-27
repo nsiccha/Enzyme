@@ -6130,6 +6130,32 @@ static bool allBytesKnown(const TypeTree &TT, size_t Size,
   return true;
 }
 
+/// The derivative of an array of floating-point numbers is zero initially,
+/// even if type analysis only visited part of the array.
+static bool isFloatingGlobal(const GlobalVariable &GV) {
+  Type *T = GV.getValueType();
+  while (auto AT = dyn_cast<ArrayType>(T))
+    T = AT->getElementType();
+  return T->isFPOrFPVectorTy();
+}
+
+/// A declaration can lose its metadata when the linker replaces it with a
+/// definition. Mark the common shadow itself too, so another run of Enzyme
+/// can distinguish it from a strong definition provided by the program.
+static constexpr const char *GeneratedShadow = "enzyme_generated_shadow";
+
+static GlobalVariable *namedScalarShadow(GlobalVariable &GV) {
+  if (GV.hasLocalLinkage() || GV.isConstant())
+    return nullptr;
+  auto S = GV.getParent()->getNamedGlobal((GV.getName() + "_shadow").str());
+  if (!S || S->hasLocalLinkage() || S->isConstant() ||
+      S->getValueType() != GV.getValueType() ||
+      S->getAddressSpace() != GV.getAddressSpace() ||
+      S->isThreadLocal() != GV.isThreadLocal())
+    return nullptr;
+  return S;
+}
+
 /// Create the shadow of a global \p GV visible to other object files as a
 /// zero-initialized common symbol named `<name>_shadow`. Every object file that
 /// differentiates through \p GV (or declares it) emits the same symbol and the
@@ -6164,7 +6190,8 @@ static GlobalVariable *getOrCreateCommonGlobalShadow(
   Module &M = *GV->getParent();
   const DataLayout &DL = M.getDataLayout();
   Constant *ShadowInit = nullptr;
-  if (GV->hasInitializer() && !GV->getInitializer()->isNullValue()) {
+  if (GV->hasInitializer() && !GV->getInitializer()->isNullValue() &&
+      !isFloatingGlobal(*GV)) {
     if (!allBytesKnown(TT, DL.getTypeAllocSize(T).getFixedValue(), DL))
       return nullptr;
     ShadowInit = dyn_cast<Constant>(InvertInitializer(GV->getInitializer()));
@@ -6204,6 +6231,7 @@ static GlobalVariable *getOrCreateCommonGlobalShadow(
     shadow = new GlobalVariable(
         M, T, /*isConstant*/ false, GlobalValue::ExternalLinkage, nullptr, name,
         GV, GlobalValue::NotThreadLocal, GV->getAddressSpace());
+    shadow->setMetadata(GeneratedShadow, MDTuple::get(GV->getContext(), {}));
   }
   shadow->setLinkage(ShadowInit ? GlobalValue::ExternalLinkage
                                 : GlobalValue::CommonLinkage);
@@ -6278,13 +6306,15 @@ static bool hasRoomFor(Type *T, bool Numbers) {
 /// a shadow what Forward would read as the direction in which GV changes, so
 /// they share one only if the program can tell: it can name the shadow of a
 /// global that other files see, and it can reach the shadow of a global through
-/// that of a pointer to it.
+/// that of a pointer to it. Only width one has that public name. Give
+/// wider derivatives separate lanes throughout the initializer graph so
+/// that a pointer to a global still reaches the lane for the right mode.
 static bool hasShadowPerMode(const GlobalVariable &GV, unsigned width) {
-  if (holdsFunctions(GV))
+  if (width > 1 || holdsFunctions(GV))
     return true;
   if (isAddressInInitializer(&GV))
     return false;
-  return GV.isConstant() || ((GV.hasLocalLinkage() || width > 1) &&
+  return GV.isConstant() || (GV.hasLocalLinkage() &&
                              !hasRoomFor(GV.getValueType(), /*Numbers*/ false));
 }
 
@@ -6299,9 +6329,9 @@ static bool hasConstantShadow(const GlobalVariable &GV, DerivativeMode mode,
 
 /// The metadata of GV that names its shadow for derivatives of the given mode
 /// and width. The first shadow that is needed is "enzyme_shadow", which a
-/// program can also give itself. That one serves every mode and width in this
-/// case. A shadow made here has one lane for each derivative, and it may serve
-/// one mode only.
+/// program can also give itself. That one serves every mode with the
+/// supplied layout. A shadow made here has one lane for each derivative, and it
+/// may serve one mode only.
 static std::string getShadowKind(const GlobalVariable &GV, DerivativeMode mode,
                                  unsigned width) {
   auto md = GV.getMetadata("enzyme_shadow_purpose");
@@ -6331,31 +6361,118 @@ static void setShadow(GlobalVariable &GV, StringRef kind, Constant *shadow,
                          MDString::get(C, std::to_string(width))}));
 }
 
-/// Note that a derivative of the given mode in F uses the shadow of GV, and
-/// warn if Forward and Reverse share a shadow that Reverse adds to and that the
-/// program does not mention.
+/// A user-supplied !enzyme_shadow describes one layout. Never index a
+/// scalar shadow as an array of lanes, or use one of those lanes as the
+/// scalar shadow. A declaration gives the layout even in another module.
+static bool checkShadowLayout(GlobalVariable &GV, unsigned width, Function &F) {
+  if (!hasShadowFromProgram(GV))
+    return true;
+  auto md = GV.getMetadata("enzyme_shadow");
+  if (md->getNumOperands() != 1)
+    return true;
+  auto val = dyn_cast<ConstantAsMetadata>(md->getOperand(0));
+  if (!val)
+    return true;
+  auto shadow = dyn_cast<GlobalVariable>(val->getValue()->stripPointerCasts());
+  if (!shadow)
+    return true;
+  Type *type = shadow->getValueType();
+  uint64_t lanes = 1;
+  if (type != GV.getValueType()) {
+    auto AT = dyn_cast<ArrayType>(type);
+    if (!AT || AT->getElementType() != GV.getValueType())
+      return true;
+    lanes = AT->getNumElements();
+  }
+  if (lanes == width)
+    return true;
+  std::string message =
+      "The shadow of global variable \"" + GV.getName().str() +
+      "\" has width " + std::to_string(lanes) +
+      ", but this derivative needs width " + std::to_string(width);
+  EmitFailure("GlobalShadowWidth", F.getSubprogram(), &F, message);
+  return false;
+}
+
+/// Remember a batched use even when the linker replaces a declaration of
+/// GV with a definition. LLVM remaps the reference in named metadata but
+/// drops metadata attached to the declaration itself.
+static StringRef batchWidth(GlobalVariable &GV, unsigned width) {
+  auto &M = *GV.getParent();
+  auto &C = GV.getContext();
+  const char *key = "enzyme.shadow.widths";
+  auto uses =
+      width > 1 ? M.getOrInsertNamedMetadata(key) : M.getNamedMetadata(key);
+  if (!uses)
+    return {};
+  auto ref = ConstantAsMetadata::get(&GV);
+  for (auto entry : uses->operands())
+    if (entry->getNumOperands() == 2 && entry->getOperand(0) == ref)
+      return cast<MDString>(entry->getOperand(1))->getString();
+  if (width == 1)
+    return {};
+  auto lanes = MDString::get(C, std::to_string(width));
+  uses->addOperand(MDTuple::get(C, {ref, lanes}));
+  return lanes->getString();
+}
+
+/// Record a derivative's use of the public scalar buffer. Warn when Forward
+/// and Reverse share it without a program-supplied seed. In a program using
+/// multiple widths, reject this ambiguity regardless of the order of calls.
 static void noteShadowUse(GlobalVariable &GV, DerivativeMode mode,
-                          unsigned width, const Function &F) {
-  const char *kind = "enzyme_shadow_users";
-  if (hasShadowFromProgram(GV) || hasShadowPerMode(GV, width) ||
+                          unsigned width, Function &F) {
+  if (hasShadowFromProgram(GV) ||
       !hasRoomFor(GV.getValueType(), /*Numbers*/ true))
     return;
+  bool visible = !GV.hasLocalLinkage() && !GV.isConstant();
+  if (width > 1 ? !visible : hasShadowPerMode(GV, width))
+    return;
   auto &C = GV.getContext();
-  std::string name = (GV.getName() + "_shadow").str();
-  StringRef user = isForwardMode(mode) ? "forward" : "reverse";
+  const char *kind = "enzyme_shadow_users";
   auto md = GV.getMetadata(kind);
-  if (!md) {
-    if (!GV.hasLocalLinkage() && GV.getParent()->getNamedValue(name))
-      user = "program";
+  auto scalar = namedScalarShadow(GV);
+  if (!md && scalar)
+    md = scalar->getMetadata(GeneratedShadow);
+  StringRef before = md && md->getNumOperands()
+                         ? cast<MDString>(md->getOperand(0))->getString()
+                         : "";
+  StringRef lanes;
+  if (width > 1) {
+    lanes = batchWidth(GV, width);
+    if (before != "both")
+      return;
+  }
+  StringRef user = isForwardMode(mode) ? "forward" : "reverse";
+  if (before.empty()) {
+    // A shadow made earlier for an initializer is not a user seed.
+    if (scalar && !scalar->getMetadata(GeneratedShadow)) {
+      auto generated = GV.getMetadata("enzyme_shadow");
+      if (!generated ||
+          generated->getOperand(0) != ConstantAsMetadata::get(scalar))
+        user = "program";
+    }
     GV.setMetadata(kind, MDTuple::get(C, {MDString::get(C, user)}));
     return;
   }
-  StringRef before = cast<MDString>(md->getOperand(0))->getString();
-  if (before != "forward" && before != "reverse")
+  if (before == "program" || before == user)
     return;
-  if (before == user)
+  if (visible && width == 1)
+    lanes = batchWidth(GV, width);
+  if (!lanes.empty()) {
+    std::string message =
+        "Forward and Reverse share the shadow of global variable \"" +
+        GV.getName().str() + "\" at width 1 in a program also using width " +
+        lanes.str() + ". Declare the variable const or static if possible.";
+    EmitFailure("SharedGlobalShadowWidth", F.getSubprogram(), &F, message);
     return;
-  GV.setMetadata(kind, MDTuple::get(C, {MDString::get(C, "both")}));
+  }
+  if (before == "both")
+    return;
+  auto both = MDTuple::get(C, {MDString::get(C, "both")});
+  GV.setMetadata(kind, both);
+  if (scalar && scalar->getMetadata(GeneratedShadow))
+    scalar->setMetadata(GeneratedShadow, both);
+  std::string name = (GV.getName() + "_shadow").str();
   std::string advice;
   if (!GV.hasLocalLinkage() && !GV.isConstant())
     advice = ", or declare \"" + name + "\" and set it to zero before Forward";
@@ -7769,6 +7886,8 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
     Value *aliasTarget = arg->getAliasee();
     return invertPointerM(aliasTarget, BuilderM, TT);
   } else if (auto arg = dyn_cast<GlobalVariable>(oval)) {
+    if (!checkShadowLayout(*arg, width, *oldFunc))
+      return UndefValue::get(getShadowType(arg->getType()));
     const std::string kind = getShadowKind(*arg, mode, width);
     if (!hasMetadata(arg, kind)) {
 
@@ -7783,7 +7902,8 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
         // outside of this function to contain other memory which
         // will not have a shadow within the current function.
         if (CT.isKnown() && CT != BaseType::Pointer &&
-            !isAddressInInitializer(arg)) {
+            !isAddressInInitializer(arg) &&
+            !(width == 1 && namedScalarShadow(*arg))) {
           bool seen = false;
           MemoryLocation
 #if LLVM_VERSION_MAJOR >= 12
@@ -7809,6 +7929,8 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
           }
         endCheck:;
           if (!seen) {
+            if (width > 1)
+              noteShadowUse(*arg, mode, width, *oldFunc);
             IRBuilder<> bb(inversionAllocs);
             Type *allocaTy = arg->getValueType();
 
@@ -7909,6 +8031,9 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                   return invertPointerM(C, BuilderM, TTG);
                 })) {
           setShadow(*arg, kind, shadow, mode, width);
+          if (shadow->getMetadata(GeneratedShadow))
+            if (auto users = arg->getMetadata("enzyme_shadow_users"))
+              shadow->setMetadata(GeneratedShadow, users);
           Logic.replaceLocalGlobalShadows(arg, {shadow}, mode, perMode);
           invertedPointers.insert(std::make_pair(
               (const Value *)oval, InvertedPointerVH(this, shadow)));
@@ -7933,19 +8058,31 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
       //  read means even if two globals for floats, that's fine.
       //  As long as the pointers point to equivalent places (which
       //  they should from the same initialization), it is also ok.
+      // Reserve <name>_shadow for width one. A lane must never acquire
+      // that name, even if its derivative is generated first. For external
+      // floating-point arrays the zero-initialized lanes can be common
+      // symbols, including in files that only declare the array.
+      bool wide = width > 1 && !arg->hasLocalLinkage() && !arg->isConstant();
+      bool common = wide && arg->hasExternalLinkage() &&
+                    isFloatingGlobal(*arg) && !arg->isThreadLocal() &&
+                    arg->getAddressSpace() == 0 && !arg->hasSection();
       if (arg->hasInternalLinkage() || arg->hasPrivateLinkage() ||
           (arg->hasExternalLinkage() && arg->hasInitializer()) ||
-          arg->isConstant()) {
+          arg->isConstant() || common) {
         Type *elemTy = arg->getValueType();
         IRBuilder<> B(inversionAllocs);
 
         SmallVector<Constant *, 1> LaneShadows;
         auto rule = [&]() {
+          auto name = (arg->getName() + "_shadow").str();
+          if (wide)
+            name += "." + getShadowPurpose(mode, width) + "." +
+                    std::to_string(LaneShadows.size());
           auto shadow = new GlobalVariable(
               *arg->getParent(), elemTy, hasConstantShadow(*arg, mode, width),
-              getShadowLinkage(*arg), Constant::getNullValue(elemTy),
-              arg->getName() + "_shadow", arg, arg->getThreadLocalMode(),
-              arg->getType()->getAddressSpace(),
+              common ? GlobalValue::CommonLinkage : getShadowLinkage(*arg),
+              Constant::getNullValue(elemTy), name, arg,
+              arg->getThreadLocalMode(), arg->getType()->getAddressSpace(),
               arg->isExternallyInitialized());
           shadow->setAlignment(arg->getAlign());
           shadow->setUnnamedAddr(arg->getUnnamedAddr());
@@ -7959,7 +8096,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
           BuilderM.Insert(InsertValueInst::Create(shadow, arg, {0}), "tmp");
         }
 
-        if (arg->hasInitializer()) {
+        if (!common && arg->hasInitializer()) {
           size_t tsize =
               (DL.getTypeSizeInBits(arg->getInitializer()->getType()) + 7) / 8;
           applyChainRule(
