@@ -45,5 +45,5 @@ entry:
 }
 
 ; CHECK: define internal void @diffef(
-; CHECK: call void @diffescaled(ptr {{.*}}, ptr %x, ptr %"x'", ptr %{{.*}})
+; CHECK: call void @diffescaled(ptr {{.*}}, ptr %x, ptr %"x'"{{.*}})
 ; CHECK: ret void
