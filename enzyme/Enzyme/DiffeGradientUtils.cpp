@@ -1497,24 +1497,26 @@ void DiffeGradientUtils::addToInvertedPtrDiffe(
                    Constant::getNullValue(getShadowType(origVal->getType())),
                    Builder2);
         } else {
-          Value *tostore = getDifferential(origVal);
-
-          auto i8 = Type::getInt8Ty(tostore->getContext());
-          if (start != 0) {
-            tostore = Builder2.CreatePointerCast(
-                tostore,
-                getPointerType(
-                    i8,
-                    cast<PointerType>(tostore->getType())->getAddressSpace()));
-            auto off = ConstantInt::get(Type::getInt64Ty(tostore->getContext()),
-                                        start);
-            tostore = Builder2.CreateInBoundsGEP(i8, tostore, off);
-          }
+          // The slot holds one derivative per direction, one behind the other.
+          // Each has these bytes, and each must be cleared.
+          Value *slot = getDifferential(origVal);
+          auto AS = cast<PointerType>(slot->getType())->getAddressSpace();
+          auto i8 = Type::getInt8Ty(slot->getContext());
           auto AT = ArrayType::get(i8, nextStart - start);
-          tostore = Builder2.CreatePointerCast(
-              tostore, getPointerType(AT, cast<PointerType>(tostore->getType())
-                                              ->getAddressSpace()));
-          Builder2.CreateStore(Constant::getNullValue(AT), tostore);
+          uint64_t stride = DL.getTypeAllocSize(origVal->getType());
+          for (unsigned i = 0; i < getWidth(); ++i) {
+            Value *tostore = slot;
+            if (uint64_t offset = i * stride + start) {
+              tostore =
+                  Builder2.CreatePointerCast(tostore, getPointerType(i8, AS));
+              auto off = ConstantInt::get(Type::getInt64Ty(slot->getContext()),
+                                          offset);
+              tostore = Builder2.CreateInBoundsGEP(i8, tostore, off);
+            }
+            tostore =
+                Builder2.CreatePointerCast(tostore, getPointerType(AT, AS));
+            Builder2.CreateStore(Constant::getNullValue(AT), tostore);
+          }
         }
       }
 
