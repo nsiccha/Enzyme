@@ -9713,6 +9713,12 @@ Function *EnzymeLogic::CreateForwardDiff(
       mode != DerivativeMode::ForwardModeError)
     assert(_overwritten_args.size() == todiff->arg_size());
 
+  const StringRef baseKind = (mode == DerivativeMode::ForwardMode ||
+                              mode == DerivativeMode::ForwardModeError)
+                                 ? "enzyme_derivative"
+                                 : "enzyme_splitderivative";
+  const std::string forwardKind = ruleKind(*todiff, baseKind, width);
+  auto md = hasMetadata(todiff, forwardKind);
   ForwardCacheKey tup = {todiff,
                          retType,
                          constant_args,
@@ -9725,7 +9731,18 @@ Function *EnzymeLogic::CreateForwardDiff(
                          oldTypeInfo,
                          runtimeActivity,
                          strongZero,
-                         subsequent_write_tags};
+                         subsequent_write_tags,
+                         {}};
+
+  if (md) {
+    auto *call = dyn_cast_or_null<CallBase>(context.req);
+    if (call && getFunctionFromCall(call) == todiff &&
+        call->arg_size() == todiff->arg_size())
+      for (unsigned i = 0; i < call->arg_size(); ++i)
+        if (constant_args[i] == DIFFE_TYPE::CONSTANT &&
+            isa<ConstantPointerNull>(call->getArgOperand(i)))
+          tup.nullRuleArgs.push_back(i);
+  }
 
   if (ForwardCachedFunctions.find(tup) != ForwardCachedFunctions.end()) {
     auto prevFunction = ForwardCachedFunctions.find(tup)->second;
@@ -9745,12 +9762,6 @@ Function *EnzymeLogic::CreateForwardDiff(
     }
   }
 
-  const StringRef baseKind = (mode == DerivativeMode::ForwardMode ||
-                              mode == DerivativeMode::ForwardModeError)
-                                 ? "enzyme_derivative"
-                                 : "enzyme_splitderivative";
-  const std::string forwardKind = ruleKind(*todiff, baseKind, width);
-  auto md = hasMetadata(todiff, forwardKind);
   if (md && !reportRuleForOtherWidths(context, todiff, baseKind, width)) {
     if (!isa<MDTuple>(md)) {
       llvm::errs() << *todiff << "\n";
@@ -9823,6 +9834,8 @@ Function *EnzymeLogic::CreateForwardDiff(
     // Constant memory has no shadow to give the rule, which is then not used
     // (below).
     auto constantShadow = [&](Argument &arg) {
+      if (llvm::is_contained(tup.nullRuleArgs, arg.getArgNo()))
+        return ConstantShadow::Itself;
       return forwardShadowOfConstant(
           arg.getType(), oldTypeInfo.Arguments.find(&arg)->second[{-1}]);
     };

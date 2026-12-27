@@ -66,14 +66,14 @@ declare [2 x double] @__enzyme_fwdsplit(ptr, ...)
 ; CHECK-NEXT: entry:
 ; CHECK-NEXT:   %[[aug:.+]] = call { ptr, double, double, double } @mul_aug(double %[[x]], double %[[y]])
 
-; CHECK: define {{.*}}{ double, [2 x double] } @allshadows_mul_err(double %0, [2 x double] %1, double %2, [2 x double] %3, ptr {{.*}}%4)
+; CHECK: define {{.*}}{ double, [2 x double] } @allshadows_mul_err(double %[[a:[^, )]+]], [2 x double] %[[da:[^, )]+]], double %[[b:[^, )]+]], [2 x double] %[[db:[^, )]+]], ptr {{.*}}%[[tape:[^, )]+]])
 ; CHECK-NEXT: entry:
 ; CHECK-NEXT:   %[[out:.+]] = alloca { double, double, double }
-; CHECK-NEXT:   %[[x1:.+]] = extractvalue [2 x double] %1, 0
-; CHECK-NEXT:   %[[x2:.+]] = extractvalue [2 x double] %1, 1
-; CHECK-NEXT:   %[[y1:.+]] = extractvalue [2 x double] %3, 0
-; CHECK-NEXT:   %[[y2:.+]] = extractvalue [2 x double] %3, 1
-; CHECK-NEXT:   call void @mul_err(ptr sret({ double, double, double }) %[[out]], double %0, double %[[x1]], double %[[x2]], double %2, double %[[y1]], double %[[y2]], ptr %4)
+; CHECK-NEXT:   %[[x1:.+]] = extractvalue [2 x double] %[[da]], 0
+; CHECK-NEXT:   %[[x2:.+]] = extractvalue [2 x double] %[[da]], 1
+; CHECK-NEXT:   %[[y1:.+]] = extractvalue [2 x double] %[[db]], 0
+; CHECK-NEXT:   %[[y2:.+]] = extractvalue [2 x double] %[[db]], 1
+; CHECK-NEXT:   call void @mul_err(ptr sret({ double, double, double }) %[[out]], double %[[a]], double %[[x1]], double %[[x2]], double %[[b]], double %[[y1]], double %[[y2]], ptr %[[tape]])
 ; CHECK-NEXT:   %[[res:.+]] = load { double, [2 x double] }, ptr %[[out]]
 ; CHECK-NEXT:   ret { double, [2 x double] } %[[res]]
 

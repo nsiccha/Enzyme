@@ -881,11 +881,18 @@ public:
     bool strongZero;
     const llvm::MDNode *subsequent_write_tags = nullptr;
 
+    // A literal null can serve as its own shadow in a custom rule. A
+    // non-null pointer with the same type information may require the body.
+    std::vector<unsigned> nullRuleArgs;
+
     inline bool operator<(const ForwardCacheKey &rhs) const {
       if (todiff < rhs.todiff)
         return true;
       if (rhs.todiff < todiff)
         return false;
+
+      if (nullRuleArgs != rhs.nullRuleArgs)
+        return nullRuleArgs < rhs.nullRuleArgs;
 
       if (retType < rhs.retType)
         return true;

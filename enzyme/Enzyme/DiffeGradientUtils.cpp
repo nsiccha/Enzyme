@@ -780,7 +780,11 @@ DiffeGradientUtils::addToDiffe(Value *val, Value *dif, IRBuilder<> &BuilderM,
     }
     // An integer has no derivative. As an argument of a function that is called
     // through a pointer it can still have a place for one.
-    if (!addingType && isa<Argument>(val) && idxs.empty() &&
+    // With several directions the first index selects a lane, not a
+    // component of the argument. Keep the check for whole arguments only.
+    if (!addingType && isa<Argument>(val) &&
+        (idxs.empty() || (getWidth() > 1 && idxs.size() == 1 &&
+                          val->getType()->isIntegerTy())) &&
         TR.query(val)[{-1}] == BaseType::Integer)
       return addedSelects;
     if (!addingType) {

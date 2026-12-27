@@ -199,5 +199,6 @@ declare void @__enzyme_autodiff(...)
 ; GLOBAL: Enzyme: Cannot use the custom rule of twice for several shadows at once (enzyme_width).
 ; GLOBAL-NEXT: The augmented forward pass twice_aug reads and writes the global variable calls.
 
-; CONSTANT: Enzyme: Cannot use the custom rule of coef for several shadows at once (enzyme_width).
-; CONSTANT-NEXT: The reverse pass coef_rev reads and writes the memory of parameter 1 (c).
+; The constant argument is invalid even for a single lane.
+; CONSTANT: Enzyme: Cannot use the custom rule of coef where parameter 1 (c) points to constant memory.
+; CONSTANT-SAME: the reverse pass coef_rev gets the address of c itself as dc. It writes there without a check
