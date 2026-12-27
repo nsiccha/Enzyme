@@ -20,6 +20,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/IR/Argument.h"
 #include "llvm/IR/InstrTypes.h"
+#include "llvm/IR/Module.h"
 
 #include "Utils.h"
 
@@ -66,16 +67,43 @@ public:
   /// Whether the function of arg may hand arg to a rule that uses the primal.
   bool usesPrimal(const llvm::Argument &arg);
 
+  /// Whether a registered rule receives the primal of operand idx of the call.
+  bool receivesPrimal(const llvm::CallBase &call, unsigned idx);
+
+  /// Whether the augmented forward pass of a registered rule may keep the
+  /// address of the primal of operand idx of the call, in its tape for example,
+  /// instead of only using it while it runs. The memory then has to stay at
+  /// that address until the reverse pass is done with it.
+  bool keepsPrimal(const llvm::CallBase &call, unsigned idx);
+
+  /// Whether a registered rule may come by the address that is used here other
+  /// than as an operand of the user: from what the user returns, or from memory
+  /// that the user stores it in, such as a struct or the captures of a lambda.
+  bool findsPrimal(const llvm::Use &use);
+
+  /// Whether the module has registered rules.
+  bool hasRules(const llvm::Module &M);
+
   /// Forget all answers.
   void clear();
 
 private:
+  /// Whether the derivative of the call may run a registered rule.
+  bool runsRule(const llvm::CallBase &call);
+
   using Answers = llvm::DenseMap<const llvm::Argument *, bool>;
   /// For the parameters of functions that have a rule: whether it only looks at
   /// the shadow.
   Answers looks;
   Answers shadows;
   Answers primals;
+  /// For the parameters of functions that have a rule: whether it may keep the
+  /// address of the primal.
+  Answers keeps;
+  Answers rulePrimals;
+  Answers keptPrimals;
+  llvm::DenseMap<const llvm::Function *, bool> ruleRunners;
+  llvm::DenseMap<const llvm::Module *, bool> modules;
 };
 
 #endif // ENZYME_RULE_ARGUMENTS_H

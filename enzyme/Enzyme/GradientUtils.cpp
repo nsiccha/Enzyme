@@ -281,7 +281,7 @@ GradientUtils::GradientUtils(
     if (nArg &&
         (newFunc->hasParamAttribute(nArg->getArgNo(), Attribute::WriteOnly) ||
          newFunc->hasParamAttribute(nArg->getArgNo(), Attribute::ReadNone)) &&
-        Logic.RuleArgs.usesPrimal(oArg)) {
+        Logic.PPC.RuleArgs.usesPrimal(oArg)) {
       nArg->removeAttr(Attribute::WriteOnly);
       nArg->removeAttr(Attribute::ReadNone);
     }
@@ -12219,6 +12219,8 @@ void GradientUtils::computeForwardingProperties(
   SmallVector<Instruction *, 1> shadowPointerLoads;
   // A call that runs a custom rule which only looks at the shadow of V.
   CallInst *ruleLooksAtShadow = nullptr;
+  // A call that runs a custom rule which may keep the address of V.
+  CallInst *ruleKeepsAddress = nullptr;
 
   std::set<std::pair<Instruction *, Value *>> seen;
   SmallVector<std::pair<Instruction *, Value *>, 1> todo;
@@ -12444,13 +12446,16 @@ void GradientUtils::computeForwardingProperties(
           storingOps.insert(cur);
         }
 
+        if (!ruleKeepsAddress && Logic.PPC.RuleArgs.keepsPrimal(*CI, idx))
+          ruleKeepsAddress = CI;
+
         // Consider shadow memory now.
         //
         // A custom rule receives the shadow in the forward pass too. Unless it
         // only looks at it there, it must find the same one in the reverse
         // pass.
         if (shadowpromotable && !isConstantValue(V)) {
-          auto use = Logic.RuleArgs.shadowUse(*CI, idx);
+          auto use = Logic.PPC.RuleArgs.shadowUse(*CI, idx);
           if (use == RuleArguments::Use::Looks) {
             ruleLooksAtShadow = CI;
           } else if (use == RuleArguments::Use::Keeps) {
@@ -12535,6 +12540,26 @@ void GradientUtils::computeForwardingProperties(
         return;
       }
     }
+  }
+
+  // Rebuilding V in the reverse pass makes new memory for it, except in
+  // combined mode outside of loops. A custom rule that kept the address of V
+  // would then read memory that has been given back, so keep V itself instead.
+  // An allocation that several iterations of a loop write (outer without
+  // AllocationLoop) is left alone: the program overwrites it, and no address
+  // can bring back what it held (see separateSlotsOfRuleArguments for the
+  // variables that only share a slot). Objects of Julia live for as long as the
+  // tape refers to them.
+  bool isJuliaObject = EnzymeJuliaAddrLoad && V->getType()->isPointerTy() &&
+                       V->getType()->getPointerAddressSpace() == 10;
+  bool remadeElsewhere =
+      AllocationLoop || (!outer && mode != DerivativeMode::ReverseModeCombined);
+  if (ruleKeepsAddress && promotable && isa<CallInst>(V) && !isJuliaObject &&
+      remadeElsewhere) {
+    promotable = false;
+    EmitWarning(
+        "NotPromotable", *ruleKeepsAddress, " Could not promote allocation ",
+        *V, " whose address a custom rule may keep from ", *ruleKeepsAddress);
   }
 
   // The reverse of a loop takes a shadow that the primal initializes from the

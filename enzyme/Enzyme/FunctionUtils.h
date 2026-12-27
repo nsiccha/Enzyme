@@ -40,6 +40,7 @@
 #include "SCEV/ScalarEvolutionExpander.h"
 #endif
 
+#include "RuleArguments.h"
 #include "Utils.h"
 
 #include "llvm/Analysis/AliasAnalysis.h"
@@ -252,6 +253,9 @@ public:
 
   std::map<std::pair<llvm::Function *, DerivativeMode>, llvm::Function *> cache;
   std::map<llvm::Function *, llvm::Function *> CloneOrigin;
+
+  /// Which arguments custom rules may receive.
+  RuleArguments RuleArgs;
 
   llvm::Function *preprocessForClone(llvm::Function *F, DerivativeMode mode);
 

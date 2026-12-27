@@ -7223,7 +7223,7 @@ public:
         for (auto ty : PrimalParamAttrsToPreserve)
           if (call.getAttributes().hasParamAttr(i, ty)) {
             if ((ty == Attribute::WriteOnly || ty == Attribute::ReadNone) &&
-                gutils->Logic.RuleArgs.usesPrimal(call, i))
+                gutils->Logic.PPC.RuleArgs.usesPrimal(call, i))
               continue;
             auto attr = call.getAttributes().getParamAttr(i, ty);
             structAttrs[args.size()].push_back(attr);
@@ -7252,7 +7252,7 @@ public:
 
         if (shouldDisableNoWrite(&call) ||
             (writeOnlyNoCapture &&
-             gutils->Logic.RuleArgs.usesPrimal(call, i)))
+             gutils->Logic.PPC.RuleArgs.usesPrimal(call, i)))
           writeOnlyNoCapture = false;
 
         auto argTy =
@@ -7535,7 +7535,7 @@ public:
       for (auto ty : PrimalParamAttrsToPreserve)
         if (call.getAttributes().hasParamAttr(i, ty)) {
           if ((ty == Attribute::WriteOnly || ty == Attribute::ReadNone) &&
-              gutils->Logic.RuleArgs.usesPrimal(call, i))
+              gutils->Logic.PPC.RuleArgs.usesPrimal(call, i))
             continue;
           auto attr = call.getAttributes().getParamAttr(i, ty);
           structAttrs[pre_args.size()].push_back(attr);
@@ -7558,7 +7558,7 @@ public:
 
       if (shouldDisableNoWrite(&call) ||
           (writeOnlyNoCapture &&
-           gutils->Logic.RuleArgs.usesPrimal(call, i))) {
+           gutils->Logic.PPC.RuleArgs.usesPrimal(call, i))) {
         writeOnlyNoCapture = false;
         readNoneNoCapture = false;
       }

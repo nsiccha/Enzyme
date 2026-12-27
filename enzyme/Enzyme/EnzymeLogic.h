@@ -52,7 +52,6 @@
 #include "FunctionUtils.h"
 #include "TraceUtils.h"
 #include "TypeAnalysis/TypeAnalysis.h"
-#include "RuleArguments.h"
 #include "Utils.h"
 
 extern "C" {
@@ -610,9 +609,6 @@ public:
   };
   /// The answers of DifferentialUseAnalysis::reverseIgnoresPrimalArgument.
   IgnoredPrimalMap IgnoredPrimalArguments;
-
-  /// Which arguments custom rules may receive.
-  RuleArguments RuleArgs;
 
   /// The local shadows created for each global. Once the global gets a shadow
   /// global, they are replaced by it, so all derivatives of the global agree.

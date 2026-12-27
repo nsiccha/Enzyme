@@ -742,6 +742,257 @@ void RecursivelyReplaceAddressSpace(Value *AI, Value *rep, bool legal) {
   RecursivelyReplaceAddressSpace(Todo, toErase, legal);
 }
 
+/// A use of a stack slot's address, or of an address computed from it.
+struct SlotUse {
+  Use *use;
+  /// Where the address is used: the user, or for a phi the end of the block
+  /// that the address comes from.
+  Instruction *at;
+  /// Whether the address is that of this slot in any case, rather than one that
+  /// a phi or a select chose.
+  bool direct;
+  /// Whether a registered custom rule may receive the address from here.
+  bool received;
+  /// Whether the slot has to stay where it is until the reverse pass is done
+  /// with it: the rule, or anyone else, may have kept the address, or the slot
+  /// itself holds an address, whose shadow only the forward pass stores.
+  bool kept;
+};
+
+/// The accesses of one variable of the program that lives in a stack slot: its
+/// llvm.lifetime.start, and the uses of the slot that it reaches before the
+/// slot is given back or handed to the next variable.
+struct SlotLifetime {
+  IntrinsicInst *start;
+  SmallVector<SlotUse, 8> uses;
+};
+
+static bool containsPointer(Type *T);
+
+/// Whether memory that the program allocates as, or stores, a T may hold an
+/// address. An array of bytes may stand for a struct that LLVM has split.
+static bool typeMayHoldAddress(Type *T) {
+  if (auto ST = dyn_cast<StructType>(T))
+    return llvm::any_of(ST->elements(), typeMayHoldAddress);
+  if (auto AT = dyn_cast<ArrayType>(T))
+    return typeMayHoldAddress(AT->getElementType()) ||
+           (AT->getElementType()->isIntegerTy(8) && AT->getNumElements() >= 8);
+  return containsPointer(T);
+}
+
+/// Whether the use of an address only compares it or accesses the memory there.
+static bool onlyAccessesSlot(const Use &use) {
+  auto user = use.getUser();
+  if (isa<CmpInst>(user) || isa<LoadInst>(user))
+    return true;
+  if (isa<StoreInst>(user))
+    return use.getOperandNo() == StoreInst::getPointerOperandIndex();
+  return (isa<AtomicRMWInst>(user) || isa<AtomicCmpXchgInst>(user)) &&
+         use.getOperandNo() == 0;
+}
+
+/// Whether V only computes an address from its first operand.
+static bool computesSlotAddress(const Value *V) {
+  return isa<GetElementPtrInst>(V) || isa<BitCastInst>(V) ||
+         isa<AddrSpaceCastInst>(V);
+}
+
+/// The lifetimes of the variables that share the slot AI, if a registered
+/// custom rule receives the address of one and every use of the slot belongs to
+/// exactly one of them. Empty otherwise.
+static SmallVector<SlotLifetime, 4> getSlotLifetimes(AllocaInst *AI,
+                                                     RuleArguments &RuleArgs) {
+  SmallVector<SlotLifetime, 4> lifetimes;
+  // What happens to the slot in each block, in order: the start of a lifetime,
+  // its end, or another use.
+  DenseMap<BasicBlock *, SmallVector<SlotUse, 4>> events;
+  SmallPtrSet<const Instruction *, 4> starts;
+  SmallPtrSet<const Instruction *, 4> chosen;
+  SmallVector<std::pair<Value *, bool>, 4> todo = {{AI, true}};
+  size_t numUses = 0;
+  bool received = false;
+  const bool holdsAddress = typeMayHoldAddress(AI->getAllocatedType());
+  while (!todo.empty()) {
+    auto [ptr, direct] = todo.pop_back_val();
+    for (Use &use : ptr->uses()) {
+      auto user = cast<Instruction>(use.getUser());
+      if (computesSlotAddress(user)) {
+        if (use.getOperandNo() != 0)
+          return {};
+        todo.push_back({user, direct});
+        continue;
+      }
+      SlotUse event = {&use, user, direct, false, holdsAddress};
+      if (isa<PHINode>(user) || isa<SelectInst>(user)) {
+        if (auto phi = dyn_cast<PHINode>(user)) {
+          BasicBlock *from = phi->getIncomingBlock(use);
+          // A phi takes the same address on each edge from one block.
+          if (llvm::count(phi->blocks(), from) != 1)
+            return {};
+          event.at = from->getTerminator();
+        }
+        if (chosen.insert(user).second)
+          todo.push_back({user, false});
+      } else if (auto II = dyn_cast<IntrinsicInst>(user)) {
+        if (II->getIntrinsicID() == Intrinsic::lifetime_start) {
+          if (ptr->stripPointerCasts() != AI)
+            return {};
+          starts.insert(II);
+          lifetimes.push_back({II, {}});
+        }
+      } else if (auto CB = dyn_cast<CallBase>(user);
+                 CB && CB->isArgOperand(&use)) {
+        unsigned idx = CB->getArgOperandNo(&use);
+        event.received =
+            RuleArgs.receivesPrimal(*CB, idx) || RuleArgs.findsPrimal(use);
+        event.kept |= !isNoCapture(CB, idx) || RuleArgs.keepsPrimal(*CB, idx);
+      } else if (!onlyAccessesSlot(use)) {
+        event.received = RuleArgs.findsPrimal(use);
+        event.kept = true;
+      } else if (auto store = dyn_cast<StoreInst>(user)) {
+        event.kept |= typeMayHoldAddress(store->getValueOperand()->getType());
+      }
+      received |= event.received;
+      events[event.at->getParent()].push_back(event);
+      numUses++;
+    }
+  }
+  if (!received || lifetimes.empty())
+    return {};
+
+  for (auto &pair : events)
+    llvm::stable_sort(pair.second, [](const SlotUse &L, const SlotUse &R) {
+      return L.at != R.at && L.at->comesBefore(R.at);
+    });
+
+  // Follow each lifetime from its start to where the slot is given back or
+  // starts another one. No other lifetime may reach the uses on the way.
+  DenseMap<const Use *, size_t> owner;
+  for (size_t i = 0; i < lifetimes.size(); i++) {
+    SmallPtrSet<BasicBlock *, 4> seen;
+    SmallVector<std::pair<BasicBlock *, Instruction *>, 4> blocks = {
+        {lifetimes[i].start->getParent(), lifetimes[i].start}};
+    while (!blocks.empty()) {
+      auto [BB, after] = blocks.pop_back_val();
+      bool ended = false;
+      auto found = events.find(BB);
+      if (found != events.end())
+        for (const SlotUse &event : found->second) {
+          if (after && !after->comesBefore(event.at))
+            continue;
+          if (starts.count(event.at)) {
+            ended = true;
+            break;
+          }
+          auto [it, inserted] = owner.try_emplace(event.use, i);
+          if (inserted)
+            lifetimes[i].uses.push_back(event);
+          else if (it->second != i)
+            return {};
+          auto II = dyn_cast<IntrinsicInst>(event.at);
+          if (II && II->getIntrinsicID() == Intrinsic::lifetime_end) {
+            ended = true;
+            break;
+          }
+        }
+      if (!ended)
+        for (BasicBlock *next : successors(BB))
+          if (seen.insert(next).second)
+            blocks.push_back({next, nullptr});
+    }
+  }
+  if (owner.size() + starts.size() != numUses)
+    return {};
+  return lifetimes;
+}
+
+/// Make a direct use refer to the same place in slot as it does in the slot its
+/// address is computed from.
+static void moveUseToSlot(const SlotUse &use, AllocaInst *slot) {
+  SmallVector<Instruction *, 2> chain;
+  Value *ptr = use.use->get();
+  while (!isa<AllocaInst>(ptr)) {
+    chain.push_back(cast<Instruction>(ptr));
+    ptr = chain.back()->getOperand(0);
+  }
+  Value *moved = slot;
+  for (Instruction *I : llvm::reverse(chain)) {
+    Instruction *copy = I->clone();
+    copy->setOperand(0, moved);
+    insertBeforeInst(copy, use.at);
+    moved = copy;
+  }
+  use.use->set(moved);
+}
+
+/// Variables whose scopes do not overlap share a stack slot: those of the
+/// iterations of a loop, and those of an unrolled one. A custom rule that
+/// receives the address of a variable knows nothing of the others. To the
+/// reverse pass of the rule the memory has to hold what this variable held, and
+/// an address that the augmented forward pass kept has to be the one of this
+/// variable. So give each of them a slot of its own.
+///
+/// The reverse pass writes the variable of each iteration into the slot again.
+/// That is not enough if the slot has to stay where it is (SlotUse::kept), and
+/// it cannot if a phi or a select chooses between the slot and another one.
+/// Then make the slot where the lifetime starts, so that each iteration has its
+/// own (see UpgradeAllocasToMallocs).
+static void separateSlotsOfRuleArguments(Function *NewF,
+                                         RuleArguments &RuleArgs) {
+  if (!RuleArgs.hasRules(*NewF->getParent()))
+    return;
+  SmallVector<AllocaInst *, 4> slots;
+  for (Instruction &I : NewF->getEntryBlock())
+    if (auto AI = dyn_cast<AllocaInst>(&I))
+      if (AI->isStaticAlloca() && !AI->isSwiftError())
+        slots.push_back(AI);
+
+  std::optional<DominatorTree> DT;
+  std::optional<LoopInfo> LI;
+  for (AllocaInst *AI : slots) {
+    auto lifetimes = getSlotLifetimes(AI, RuleArgs);
+    if (lifetimes.empty())
+      continue;
+    if (!DT) {
+      DT.emplace(*NewF);
+      LI.emplace(*DT);
+    }
+
+    SmallVector<WeakTrackingVH, 4> addresses;
+    bool first = true;
+    for (SlotLifetime &lifetime : lifetimes) {
+      Instruction *start = lifetime.start;
+      bool perIteration =
+          LI->getLoopFor(start->getParent()) &&
+          llvm::any_of(lifetime.uses,
+                       [](const SlotUse &use) { return use.received; }) &&
+          llvm::any_of(
+              lifetime.uses,
+              [](const SlotUse &use) { return use.kept || !use.direct; }) &&
+          llvm::all_of(lifetime.uses, [&](const SlotUse &use) {
+            return !use.direct || DT->dominates(start, use.at);
+          });
+      if (!perIteration && first) {
+        first = false;
+        continue;
+      }
+      auto slot = cast<AllocaInst>(AI->clone());
+      slot->setName(AI->getName());
+      insertBeforeInst(slot, perIteration ? start : AI->getNextNode());
+      Use &marked = start->getOperandUse(cast<CallBase>(start)->arg_size() - 1);
+      lifetime.uses.push_back({&marked, start, true, false, false});
+      for (const SlotUse &use : lifetime.uses) {
+        if (!use.direct)
+          continue;
+        if (use.use->get() != AI)
+          addresses.push_back(use.use->get());
+        moveUseToSlot(use, slot);
+      }
+    }
+    RecursivelyDeleteTriviallyDeadInstructionsPermissive(addresses);
+  }
+}
+
 /// Convert necessary stack allocations into mallocs for use in the reverse
 /// pass. Specifically if we're not topLevel all allocations must be upgraded
 /// Even if topLevel any allocations that aren't in the entry block (and
@@ -6207,6 +6458,7 @@ Function *PreProcessCache::preprocessForClone(Function *F,
       mode == DerivativeMode::ReverseModeCombined) {
     // For subfunction calls upgrade stack allocations to mallocs
     // to ensure availability in the reverse pass
+    separateSlotsOfRuleArguments(NewF, RuleArgs);
     auto unreachable = getGuaranteedUnreachable(NewF);
     UpgradeAllocasToMallocs(NewF, mode, unreachable);
   }
@@ -7097,6 +7349,7 @@ void PreProcessCache::clear() {
   FAM.clear();
   MAM.clear();
   cache.clear();
+  RuleArgs.clear();
 }
 
 // Returns if a is guaranteed to be equivalent to not b

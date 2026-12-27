@@ -133,6 +133,18 @@ bool DifferentialUseAnalysis::is_use_directly_needed_in_reverse(
         }
       }
 
+      // A custom rule that finds the address where it is stored may access the
+      // memory there in the reverse pass.
+      if (SI->getValueOperand() == val && !val->getType()->isFPOrFPVectorTy() &&
+          TR.anyPointer(const_cast<Value *>(val)) &&
+          gutils->Logic.PPC.RuleArgs.findsPrimal(SI->getOperandUse(0))) {
+        if (EnzymePrintDiffUse)
+          llvm::errs() << " Need direct primal of " << *val
+                       << " in reverse as a rule may load it from " << *user
+                       << "\n";
+        return true;
+      }
+
       // And runtime activity updates
       if (gutils->runtimeActivity && SI->getPointerOperand() == val) {
         auto &DL = gutils->newFunc->getParent()->getDataLayout();
@@ -733,7 +745,7 @@ bool DifferentialUseAnalysis::is_use_directly_needed_in_reverse(
             break;
           }
           if (!isWriteOnly(CI, i) ||
-              gutils->Logic.RuleArgs.usesPrimal(*CI, i)) {
+              gutils->Logic.PPC.RuleArgs.usesPrimal(*CI, i)) {
             writeOnlyNoCapture = false;
             break;
           }
