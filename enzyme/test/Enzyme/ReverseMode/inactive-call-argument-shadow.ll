@@ -38,7 +38,7 @@ entry:
   %d = load ptr, ptr %w, align 8
   %d1 = getelementptr inbounds ptr, ptr %d, i64 1
   store ptr %p, ptr %d1, align 8
-  
+
   %r = call double @total(ptr %a, ptr %x)
   ret double %r
 }
