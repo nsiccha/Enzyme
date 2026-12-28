@@ -9662,7 +9662,7 @@ public:
       }
     }
 
-    // An argument that MixedArgumentSplitter did not split: the callee is only
+    // An argument that MixedCallSplitter did not split: the callee is only
     // known when the program runs, or the argument holds a number in a vector
     // of integers, for example. A custom rule decides itself what it does with
     // the number.

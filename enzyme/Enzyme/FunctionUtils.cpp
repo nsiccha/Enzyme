@@ -5973,7 +5973,11 @@ namespace {
 /// `{ double, ptr }` or a `struct { float v; int n; }` that is passed as an
 /// i64, as an argument of its own. An argument is differentiated as a whole,
 /// either with a shadow or with an adjoint, and neither fits such a one.
-class MixedArgumentSplitter {
+///
+/// The same holds for a result. If the caller uses both a pointer and a number
+/// of it, the function hands back the number in memory of the caller instead,
+/// whose shadow takes the adjoint.
+class MixedCallSplitter {
   /// One floating-point number among the bits of a value.
   struct Number {
     uint64_t at;
@@ -6054,9 +6058,9 @@ class MixedArgumentSplitter {
     return IT ? IT->getBitWidth() : 0;
   }
 
-  /// The numbers that `F` takes out of the `bits` bits at `path` of its
-  /// argument `arg`.
-  void numbersTaken(Argument *arg, ArrayRef<unsigned> path, uint64_t bits,
+  /// The numbers that a function takes out of the `bits` bits at `path` of its
+  /// argument, or of the result of a call, `arg`.
+  void numbersTaken(Value *arg, ArrayRef<unsigned> path, uint64_t bits,
                     SmallVectorImpl<Number> &numbers) const {
     std::set<Place> seen;
     SmallVector<Place, 8> todo;
@@ -6256,9 +6260,23 @@ class MixedArgumentSplitter {
     }
   }
 
+  /// Whether an attribute of this kind, of a function or of its result, still
+  /// holds or can be dropped (withSlot) if the function takes one more
+  /// argument. enzyme_parmremove lists arguments that the function no longer
+  /// takes, by the places they had. Derivatives have it, too.
+  static bool allowsLastArgument(StringRef kind) {
+    return startsWith(kind, "enzymejl_") || kind == "enzyme_type" ||
+           kind == "enzyme_ta_norecur" ||
+           kind == "enzyme_no_escaping_allocation" ||
+           kind == "enzyme_parmremove" || kind == "enzyme_lowered_convention" ||
+           kind == "enzyme_shouldrecompute";
+  }
+
   /// Whether `call` may pass the arguments of `called` in pieces: its body is
   /// what gets differentiated, and nothing refers to its arguments by number.
-  bool mayTakePieces(const CallInst &call, const Function &called) const {
+  /// If only a last argument is added, the others keep their numbers.
+  bool mayTakePieces(const CallInst &call, const Function &called,
+                     bool onlyAddsLast = false) const {
     if (called.isDeclaration() || called.isIntrinsic() || called.isVarArg() ||
         call.isMustTailCall() ||
         call.getFunctionType() != called.getValueType())
@@ -6278,6 +6296,10 @@ class MixedArgumentSplitter {
           if (!attr.isStringAttribute())
             continue;
           auto kind = attr.getKindAsString();
+          if (onlyAddsLast && ((i != AttributeList::FunctionIndex &&
+                                i != AttributeList::ReturnIndex) ||
+                               allowsLastArgument(kind)))
+            continue;
           if ((startsWith(kind, "enzyme") || startsWith(kind, "implements")) &&
               kind != "enzyme_ReadOnlyOrThrow" &&
               kind != "enzyme_LocalReadOnlyOrThrow" &&
@@ -6671,8 +6693,237 @@ class MixedArgumentSplitter {
     RecursivelyDeleteTriviallyDeadInstructionsPermissive(unused);
   }
 
+  /// Whether anything uses the part of `whole` at `path`. An insertvalue that
+  /// replaces the part does not. takeNumbersFromMemory leaves one if the result
+  /// is used as a whole. If it counted as a use, the call in the copy of a
+  /// recursive function would be changed again and again.
+  static bool isUsed(Value *whole, ArrayRef<unsigned> path) {
+    auto holdsPart = [&](ArrayRef<unsigned> at) {
+      return at.size() <= path.size() &&
+             std::equal(at.begin(), at.end(), path.begin());
+    };
+    for (auto &use : whole->uses()) {
+      auto user = use.getUser();
+      if (auto EV = dyn_cast<ExtractValueInst>(user)) {
+        if (!EV->use_empty() && holdsPart(EV->getIndices()))
+          return true;
+        continue;
+      }
+      auto IV = dyn_cast<InsertValueInst>(user);
+      if (!IV ||
+          use.getOperandNo() != InsertValueInst::getAggregateOperandIndex())
+        return true;
+      if (!holdsPart(IV->getIndices()) && isUsed(IV, path))
+        return true;
+    }
+    return false;
+  }
+
+  /// The parts of the result of `call` that `called` has to hand back in
+  /// memory: the numbers, if the caller uses one of them and a pointer. An
+  /// integer that holds a number counts as one.
+  Pieces numbersBesidePointer(CallInst &call, Function &called) const {
+    if (!call.getType()->isAggregateType())
+      return {};
+    Pieces scalars;
+    SmallVector<unsigned, 2> path;
+    if (!scalarsOf(call.getType(), path, scalars, DL))
+      return {};
+    Pieces numbers;
+    bool number = false, pointer = false;
+    for (auto &scalar : scalars) {
+      if (scalar.type->isPtrOrPtrVectorTy()) {
+        pointer |= isUsed(&call, scalar.path);
+        continue;
+      }
+      if (!scalar.type->isFPOrFPVectorTy()) {
+        SmallVector<Number, 2> held;
+        if (widthOf(scalar.type) > 16) {
+          numbersPut(&call, scalar.path, scalar.bits, held);
+          numbersTaken(&call, scalar.path, scalar.bits, held);
+        }
+        if (held.empty())
+          continue;
+      }
+      number |= isUsed(&call, scalar.path);
+      numbers.push_back(scalar);
+    }
+    if (!number || !pointer)
+      return {};
+    // Nothing may come between a call that must be a tail call and the return.
+    for (auto &BB : called)
+      if (BB.getTerminatingMustTailCall())
+        return {};
+    return numbers;
+  }
+
+  /// The attributes of a function, or of a call of it, with `slot` for one more
+  /// argument, to which the function writes.
+  static AttributeList withSlot(LLVMContext &C, AttributeList old,
+                                unsigned args, AttributeSet slot) {
+    SmallVector<AttributeSet, 8> params;
+    for (unsigned i = 0; i < args; i++)
+      params.push_back(old.getParamAttrs(i));
+    params.push_back(slot);
+    auto attrs = allowArgumentMemoryWrites(
+        C, AttributeList::get(C, old.getFnAttrs(), old.getRetAttrs(), params));
+    for (unsigned i = 0; i < args; i++)
+      attrs = attrs.removeParamAttribute(C, i, Attribute::Returned);
+#if LLVM_VERSION_MAJOR >= 17
+    attrs = attrs.removeRetAttribute(C, Attribute::NoFPClass);
+#endif
+    for (auto kind : {"enzyme_ReadOnlyOrThrow", "enzyme_LocalReadOnlyOrThrow",
+                      "enzyme_shouldrecompute"})
+      attrs = attrs.removeFnAttribute(C, kind);
+    return attrs.removeFnAttribute(C, Attribute::Speculatable);
+  }
+
+  static bool samePlaces(const Pieces &a, const Pieces &b) {
+    if (a.size() != b.size())
+      return false;
+    for (unsigned i = 0; i < a.size(); i++)
+      if (a[i].path != b[i].path)
+        return false;
+    return true;
+  }
+
+  /// The function that does what `F` does, but stores `numbers` of its result
+  /// to a `T` that its last argument points to, and returns zero for them.
+  Function *storingNumbers(Function &F, const Pieces &numbers, StructType *T,
+                           Type *slotType, AttributeSet slotAttrs,
+                           std::map<Function *, Function *> &CloneOrigin) {
+    std::string name = "preprocess_numbers";
+    for (auto &number : numbers) {
+      name += "_";
+      for (unsigned i : number.path)
+        name += "." + std::to_string(i);
+    }
+    name += "_" + F.getName().str();
+    if (auto made = F.getParent()->getFunction(name)) {
+      auto from = CloneOrigin.find(made);
+      if (from != CloneOrigin.end() && from->second == &F)
+        return made;
+    }
+    SmallVector<Type *, 8> types(F.getFunctionType()->params().begin(),
+                                 F.getFunctionType()->params().end());
+    types.push_back(slotType);
+    auto FT = FunctionType::get(F.getReturnType(), types, /*isVarArg*/ false);
+    auto NewF = Function::Create(FT, F.getLinkage(), name, F.getParent());
+    ValueToValueMapTy VMap;
+    for (auto &arg : F.args()) {
+      auto to = NewF->getArg(arg.getArgNo());
+      to->setName(arg.getName());
+      VMap[&arg] = to;
+    }
+    auto slot = NewF->getArg(F.arg_size());
+    slot->setName("numbers");
+
+    SmallVector<ReturnInst *, 4> Returns;
+    CloneFunctionInto(NewF, &F, VMap, CloneFunctionChangeType::LocalChangesOnly,
+                      Returns, "", nullptr);
+    resetClonedGUID(NewF);
+    dropPreservedLinkage(NewF);
+    NewF->setLinkage(Function::InternalLinkage);
+    NewF->setVisibility(GlobalValue::DefaultVisibility);
+    NewF->setComdat(nullptr);
+    NewF->setAttributes(
+        withSlot(F.getContext(), F.getAttributes(), F.arg_size(), slotAttrs));
+    CloneOrigin[NewF] = &F;
+
+    Pieces scalars;
+    SmallVector<unsigned, 2> path;
+    scalarsOf(F.getReturnType(), path, scalars, DL);
+    for (auto RI : Returns) {
+      Value *all = RI->getReturnValue();
+      Value *rest = UndefValue::get(all->getType());
+      unsigned n = 0;
+      for (auto &scalar : scalars) {
+        Value *part = scalarOf(all, scalar.path, RI);
+        IRBuilder<> B(RI);
+        if (n < numbers.size() && numbers[n].path == scalar.path) {
+          B.CreateStore(part, B.CreateStructGEP(T, slot, n++));
+          part = Constant::getNullValue(scalar.type);
+        }
+        rest = B.CreateInsertValue(rest, part, scalar.path);
+      }
+      RI->setOperand(0, rest);
+      RecursivelyDeleteTriviallyDeadInstructions(all);
+    }
+    // A recursive function has to stay one: preventTypeAnalysisLoops looks for
+    // calls of the function itself. Without them, each depth of a recursion
+    // that counts from a constant would get its own derivative.
+    SmallVector<CallInst *, 4> recursive;
+    for (auto &I : instructions(NewF))
+      if (auto CI = dyn_cast<CallInst>(&I))
+        if (CI->getCalledFunction() == &F &&
+            mayTakePieces(*CI, F, /*onlyAddsLast*/ true) &&
+            samePlaces(numbersBesidePointer(*CI, F), numbers))
+          recursive.push_back(CI);
+    for (auto CI : recursive)
+      takeNumbersFromMemory(CI, numbers, CloneOrigin, NewF);
+    return NewF;
+  }
+
+  /// Let the function that `CI` calls hand back `numbers` in memory. `storing`
+  /// is the function that does so, if there is one already.
+  void takeNumbersFromMemory(CallInst *CI, const Pieces &numbers,
+                             std::map<Function *, Function *> &CloneOrigin,
+                             Function *storing = nullptr) {
+    auto &F = *CI->getFunction();
+    auto &C = F.getContext();
+    SmallVector<Type *, 2> types;
+    for (auto &number : numbers)
+      types.push_back(number.type);
+    auto T = StructType::get(C, types);
+    IRBuilder<> EB(&F.getEntryBlock(), F.getEntryBlock().begin());
+    auto slot = EB.CreateAlloca(T, nullptr, "numbers");
+
+    AttributeList slotList;
+    for (auto kind : {Attribute::NoAlias, Attribute::NoUndef,
+                      Attribute::NonNull, Attribute::WriteOnly})
+      slotList = slotList.addParamAttribute(C, 0, kind);
+    slotList = slotList.addDereferenceableParamAttr(
+        C, 0, DL.getTypeAllocSize(T).getFixedValue());
+    slotList = slotList.addParamAttribute(
+        C, {0}, Attribute::getWithAlignment(C, slot->getAlign()));
+    auto slotAttrs = addFunctionNoCapture(C, slotList, 0).getParamAttrs(0);
+
+    if (!storing)
+      storing = storingNumbers(*CI->getCalledFunction(), numbers, T,
+                               slot->getType(), slotAttrs, CloneOrigin);
+    SmallVector<Value *, 8> args(CI->args());
+    args.push_back(slot);
+    SmallVector<OperandBundleDef, 1> bundles;
+    CI->getOperandBundlesAsDefs(bundles);
+    IRBuilder<> B(CI);
+    auto call = B.CreateCall(storing, args, bundles);
+    call->setCallingConv(CI->getCallingConv());
+    // A tail call does not use local memory of its caller.
+    call->setTailCallKind(CallInst::TCK_None);
+    call->setAttributes(
+        withSlot(C, CI->getAttributes(), CI->arg_size(), slotAttrs));
+    call->copyMetadata(*CI);
+    call->setDebugLoc(CI->getDebugLoc());
+    call->takeName(CI);
+
+    Value *whole = call;
+    for (unsigned i = 0; i < numbers.size(); i++) {
+      auto number =
+          B.CreateLoad(numbers[i].type, B.CreateStructGEP(T, slot, i));
+      whole = B.CreateInsertValue(whole, number, numbers[i].path);
+    }
+    for (auto U : llvm::make_early_inc_range(CI->users()))
+      if (auto EV = dyn_cast<ExtractValueInst>(U)) {
+        EV->replaceAllUsesWith(scalarOf(whole, EV->getIndices(), EV));
+        EV->eraseFromParent();
+      }
+    CI->replaceAllUsesWith(whole);
+    CI->eraseFromParent();
+    RecursivelyDeleteTriviallyDeadInstructions(whole);
+  }
+
 public:
-  MixedArgumentSplitter(const DataLayout &DL, TargetLibraryInfo &TLI)
+  MixedCallSplitter(const DataLayout &DL, TargetLibraryInfo &TLI)
       : DL(DL), TLI(TLI) {}
 
   /// Change the calls in `F`. Returns whether there were any to change.
@@ -6727,6 +6978,20 @@ public:
       CI->replaceAllUsesWith(call);
       CI->eraseFromParent();
       RecursivelyDeleteTriviallyDeadInstructionsPermissive(unused);
+      changed = true;
+    }
+
+    calls.clear();
+    for (auto &I : instructions(F))
+      if (auto CI = dyn_cast<CallInst>(&I))
+        if (auto called = CI->getCalledFunction())
+          if (mayTakePieces(*CI, *called, /*onlyAddsLast*/ true))
+            calls.push_back(CI);
+    for (auto CI : calls) {
+      auto numbers = numbersBesidePointer(*CI, *CI->getCalledFunction());
+      if (numbers.empty())
+        continue;
+      takeNumbersFromMemory(CI, numbers, CloneOrigin);
       changed = true;
     }
     return changed;
@@ -6835,8 +7100,8 @@ Function *PreProcessCache::preprocessForClone(Function *F,
 
   if (mode != DerivativeMode::ForwardMode &&
       mode != DerivativeMode::ForwardModeError && !F->empty()) {
-    MixedArgumentSplitter splitter(F->getParent()->getDataLayout(),
-                                   FAM.getResult<TargetLibraryAnalysis>(*F));
+    MixedCallSplitter splitter(F->getParent()->getDataLayout(),
+                               FAM.getResult<TargetLibraryAnalysis>(*F));
     if (splitter.run(*NewF, CloneOrigin))
       FAM.invalidate(*NewF, PreservedAnalyses::none());
   }

@@ -541,8 +541,7 @@ static void removeRange(std::vector<std::pair<uint64_t, uint64_t>> &ranges,
 // for its call sites: LLVM would otherwise forward the caller's initialization
 // of the sret buffer past the call. Reads are unchanged: a shadow carried in
 // through an enzyme_sret was already read as argument memory.
-static AttributeList allowArgumentMemoryWrites(LLVMContext &Ctx,
-                                               AttributeList Attrs) {
+AttributeList allowArgumentMemoryWrites(LLVMContext &Ctx, AttributeList Attrs) {
 #if LLVM_VERSION_MAJOR >= 16
   if (Attrs.hasFnAttr(Attribute::Memory)) {
     auto ME =
