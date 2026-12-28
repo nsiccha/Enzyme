@@ -343,6 +343,17 @@ static bool hasInterveningMod(Instruction *Start, Instruction *End,
   return false;
 }
 
+// Whether the call writes to no memory that it is given a pointer to.
+static bool onlyReadsArguments(const CallInst *CI) {
+  if (CI->onlyReadsMemory())
+    return true;
+  for (unsigned i = 0; i < CI->arg_size(); ++i)
+    if (CI->getArgOperand(i)->getType()->isPtrOrPtrVectorTy() &&
+        !CI->onlyReadsMemory(i))
+      return false;
+  return true;
+}
+
 // Whether a call that returns a second time, such as `setjmp`, may run before
 // the store. The store can then run again while a handler from before it is
 // still active, so that memory is newer than the value the handler knows.
@@ -524,6 +535,9 @@ bool simplifyGVN(Function &F, DominatorTree &DT, const DataLayout &DL,
       // Step 5: Build map of last store in each block before LI
       DenseMap<BasicBlock *, std::tuple<Instruction *, APInt, uint64_t>>
           LastStoreInBlockBeforeLI;
+      // Whether a store in LI's own block comes after LI, or a call that may
+      // store. In a loop it runs before the LI of the next round.
+      bool StoreBehindLI = false;
       for (auto &[SI, StoreOffset, Size] : AliasingStores) {
         BasicBlock *BB = SI->getParent();
         if (BB == LI->getParent()) {
@@ -533,6 +547,9 @@ bool simplifyGVN(Function &F, DominatorTree &DT, const DataLayout &DL,
             if (!std::get<0>(Entry) || std::get<0>(Entry)->comesBefore(SI)) {
               Entry = {SI, StoreOffset, Size};
             }
+          } else if (!isa<CallInst>(SI) ||
+                     !onlyReadsArguments(cast<CallInst>(SI))) {
+            StoreBehindLI = true;
           }
         } else {
           // For other blocks, take the last store in the block
@@ -625,6 +642,13 @@ bool simplifyGVN(Function &F, DominatorTree &DT, const DataLayout &DL,
         while (!Worklist.empty()) {
           BasicBlock *BB = Worklist.pop_back_val();
 
+          // A loop leads back to LI. A store behind LI then writes what LI
+          // reads in the next round, and it does not dominate LI: bail.
+          if (BB == LIBlock && StoreBehindLI) {
+            Candidate = nullptr;
+            break;
+          }
+
           auto It = LastStoreInBlockBeforeLI.find(BB);
           if (It != LastStoreInBlockBeforeLI.end()) {
             StoreInst *SI = dyn_cast<StoreInst>(std::get<0>(It->second));
@@ -646,6 +670,8 @@ bool simplifyGVN(Function &F, DominatorTree &DT, const DataLayout &DL,
               Candidate = nullptr;
               break;
             }
+            // Whatever ran before this store, LI reads what it wrote.
+            continue;
           }
 
           // Continue BFS
