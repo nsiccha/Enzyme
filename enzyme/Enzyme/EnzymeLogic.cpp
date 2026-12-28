@@ -5758,7 +5758,12 @@ EnzymeLogic::getConstantShadowUses(Function *todiff, RulePass pass,
       rule, pass, std::vector<bool>(constant.begin(), constant.end())}];
   if (rule && uses.empty())
     uses = findConstantShadowUses(
-        *todiff, *rule, constant,
+        *todiff, *rule,
+        pass == RulePass::Reverse
+            ? registeredRule(*todiff,
+                             ruleKind(*todiff, RulePass::Augmented, width))
+            : nullptr,
+        constant,
         ruleTakesShadowArrays(*todiff, pass == RulePass::Forward, width) ? width
                                                                          : 1,
         pass, PPC.FAM);

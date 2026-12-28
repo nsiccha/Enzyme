@@ -20,6 +20,8 @@
 // RUN: %clang -std=c11 -O2 -DCASE=10 %s -S -emit-llvm -o - | %opt - %OPnewLoadEnzyme -passes="preserve-nvvm,enzyme" -S 2>&1 | FileCheck %s --check-prefix=RIGHT
 // RUN: %clang -std=c11 -O0 -DCASE=11 %s -S -emit-llvm -o - | %opt - %OPnewLoadEnzyme -passes="preserve-nvvm,enzyme" -S 2>&1 | FileCheck %s --check-prefix=RIGHT
 // RUN: %clang -std=c11 -O2 -DCASE=11 %s -S -emit-llvm -o - | %opt - %OPnewLoadEnzyme -passes="preserve-nvvm,enzyme" -S 2>&1 | FileCheck %s --check-prefix=RIGHT
+// RUN: %clang -std=c11 -O0 -DCASE=12 %s -S -emit-llvm -o - | not %opt - %OPnewLoadEnzyme -passes="preserve-nvvm,enzyme" -S 2>&1 | FileCheck %s --check-prefix=WRITES
+// RUN: %clang -std=c11 -O2 -DCASE=12 %s -S -emit-llvm -o - | not %opt - %OPnewLoadEnzyme -passes="preserve-nvvm,enzyme" -S 2>&1 | FileCheck %s --check-prefix=WRITES
 
 // These rules compare an address in a shadow with the one in the argument, but
 // still write to constant memory.
@@ -141,6 +143,11 @@ static double total_reverse(double x, Vector *v, Vector *dv, double dres) {
     }
     v->data[0] = scratch[0];
   }
+#elif CASE == 12 // Copies derivatives to where the two are the same.
+  double t[2] = {dres * x, dres * x};
+  dx += dres * (v->data[0] + v->data[1]);
+  if (dv->data == v->data)
+    __builtin_memcpy(dv->data, t, sizeof(t));
 #endif
   return dx;
 }

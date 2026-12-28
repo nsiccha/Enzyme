@@ -20,6 +20,7 @@
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallSet.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/DebugInfoMetadata.h"
@@ -230,6 +231,9 @@ void readPrimalWhereEqual(Function &F, ArrayRef<Pair> Pairs) {
 /// The metadata of the writes that say nothing about the shadow by themselves.
 constexpr char ComparedStore[] = "enzyme_compared";
 
+/// The metadata of what a reverse pass does only if the tape says so.
+constexpr char OnlyByTape[] = "enzyme_only_by_tape";
+
 /// The function that stands for a write to a shadow where that is the argument
 /// itself. Its second parameter says whether a derivative is written.
 constexpr char WriteWhereEqual[] = "enzyme_write_where_equal";
@@ -280,9 +284,11 @@ void showWritesWhereEqual(Function &F, ArrayRef<Pair> Pairs,
           Certain = computedFrom(RMW->getValOperand(), Derivatives);
           if (!Certain && !hasNumber(RMW->getType()))
             continue;
-        } else if (isa<AnyMemIntrinsic>(I)) {
+        } else if (auto MI = dyn_cast<AnyMemIntrinsic>(I)) {
           if (U.getOperandNo() != 0)
             continue;
+          if (auto Copy = dyn_cast<AnyMemTransferInst>(MI))
+            Certain = computedFrom(Copy->getRawSource(), Derivatives);
         } else if (auto CB = dyn_cast<CallBase>(I)) {
           if (isa<IntrinsicInst>(CB) || !CB->isArgOperand(&U) ||
               CB->onlyReadsMemory() ||
@@ -363,6 +369,46 @@ void markComparedStores(Function &F, ArrayRef<Pair> Pairs) {
   }
 }
 
+/// Mark the writes in the reverse pass \p F that happen only if a value that
+/// the augmented pass has kept is zero, or is not. It can say whether a shadow
+/// is the argument itself. \p Tape is the first parameter that holds such
+/// values.
+void markWritesByTape(Function &F, unsigned Tape) {
+  auto isKept = [&](Value *V) {
+    while (isa<CastInst, FreezeInst>(V) || isa<LoadInst>(V))
+      V = cast<Instruction>(V)->getOperand(0);
+    if (auto EV = dyn_cast<ExtractValueInst>(V))
+      V = EV->getAggregateOperand();
+    if (auto GEP = dyn_cast<GetElementPtrInst>(V))
+      V = GEP->getPointerOperand();
+    auto Arg = dyn_cast<Argument>(V);
+    return Arg && Arg->getArgNo() >= Tape;
+  };
+  auto isKeptAnswer = [&](Value *Cond) {
+    Value *V;
+    while (match(Cond, m_Not(m_Value(V))))
+      Cond = V;
+    if (auto Cmp = dyn_cast<ICmpInst>(Cond))
+      return Cmp->isEquality() && isa<Constant>(Cmp->getOperand(1)) &&
+             isKept(Cmp->getOperand(0));
+    return isKept(Cond);
+  };
+  DominatorTree DT(F);
+  auto None = MDNode::get(F.getContext(), {});
+  for (BasicBlock &BB : F) {
+    auto Br = dyn_cast<BranchInst>(BB.getTerminator());
+    if (!Br || !Br->isConditional() ||
+        Br->getSuccessor(0) == Br->getSuccessor(1) ||
+        !isKeptAnswer(Br->getCondition()))
+      continue;
+    for (BasicBlock *Next : Br->successors())
+      for (BasicBlock &To : F)
+        if (DT.dominates(BasicBlockEdge(&BB, Next), &To))
+          for (Instruction &I : To)
+            I.setMetadata(OnlyByTape, None);
+  }
+}
+
 /// Where \p F has found that a shadow is the argument itself, use the latter.
 /// Which of the two it uses there says nothing: the program can mean the
 /// argument, and an earlier optimization can have replaced one by the other.
@@ -416,11 +462,14 @@ SmallVector<WeakTrackingVH, 4> compareAsPrimal(Function &F,
 class UseFinder {
   TargetLibraryInfo &TLI;
   RulePass Pass;
-  bool ReturnsShadow, Compares;
+  bool ReturnsShadow, Compares, MayBeKept = false;
   ConstantShadowUse Result;
 
   void add(ConstantShadowUse::KindTy Kind, const Instruction &I,
            std::string Callee = "") {
+    if (Kind > ConstantShadowUse::Unknown && MayBeKept &&
+        I.getMetadata(OnlyByTape))
+      Kind = ConstantShadowUse::Unknown;
     if (Kind <= Result.Kind)
       return;
     std::string Where;
@@ -474,8 +523,11 @@ public:
       : TLI(TLI), Pass(Pass), ReturnsShadow(ReturnsShadow), Compares(Compares) {
   }
 
-  ConstantShadowUse find(Value *Shadow) {
+  /// What is done with \p Shadow. \p Kept says whether the augmented pass has
+  /// compared it, so that the tape can tell whether it is the argument.
+  ConstantShadowUse find(Value *Shadow, bool Kept) {
     Result = {};
+    MayBeKept = Kept;
     for (Value *V : derivedAddresses(Shadow))
       for (const Use &U : V->uses()) {
         auto I = dyn_cast<Instruction>(U.getUser());
@@ -646,9 +698,25 @@ augmentedShadowWrites(Function &F, Function &Rule, unsigned Width,
   return Result;
 }
 
+/// Whether \p Augmented compares the shadow that is its parameter \p Place with
+/// the argument before. Only then can it keep the answer for the reverse pass.
+static bool comparesShadow(Function &Augmented, unsigned Place) {
+  auto Shadows = derivedAddresses(Augmented.getArg(Place)),
+       Primals = derivedAddresses(Augmented.getArg(Place - 1));
+  for (Instruction &I : instructions(Augmented)) {
+    if (!isa<ICmpInst, BinaryOperator>(I))
+      continue;
+    Value *A = I.getOperand(0), *B = I.getOperand(1);
+    if ((Shadows.count(A) && Primals.count(B)) ||
+        (Shadows.count(B) && Primals.count(A)))
+      return true;
+  }
+  return false;
+}
+
 SmallVector<ConstantShadowUse, 4>
-findConstantShadowUses(Function &F, Function &Rule, ArrayRef<bool> Constant,
-                       unsigned Width, RulePass Pass,
+findConstantShadowUses(Function &F, Function &Rule, Function *Augmented,
+                       ArrayRef<bool> Constant, unsigned Width, RulePass Pass,
                        FunctionAnalysisManager &FAM) {
   SmallVector<ConstantShadowUse, 4> Uses(F.arg_size());
   // The place of each shadow among the parameters of the rule. That of an
@@ -687,6 +755,21 @@ findConstantShadowUses(Function &F, Function &Rule, ArrayRef<bool> Constant,
     return Uses;
   }
 
+  // The shadows that the augmented pass may have compared for this one.
+  SmallSet<unsigned, 4> Kept;
+  if (Augmented && At < Rule.arg_size()) {
+    const bool Known = !Augmented->isDeclaration();
+    Function *First = Known ? flattenRule(*Augmented, FAM) : nullptr;
+    for (auto &Place : Places)
+      if (!Known || (Place.second < First->arg_size() &&
+                     comparesShadow(*First, Place.second)))
+        Kept.insert(Place.second);
+    if (First) {
+      FAM.clear(*First, First->getName());
+      First->eraseFromParent();
+    }
+  }
+
   Function *Flat = flattenRule(Rule, FAM);
   auto &TLI = FAM.getResult<TargetLibraryAnalysis>(Rule);
   auto run = [&](auto &&Simplify) {
@@ -695,8 +778,9 @@ findConstantShadowUses(Function &F, Function &Rule, ArrayRef<bool> Constant,
   };
   run(EarlyCSEPass());
 
+  unsigned Tape = At;
   if (hasNumber(F.getReturnType()) && At < Flat->arg_size())
-    DerivativePlaces.push_back(At);
+    DerivativePlaces.push_back(Tape++);
   SmallPtrSet<Value *, 8> Derivatives;
   for (unsigned Place : DerivativePlaces)
     Derivatives.insert(Flat->getArg(Place));
@@ -729,8 +813,11 @@ findConstantShadowUses(Function &F, Function &Rule, ArrayRef<bool> Constant,
   }
   addComparedPairs(*Flat, Pairs);
   readPrimalWhereEqual(*Flat, Pairs);
-  if (Pass == RulePass::Reverse)
+  if (Pass == RulePass::Reverse) {
     showWritesWhereEqual(*Flat, Pairs, Derivatives);
+    if (!Kept.empty() && Tape < Flat->arg_size())
+      markWritesByTape(*Flat, Tape);
+  }
   auto Comparisons = compareAsPrimal(*Flat, Shadows, Primals);
   FAM.invalidate(*Flat, PreservedAnalyses::none());
 
@@ -747,7 +834,8 @@ findConstantShadowUses(Function &F, Function &Rule, ArrayRef<bool> Constant,
     Compares |= Cmp && isa<Instruction>(Cmp);
   UseFinder Finder(TLI, Pass, hasPointer(F.getReturnType()), Compares);
   for (auto &Place : Places)
-    Uses[Place.first] = Finder.find(Flat->getArg(Place.second));
+    Uses[Place.first] =
+        Finder.find(Flat->getArg(Place.second), Kept.count(Place.second));
   FAM.clear(*Flat, Flat->getName());
   Flat->eraseFromParent();
   for (const char *Name : {PrimalAddress, WriteWhereEqual})

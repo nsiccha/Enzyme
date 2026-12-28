@@ -62,11 +62,13 @@ augmentedShadowWrites(llvm::Function &F, llvm::Function &Rule, unsigned Width,
 
 /// Find what \p Rule, the function for \p Pass of the custom rule of \p F for
 /// \p Width shadows, does with the shadow of each argument of F for which \p
-/// Constant is set, if all of these are constant. The result has an entry for
-/// each argument of F.
+/// Constant is set, if all of these are constant. For the reverse pass, \p
+/// Augmented is the pass before, which can keep what it found for it. The
+/// result has an entry for each argument of F.
 llvm::SmallVector<ConstantShadowUse, 4>
 findConstantShadowUses(llvm::Function &F, llvm::Function &Rule,
-                       llvm::ArrayRef<bool> Constant, unsigned Width,
-                       RulePass Pass, llvm::FunctionAnalysisManager &FAM);
+                       llvm::Function *Augmented, llvm::ArrayRef<bool> Constant,
+                       unsigned Width, RulePass Pass,
+                       llvm::FunctionAnalysisManager &FAM);
 
 #endif // ENZYME_CONSTANT_SHADOWS_H
