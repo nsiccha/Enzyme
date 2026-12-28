@@ -6539,6 +6539,74 @@ class MixedCallSplitter {
                    piece.type, before, phis);
   }
 
+  /// The calls of `F` in `NewF`, a copy of it. They should call the copy, too:
+  /// preventTypeAnalysisLoops looks for calls of the function itself. Without
+  /// them, each depth of a recursion that counts from a constant would get its
+  /// own derivative.
+  static SmallVector<WeakVH, 4> recursiveCalls(Function &NewF, Function &F) {
+    SmallVector<WeakVH, 4> calls;
+    for (auto &I : instructions(NewF))
+      if (auto CI = dyn_cast<CallInst>(&I))
+        if (CI->getCalledFunction() == &F)
+          calls.push_back(CI);
+    return calls;
+  }
+
+  /// The pieces of each argument of the call `CI` of `called`.
+  SmallVector<Pieces, 4> piecesOf(CallInst &CI, Function &called) {
+    SmallVector<Pieces, 4> split;
+    for (unsigned i = 0; i < CI.arg_size(); i++)
+      split.push_back(piecesOf(CI, called, i));
+    return split;
+  }
+
+  static bool samePieces(const Pieces &a, const Pieces &b) {
+    if (a.size() != b.size())
+      return false;
+    for (unsigned i = 0; i < a.size(); i++)
+      if (a[i].path != b[i].path || a[i].at != b[i].at ||
+          a[i].bits != b[i].bits || a[i].type != b[i].type)
+        return false;
+    return true;
+  }
+
+  /// Let `CI` call `taking`, which takes `split[i]` in place of argument `i`,
+  /// unless that is empty.
+  void passPieces(CallInst *CI, ArrayRef<Pieces> split, Function *taking) {
+    SmallVector<Value *, 8> args;
+    SmallVector<AttributeSet, 8> attrs;
+    auto old = CI->getAttributes();
+    for (unsigned i = 0; i < CI->arg_size(); i++) {
+      if (split[i].empty()) {
+        args.push_back(CI->getArgOperand(i));
+        attrs.push_back(old.getParamAttrs(i));
+        continue;
+      }
+      for (auto &piece : split[i]) {
+        args.push_back(pieceOf(CI->getArgOperand(i), piece, CI));
+        attrs.push_back(AttributeSet());
+      }
+    }
+    SmallVector<OperandBundleDef, 1> bundles;
+    CI->getOperandBundlesAsDefs(bundles);
+    IRBuilder<> B(CI);
+    auto call = B.CreateCall(taking, args, bundles);
+    call->setCallingConv(CI->getCallingConv());
+    call->setTailCallKind(CI->getTailCallKind());
+    call->setAttributes(AttributeList::get(CI->getContext(), old.getFnAttrs(),
+                                           old.getRetAttrs(), attrs));
+    call->copyMetadata(*CI);
+    call->setDebugLoc(CI->getDebugLoc());
+    call->takeName(CI);
+    SmallVector<WeakTrackingVH, 2> unused;
+    for (unsigned i = 0; i < CI->arg_size(); i++)
+      if (!split[i].empty())
+        unused.push_back(CI->getArgOperand(i));
+    CI->replaceAllUsesWith(call);
+    CI->eraseFromParent();
+    RecursivelyDeleteTriviallyDeadInstructionsPermissive(unused);
+  }
+
   /// The function that does what `F` does and takes `split[i]` in place of
   /// argument `i`, unless that is empty.
   Function *takingPieces(Function &F, ArrayRef<Pieces> split,
@@ -6624,6 +6692,14 @@ class MixedCallSplitter {
     setup->eraseFromParent();
     for (auto &[whole, pieces] : joined)
       useDirectly(whole, *pieces);
+    for (auto &call : recursiveCalls(*NewF, F))
+      if (auto CI = cast_or_null<CallInst>(call))
+        if (mayTakePieces(*CI, F)) {
+          auto own = piecesOf(*CI, F);
+          if (std::equal(own.begin(), own.end(), split.begin(), split.end(),
+                         samePieces))
+            passPieces(CI, split, NewF);
+        }
     return NewF;
   }
 
@@ -6778,15 +6854,6 @@ class MixedCallSplitter {
     return attrs.removeFnAttribute(C, Attribute::Speculatable);
   }
 
-  static bool samePlaces(const Pieces &a, const Pieces &b) {
-    if (a.size() != b.size())
-      return false;
-    for (unsigned i = 0; i < a.size(); i++)
-      if (a[i].path != b[i].path)
-        return false;
-    return true;
-  }
-
   /// The function that does what `F` does, but stores `numbers` of its result
   /// to a `T` that its last argument points to, and returns zero for them.
   Function *storingNumbers(Function &F, const Pieces &numbers, StructType *T,
@@ -6849,18 +6916,11 @@ class MixedCallSplitter {
       RI->setOperand(0, rest);
       RecursivelyDeleteTriviallyDeadInstructions(all);
     }
-    // A recursive function has to stay one: preventTypeAnalysisLoops looks for
-    // calls of the function itself. Without them, each depth of a recursion
-    // that counts from a constant would get its own derivative.
-    SmallVector<CallInst *, 4> recursive;
-    for (auto &I : instructions(NewF))
-      if (auto CI = dyn_cast<CallInst>(&I))
-        if (CI->getCalledFunction() == &F &&
-            mayTakePieces(*CI, F, /*onlyAddsLast*/ true) &&
-            samePlaces(numbersBesidePointer(*CI, F), numbers))
-          recursive.push_back(CI);
-    for (auto CI : recursive)
-      takeNumbersFromMemory(CI, numbers, CloneOrigin, NewF);
+    for (auto &call : recursiveCalls(*NewF, F))
+      if (auto CI = cast_or_null<CallInst>(call))
+        if (mayTakePieces(*CI, F, /*onlyAddsLast*/ true) &&
+            samePieces(numbersBesidePointer(*CI, F), numbers))
+          takeNumbersFromMemory(CI, numbers, CloneOrigin, NewF);
     return NewF;
   }
 
@@ -6937,47 +6997,10 @@ public:
     bool changed = false;
     for (auto CI : calls) {
       auto called = CI->getCalledFunction();
-      SmallVector<Pieces, 4> split;
-      bool any = false;
-      for (unsigned i = 0; i < CI->arg_size(); i++) {
-        split.push_back(piecesOf(*CI, *called, i));
-        any |= !split.back().empty();
-      }
-      if (!any)
+      auto split = piecesOf(*CI, *called);
+      if (llvm::all_of(split, [](auto &pieces) { return pieces.empty(); }))
         continue;
-      auto taking = takingPieces(*called, split, CloneOrigin);
-      SmallVector<Value *, 8> args;
-      SmallVector<AttributeSet, 8> attrs;
-      auto old = CI->getAttributes();
-      for (unsigned i = 0; i < CI->arg_size(); i++) {
-        if (split[i].empty()) {
-          args.push_back(CI->getArgOperand(i));
-          attrs.push_back(old.getParamAttrs(i));
-          continue;
-        }
-        for (auto &piece : split[i]) {
-          args.push_back(pieceOf(CI->getArgOperand(i), piece, CI));
-          attrs.push_back(AttributeSet());
-        }
-      }
-      SmallVector<OperandBundleDef, 1> bundles;
-      CI->getOperandBundlesAsDefs(bundles);
-      IRBuilder<> B(CI);
-      auto call = B.CreateCall(taking, args, bundles);
-      call->setCallingConv(CI->getCallingConv());
-      call->setTailCallKind(CI->getTailCallKind());
-      call->setAttributes(AttributeList::get(F.getContext(), old.getFnAttrs(),
-                                             old.getRetAttrs(), attrs));
-      call->copyMetadata(*CI);
-      call->setDebugLoc(CI->getDebugLoc());
-      call->takeName(CI);
-      SmallVector<WeakTrackingVH, 2> unused;
-      for (unsigned i = 0; i < CI->arg_size(); i++)
-        if (!split[i].empty())
-          unused.push_back(CI->getArgOperand(i));
-      CI->replaceAllUsesWith(call);
-      CI->eraseFromParent();
-      RecursivelyDeleteTriviallyDeadInstructionsPermissive(unused);
+      passPieces(CI, split, takingPieces(*called, split, CloneOrigin));
       changed = true;
     }
 
