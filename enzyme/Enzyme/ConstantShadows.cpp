@@ -17,7 +17,9 @@
 
 #include <climits>
 
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/DebugInfoMetadata.h"
@@ -172,8 +174,146 @@ void impliedPairs(Value *Cond, bool Is, ArrayRef<Pair> Pairs,
       Equal.push_back(P);
 }
 
-/// The metadata of the stores that markComparedStores finds.
+/// The conditional edges of \p F on which one of \p Pairs is equal, with it.
+SmallVector<std::pair<BasicBlockEdge, Pair>, 4>
+equalEdges(Function &F, ArrayRef<Pair> Pairs) {
+  SmallVector<std::pair<BasicBlockEdge, Pair>, 4> Edges;
+  for (BasicBlock &BB : F) {
+    auto Br = dyn_cast<BranchInst>(BB.getTerminator());
+    if (!Br || !Br->isConditional() ||
+        Br->getSuccessor(0) == Br->getSuccessor(1))
+      continue;
+    for (bool Is : {true, false}) {
+      SmallVector<Pair, 2> Equal;
+      impliedPairs(Br->getCondition(), Is, Pairs, Equal);
+      for (const Pair &P : Equal)
+        Edges.push_back({{&BB, Br->getSuccessor(Is ? 0 : 1)}, P});
+    }
+  }
+  return Edges;
+}
+
+/// The function that gives the address of a load that readPrimalWhereEqual
+/// finds. LLVM drops metadata when it merges two loads.
+constexpr char PrimalAddress[] = "enzyme_primal_address";
+
+/// Where \p F has found that a shadow is the argument itself, let it read the
+/// latter. An optimization can have replaced one by the other there. A write
+/// there changes constant memory under either name.
+void readPrimalWhereEqual(Function &F, ArrayRef<Pair> Pairs) {
+  DominatorTree DT(F);
+  SetVector<LoadInst *> Loads;
+  for (auto &[Edge, P] : equalEdges(F, Pairs))
+    for (Value *V : derivedAddresses(P.Shadow))
+      for (User *U : V->users())
+        if (auto Load = dyn_cast<LoadInst>(U))
+          if (hasNumber(Load->getType()) &&
+              DT.dominates(Edge, Load->getParent()))
+            Loads.insert(Load);
+  if (Loads.empty())
+    return;
+  auto T = getInt8PtrTy(F.getContext());
+  auto Address = F.getParent()->getOrInsertFunction(PrimalAddress, T, T);
+  for (LoadInst *Load : Loads) {
+    IRBuilder<> B(Load);
+    Value *Ptr = Load->getPointerOperand();
+    if (Ptr->getType()->getPointerAddressSpace() != 0)
+      continue;
+    auto Call = B.CreateCall(Address, B.CreatePointerCast(Ptr, T));
+    Call->setDoesNotAccessMemory();
+    Call->setDoesNotThrow();
+    Call->addFnAttr(Attribute::WillReturn);
+    Load->setOperand(0, B.CreatePointerCast(Call, Ptr->getType()));
+  }
+}
+
+/// The metadata of the writes that say nothing about the shadow by themselves.
 constexpr char ComparedStore[] = "enzyme_compared";
+
+/// The function that stands for a write to a shadow where that is the argument
+/// itself. Its second parameter says whether a derivative is written.
+constexpr char WriteWhereEqual[] = "enzyme_write_where_equal";
+
+/// Whether \p V is computed from one of \p Roots, or loaded through one.
+bool computedFrom(Value *V, const SmallPtrSetImpl<Value *> &Roots) {
+  SmallVector<Value *, 8> Todo = {V};
+  SmallPtrSet<Value *, 16> Seen;
+  while (!Todo.empty() && Seen.size() < 128) {
+    Value *Next = Todo.pop_back_val();
+    if (Roots.count(Next))
+      return true;
+    if (auto I = dyn_cast<Instruction>(Next))
+      if (Seen.insert(I).second)
+        Todo.append(I->op_begin(), I->op_end());
+  }
+  return false;
+}
+
+/// Find the writes in the reverse pass \p F where that has found that a shadow
+/// is the argument itself. Which of the two it names there says nothing,
+/// because an optimization can have replaced one by the other:
+///   if (dx == x) *dx += d;
+///   if (dx == x) *x = old;
+/// The first is wrong. The second gives the argument its value back. So only a
+/// value that is computed from \p Derivatives is certain to be a derivative.
+void showWritesWhereEqual(Function &F, ArrayRef<Pair> Pairs,
+                          const SmallPtrSetImpl<Value *> &Derivatives) {
+  DominatorTree DT(F);
+  MapVector<Instruction *, std::pair<Value *, bool>> Writes;
+  for (auto &[Edge, P] : equalEdges(F, Pairs))
+    for (Value *V : derivedAddresses({P.Primal, P.Shadow}))
+      for (Use &U : V->uses()) {
+        auto I = dyn_cast<Instruction>(U.getUser());
+        if (!I || !DT.dominates(Edge, I->getParent()))
+          continue;
+        bool Certain = false;
+        if (auto Store = dyn_cast<StoreInst>(I)) {
+          if (U.getOperandNo() != Store->getPointerOperandIndex())
+            continue;
+          Value *Stored = Store->getValueOperand();
+          if (hasPointer(Stored->getType()))
+            continue;
+          Certain = computedFrom(Stored, Derivatives);
+          if (!Certain && !hasNumber(Stored->getType()))
+            continue;
+        } else if (auto RMW = dyn_cast<AtomicRMWInst>(I)) {
+          Certain = computedFrom(RMW->getValOperand(), Derivatives);
+          if (!Certain && !hasNumber(RMW->getType()))
+            continue;
+        } else if (isa<AnyMemIntrinsic>(I)) {
+          if (U.getOperandNo() != 0)
+            continue;
+        } else if (auto CB = dyn_cast<CallBase>(I)) {
+          if (isa<IntrinsicInst>(CB) || !CB->isArgOperand(&U) ||
+              CB->onlyReadsMemory() ||
+              CB->onlyReadsMemory(CB->getArgOperandNo(&U)) ||
+              isCertainPrint(getFuncNameFromCall(CB)))
+            continue;
+        } else
+          continue;
+        auto &Write = Writes[I];
+        Write = {P.Shadow, Write.second || Certain};
+      }
+  if (Writes.empty())
+    return;
+  auto &Ctx = F.getContext();
+  auto T = getInt8PtrTy(Ctx);
+  auto Callee = F.getParent()->getOrInsertFunction(
+      WriteWhereEqual, Type::getVoidTy(Ctx), T, Type::getInt1Ty(Ctx));
+  for (auto &[I, Write] : Writes) {
+    if (Write.first->getType()->getPointerAddressSpace() != 0)
+      continue;
+    IRBuilder<> B(I);
+    auto Call = B.CreateCall(
+        Callee, {B.CreatePointerCast(Write.first, T), B.getInt1(Write.second)});
+    if (!Write.second && isa<StoreInst, AnyMemIntrinsic>(I))
+      I->setMetadata(ComparedStore, MDNode::get(Ctx, {}));
+    // It has an effect, but changes nothing that the function can load.
+    Call->setOnlyAccessesInaccessibleMemory();
+    Call->setDoesNotThrow();
+    Call->addFnAttr(Attribute::WillReturn);
+  }
+}
 
 /// Mark the stores through a shadow in \p F whose value depends on whether that
 /// is the argument itself. An optimization merges the stores of both cases:
@@ -228,21 +368,9 @@ void markComparedStores(Function &F, ArrayRef<Pair> Pairs) {
 /// argument, and an earlier optimization can have replaced one by the other.
 void usePrimalWhereEqual(Function &F, ArrayRef<Pair> Pairs) {
   DominatorTree DT(F);
-  for (BasicBlock &BB : F) {
-    auto Br = dyn_cast<BranchInst>(BB.getTerminator());
-    if (!Br || !Br->isConditional() ||
-        Br->getSuccessor(0) == Br->getSuccessor(1))
-      continue;
-    for (bool Is : {true, false}) {
-      SmallVector<Pair, 2> Equal;
-      impliedPairs(Br->getCondition(), Is, Pairs, Equal);
-      for (const Pair &P : Equal)
-        if (P.Shadow->getType() == P.Primal->getType())
-          replaceDominatedUsesWith(
-              P.Shadow, P.Primal, DT,
-              BasicBlockEdge(&BB, Br->getSuccessor(Is ? 0 : 1)));
-    }
-  }
+  for (auto &[Edge, P] : equalEdges(F, Pairs))
+    if (P.Shadow->getType() == P.Primal->getType())
+      replaceDominatedUsesWith(P.Shadow, P.Primal, DT, Edge);
 }
 
 /// Let the comparisons in \p F see that each of \p Shadows is its value in
@@ -309,6 +437,8 @@ class UseFinder {
       if (auto Len = dyn_cast<ConstantInt>(MI->getLength()))
         if (Len->isZero())
           return;
+      if (U.getOperandNo() == 0 && MI->getMetadata(ComparedStore))
+        return;
       if (U.getOperandNo() == 0)
         add(ConstantShadowUse::Writes, CB);
       else if (Pass != RulePass::Augmented)
@@ -316,8 +446,13 @@ class UseFinder {
       return;
     }
     StringRef Name = getFuncNameFromCall(&CB);
-    if (isCertainPrint(Name))
+    if (isCertainPrint(Name) || Name == PrimalAddress)
       return;
+    if (Name == WriteWhereEqual)
+      return add(cast<ConstantInt>(CB.getArgOperand(1))->isOne()
+                     ? ConstantShadowUse::Writes
+                     : ConstantShadowUse::Unknown,
+                 CB);
     if (isDeallocationCall(&CB, TLI))
       return add(ConstantShadowUse::Writes, CB);
     if (CB.isArgOperand(&U)) {
@@ -519,6 +654,10 @@ findConstantShadowUses(Function &F, Function &Rule, ArrayRef<bool> Constant,
   // The place of each shadow among the parameters of the rule. That of an
   // argument is the one before.
   SmallVector<std::pair<unsigned, unsigned>, 4> Places;
+  // What a reverse pass gets derivatives from: the shadows of arguments that
+  // are not constant, and the derivative of the result, which follows the
+  // arguments.
+  SmallVector<unsigned, 4> DerivativePlaces;
   unsigned At = 0;
   for (Argument &Arg : F.args()) {
     Type *T = Arg.getType();
@@ -530,6 +669,8 @@ findConstantShadowUses(Function &F, Function &Rule, ArrayRef<bool> Constant,
     if (At >= Rule.arg_size() ||
         Rule.getArg(At)->getType() != GradientUtils::getShadowType(T, Width))
       return Uses;
+    if (!Constant[Arg.getArgNo()])
+      DerivativePlaces.push_back(At);
     // A rule gets the address of a copy of a struct passed by value, so that
     // its shadow is not used after the call.
     if (Constant[Arg.getArgNo()] && T->isPointerTy() && !Arg.hasByValAttr())
@@ -554,6 +695,12 @@ findConstantShadowUses(Function &F, Function &Rule, ArrayRef<bool> Constant,
   };
   run(EarlyCSEPass());
 
+  if (hasNumber(F.getReturnType()) && At < Flat->arg_size())
+    DerivativePlaces.push_back(At);
+  SmallPtrSet<Value *, 8> Derivatives;
+  for (unsigned Place : DerivativePlaces)
+    Derivatives.insert(Flat->getArg(Place));
+
   SmallVector<Value *, 4> Shadows, Primals;
   SmallVector<Pair, 4> Pairs;
   IRBuilder<> B(&Flat->getEntryBlock(),
@@ -574,9 +721,16 @@ findConstantShadowUses(Function &F, Function &Rule, ArrayRef<bool> Constant,
     Shadows.push_back(Shadow);
     Primals.push_back(All);
   }
+  // The function can write to its arguments, and so do the passes that run it.
+  // The reverse pass has no such reason to write where the two are the same.
+  if (Pass != RulePass::Reverse) {
+    markComparedStores(*Flat, Pairs);
+    usePrimalWhereEqual(*Flat, Pairs);
+  }
   addComparedPairs(*Flat, Pairs);
-  markComparedStores(*Flat, Pairs);
-  usePrimalWhereEqual(*Flat, Pairs);
+  readPrimalWhereEqual(*Flat, Pairs);
+  if (Pass == RulePass::Reverse)
+    showWritesWhereEqual(*Flat, Pairs, Derivatives);
   auto Comparisons = compareAsPrimal(*Flat, Shadows, Primals);
   FAM.invalidate(*Flat, PreservedAnalyses::none());
 
@@ -596,5 +750,8 @@ findConstantShadowUses(Function &F, Function &Rule, ArrayRef<bool> Constant,
     Uses[Place.first] = Finder.find(Flat->getArg(Place.second));
   FAM.clear(*Flat, Flat->getName());
   Flat->eraseFromParent();
+  for (const char *Name : {PrimalAddress, WriteWhereEqual})
+    if (Function *Marker = F.getParent()->getFunction(Name))
+      Marker->eraseFromParent();
   return Uses;
 }
