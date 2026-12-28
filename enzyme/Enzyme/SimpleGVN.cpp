@@ -354,21 +354,23 @@ static bool onlyReadsArguments(const CallInst *CI) {
   return true;
 }
 
-// Whether a call that returns a second time, such as `setjmp`, may run before
-// the store. The store can then run again while a handler from before it is
-// still active, so that memory is newer than the value the handler knows.
+// Whether the call returns a second time, such as `setjmp`.
 //
 // Julia's `julia.except_enter` is no such call. Julia leaves a `try` before it
 // can reach the same store again, and its handler ends with the `try`.
-static bool mayFollowSecondReturn(StoreInst *SI, DominatorTree &DT) {
-  for (Instruction &I : instructions(*SI->getFunction())) {
-    auto *CB = dyn_cast<CallBase>(&I);
-    if (!CB || !CB->hasFnAttr(Attribute::ReturnsTwice) ||
-        getFuncNameFromCall(CB) == "julia.except_enter")
-      continue;
+static bool returnsAgain(const CallBase *CB) {
+  return CB->hasFnAttr(Attribute::ReturnsTwice) &&
+         getFuncNameFromCall(CB) != "julia.except_enter";
+}
+
+// Whether one of the calls that return a second time may run before the store.
+// The store can then run again while a handler from before it is still active,
+// so that memory is newer than the value the handler knows.
+static bool mayFollowSecondReturn(StoreInst *SI, ArrayRef<CallBase *> Returns,
+                                  DominatorTree &DT) {
+  for (CallBase *CB : Returns)
     if (isPotentiallyReachable(CB, SI, nullptr, &DT))
       return true;
-  }
   return false;
 }
 
@@ -379,6 +381,8 @@ bool simplifyGVN(Function &F, DominatorTree &DT, const DataLayout &DL,
 
   // Find candidates (noalias arguments, allocas, and call returns)
   SmallVector<std::pair<Value *, bool>, 4> CandidateArgs;
+  // The calls that return a second time
+  SmallVector<CallBase *, 1> SecondReturns;
   for (Argument &Arg : F.args()) {
     if (Arg.getType()->isPointerTy()) {
       CandidateArgs.push_back({&Arg, Arg.hasNoAliasAttr()});
@@ -393,6 +397,8 @@ bool simplifyGVN(Function &F, DominatorTree &DT, const DataLayout &DL,
         if (CB->getType()->isPointerTy()) {
           CandidateArgs.push_back({CB, CB->hasRetAttr(Attribute::NoAlias)});
         }
+        if (returnsAgain(CB))
+          SecondReturns.push_back(CB);
       }
     }
   }
@@ -469,7 +475,7 @@ bool simplifyGVN(Function &F, DominatorTree &DT, const DataLayout &DL,
             AliasingStores.size() != 1 || DominatingCoveringStores.size() != 1)
           continue;
         auto &[I, StoreOffset, StoredVal] = DominatingCoveringStores[0];
-        if (mayFollowSecondReturn(cast<StoreInst>(I), DT))
+        if (mayFollowSecondReturn(cast<StoreInst>(I), SecondReturns, DT))
           continue;
         IRBuilder<> Builder(LI);
         if (Value *Known = extractValue(Builder, StoredVal, LI->getType(), DL,
@@ -670,8 +676,12 @@ bool simplifyGVN(Function &F, DominatorTree &DT, const DataLayout &DL,
               Candidate = nullptr;
               break;
             }
-            // Whatever ran before this store, LI reads what it wrote.
-            continue;
+            // Whatever ran before this store, LI reads what it wrote. Only a
+            // handler that `setjmp` returns to can see later stores, and no
+            // edge of the CFG leads from those to LI. In a loop, the search
+            // still meets them when it goes on from here.
+            if (!mayFollowSecondReturn(SI, SecondReturns, DT))
+              continue;
           }
 
           // Continue BFS

@@ -170,3 +170,45 @@ exit:
 ; CHECK-NOT: load double
 ; CHECK: %sum.next = fadd double %sum, %v
 ; CHECK: ret double %sum.next
+
+declare i32 @_setjmp(ptr) returns_twice
+declare void @jump_back(ptr)
+
+; Each round sets the variable, `setjmp` returns, and the variable changes
+; before the jump back. No edge leads from that change to the handler.
+define double @setjmp_in_each_round(ptr noalias nocapture %var, ptr %buf, i64 %n) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %latch ]
+  store double 1.0, ptr %var, align 8
+  %r = call i32 @_setjmp(ptr %buf) returns_twice
+  %first = icmp eq i32 %r, 0
+  br i1 %first, label %try, label %handler
+
+try:
+  store double 2.0, ptr %var, align 8
+  call void @jump_back(ptr %buf)
+  br label %latch
+
+handler:
+  %val = load double, ptr %var, align 8
+  call void @use(double %val)
+  br label %latch
+
+latch:
+  %i.next = add i64 %i, 1
+  %done = icmp eq i64 %i.next, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  ret double 0.0
+}
+
+declare void @use(double)
+
+; CHECK-LABEL: define double @setjmp_in_each_round(
+; CHECK: handler:
+; CHECK-NEXT: %val = load double, ptr %var, align 8
+; CHECK-NEXT: call void @use(double %val)
