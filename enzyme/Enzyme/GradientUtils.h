@@ -327,8 +327,16 @@ public:
 
   llvm::BasicBlock *getNewFromOriginal(const llvm::BasicBlock *newinst) const;
 
+  /// The value of the original function whose shadow, or one of whose shadows,
+  /// is inverted.
   llvm::Value *hasUninverted(const llvm::Value *inverted) const;
 
+private:
+  /// With several shadows, invertedPointers holds an array of them. This maps
+  /// each load and phi that is one element of such an array to the original.
+  llvm::ValueMap<const llvm::Value *, llvm::Instruction *> shadowElements;
+
+public:
   bool isPlaceholderForNonPHI(const llvm::PHINode *PN) const override;
 
   llvm::BasicBlock *getOriginalFromNew(const llvm::BasicBlock *newinst) const;

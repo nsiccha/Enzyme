@@ -1370,6 +1370,9 @@ BasicBlock *GradientUtils::getNewFromOriginal(const BasicBlock *newinst) const {
 }
 
 Value *GradientUtils::hasUninverted(const Value *inverted) const {
+  auto element = shadowElements.find(inverted);
+  if (element != shadowElements.end())
+    return element->second;
   for (auto v : invertedPointers) {
     if (v.second == inverted)
       return const_cast<Value *>(v.first);
@@ -8843,6 +8846,8 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
       li->setVolatile(arg->isVolatile());
       li->setOrdering(arg->getOrdering());
       li->setSyncScopeID(arg->getSyncScopeID());
+      if (getWidth() > 1)
+        shadowElements[li] = arg;
       idx++;
       return li;
     };
@@ -9163,6 +9168,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
           PHINode *which =
               bb.CreatePHI(phi->getType(), phi->getNumIncomingValues());
           which->setDebugLoc(getNewFromOriginal(phi->getDebugLoc()));
+          shadowElements[which] = phi;
 
           // Avoid re-extracting from the same value, since multiple
           // entries to the same phi from the same block must have the
