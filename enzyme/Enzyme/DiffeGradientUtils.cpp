@@ -333,6 +333,38 @@ Value *DiffeGradientUtils::diffe(Value *val, IRBuilder<> &BuilderM) {
   return diff;
 }
 
+/// Whether the bits of the integer `val`, or a part of them, are read as a
+/// floating point number, here or in a function that gets them. An integer from
+/// which a number is computed, such as an exponent that is shifted into place,
+/// does not count.
+static bool isReadAsNumber(Value *val, SmallPtrSetImpl<Value *> &seen) {
+  if (!seen.insert(val).second)
+    return false;
+  for (auto &use : val->uses()) {
+    auto user = dyn_cast<Instruction>(use.getUser());
+    if (!user)
+      continue;
+    if (auto call = dyn_cast<CallBase>(user)) {
+      auto called = getFunctionFromCall(call);
+      if (called && !called->empty() && call->isArgOperand(&use) &&
+          call->getArgOperandNo(&use) < called->arg_size() &&
+          isReadAsNumber(called->getArg(call->getArgOperandNo(&use)), seen))
+        return true;
+      continue;
+    }
+    if (isa<BitCastInst>(user) && user->getType()->isFPOrFPVectorTy())
+      return true;
+    if ((isa<BitCastInst, TruncInst, ZExtInst, FreezeInst, PHINode, SelectInst,
+             ExtractElementInst>(user) ||
+         user->getOpcode() == Instruction::LShr ||
+         user->getOpcode() == Instruction::AShr ||
+         user->getOpcode() == Instruction::And) &&
+        isReadAsNumber(user, seen))
+      return true;
+  }
+  return false;
+}
+
 SmallVector<SelectInst *, 4> DiffeGradientUtils::addToDiffe(
     Value *val, Value *dif, IRBuilder<> &BuilderM, Type *addingType,
     unsigned start, unsigned size, llvm::ArrayRef<llvm::Value *> idxs,
@@ -782,12 +814,16 @@ DiffeGradientUtils::addToDiffe(Value *val, Value *dif, IRBuilder<> &BuilderM,
     // through a pointer it can still have a place for one.
     // With several directions the first index selects a lane, not a
     // component of the argument. Keep the check for whole arguments only.
-    // The type of a wider integer does not tell of a number inside of it.
+    // The type of a wider integer does not tell of a number inside of it, and
+    // that of an argument may only be what the caller was told.
     if (!addingType && isa<Argument>(val) && val->getType()->isIntegerTy() &&
         val->getType()->getIntegerBitWidth() <= 64 &&
         (idxs.empty() || (getWidth() > 1 && idxs.size() == 1)) &&
-        TR.query(val)[{-1}] == BaseType::Integer)
-      return addedSelects;
+        TR.query(val)[{-1}] == BaseType::Integer) {
+      SmallPtrSet<Value *, 8> seen;
+      if (!isReadAsNumber(val, seen))
+        return addedSelects;
+    }
     if (!addingType) {
       std::string s;
       llvm::raw_string_ostream ss(s);
