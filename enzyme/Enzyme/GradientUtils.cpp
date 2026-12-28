@@ -2286,7 +2286,8 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
             pidx = invertPointerM(dli->getOperand(0), BuilderM);
           } else {
             pidx = lookupM(invertPointerM(dli->getOperand(0), BuilderM),
-                           BuilderM, available);
+                           BuilderM, available,
+                           /*tryLegalRecomputeCheck*/ true, scope);
           }
 
           if (pidx == nullptr)
