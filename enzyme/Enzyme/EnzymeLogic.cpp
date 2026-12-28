@@ -7651,7 +7651,7 @@ void createInvertedTerminator(DiffeGradientUtils *gutils,
               // The product is one scalar for every direction of a batched
               // derivative, so divide each direction's adjoint by it.
               auto rule = [&](Value *ddiff) {
-                return Builder.CreateFDiv(ddiff, lproduct);
+                return createDivision(Builder, ddiff, lproduct);
               };
               auto dif = selectByWidth(
                   Builder, gutils, replacePHIs[pred],

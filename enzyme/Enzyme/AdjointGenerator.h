@@ -3269,7 +3269,8 @@ public:
                 Value *lop1 =
                     lookup(gutils->getNewFromOriginal(orig_op1), Builder2);
                 auto rule = [&](Value *idiff) {
-                  auto res = Builder2.CreateFDiv(
+                  auto res = createDivision(
+                      Builder2,
                       Builder2.CreateFNeg(Builder2.CreateFMul(idiff, lop0)),
                       lop1);
                   return protectZero(gutils->strongZeroFor(&BO), Builder2,
@@ -3287,9 +3288,10 @@ public:
                 Value *lop1 =
                     lookup(gutils->getNewFromOriginal(orig_op1), Builder2);
                 auto rule = [&](Value *idiff) {
-                  auto res = Builder2.CreateFDiv(
+                  auto res = createDivision(
+                      Builder2,
                       Builder2.CreateFNeg(Builder2.CreateFMul(
-                          s, Builder2.CreateFDiv(idiff, lop0))),
+                          s, createDivision(Builder2, idiff, lop0))),
                       lop1);
                   return protectZero(gutils->strongZeroFor(&BO), Builder2,
                                      idiff, res, {s}, {lop0, lop1}, idiff);

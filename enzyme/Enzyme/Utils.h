@@ -528,6 +528,16 @@ llvm::Value *EmitNoShadowError(const std::string &message, llvm::Value &val,
 /// Get LLVM fast math flags
 llvm::FastMathFlags getFast();
 
+/// `flags` without nsz, for a division and for the arithmetic that computes its
+/// divisor: the sign of a zero divisor is the sign of the infinite quotient.
+/// With nsz on `1 + x`, LLVM turns `-c / (1 + x)` into `c / (-1 - x)`, which is
+/// +inf rather than -inf at x = -1. enzyme-fast-math keeps every flag.
+llvm::FastMathFlags divisionFlags(llvm::FastMathFlags flags);
+
+/// Divide with the builder's flags, as `divisionFlags` restricts them.
+llvm::Value *createDivision(llvm::IRBuilderBase &B, llvm::Value *num,
+                            llvm::Value *den, const llvm::Twine &Name = "");
+
 /// Pick the maximum value
 template <typename T> static inline T max(T a, T b) {
   if (a > b)
@@ -2722,7 +2732,7 @@ static inline llvm::Value *checkedMulRHS(ZeroMode mode, llvm::IRBuilder<> &B,
 static inline llvm::Value *checkedDiv(ZeroMode mode, llvm::IRBuilder<> &B,
                                       llvm::Value *idiff, llvm::Value *pres,
                                       const llvm::Twine &Name = "") {
-  auto *res = B.CreateFDiv(idiff, pres, Name);
+  auto *res = createDivision(B, idiff, pres, Name);
   if (auto *C = llvm::dyn_cast<llvm::ConstantFP>(pres))
     if (!C->isZero() && !C->isNaN())
       return res;

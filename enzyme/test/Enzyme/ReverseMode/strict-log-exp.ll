@@ -11,13 +11,14 @@
 ; division restores the scale. The noinline entry keeps O2 from replacing
 ; the runtime derivative check with a constant-folded specialization.
 ; Exercise the default, with no enzyme-fast-math option, after optimization:
-; derivative arithmetic carries nsz and contract, never reassoc. With
+; derivative arithmetic carries nsz and contract, never reassoc, and a division
+; only contract, because the sign of a zero divisor matters. With
 ; -enzyme-fast-math-flags=0 it carries no flags at all.
 ;
 ; DEFAULT-LABEL: define double @dtiny(
 ; DEFAULT-NOT: fast
 ; DEFAULT-NOT: reassoc
-; DEFAULT: fdiv nsz contract double
+; DEFAULT: fdiv contract double
 ; DEFAULT: fmul nsz contract double
 ; DEFAULT: ret double
 ;

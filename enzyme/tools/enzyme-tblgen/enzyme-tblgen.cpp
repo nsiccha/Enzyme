@@ -305,6 +305,12 @@ SmallVector<bool, 1> prepareArgs(const Twine &curIndent, raw_ostream &os,
                                  bool newFromOriginal, ActionType intrinsic) {
   SmallVector<bool, 1> vectorValued;
 
+  auto rootDef = cast<DefInit>(resultRoot->getOperator())->getDef();
+  bool isDivision = intrinsic != MLIRDerivatives &&
+                    rootDef->isSubClassOf("Inst") &&
+                    (rootDef->getValueAsString("name") == "FDiv" ||
+                     rootDef->getValueAsString("name") == "CheckedDiv");
+
   size_t idx = 0;
   for (auto &&[args, names] :
        zip(resultRoot->getArgs(), resultRoot->getArgNames())) {
@@ -380,10 +386,23 @@ SmallVector<bool, 1> prepareArgs(const Twine &curIndent, raw_ostream &os,
       vectorValued.push_back(vecValue);
       continue;
     }
+    // The second operand of a division (idx is already one further) keeps the
+    // sign of its zeros, see divisionFlags.
+    bool isDivisor = isDivision && idx == 2;
+    if (isDivisor)
+      os << "({\n"
+         << curIndent << INDENT
+         << "llvm::IRBuilderBase::FastMathFlagGuard divisorFlags(" << builder
+         << ");\n"
+         << curIndent << INDENT << builder << ".setFastMathFlags(divisionFlags("
+         << builder << ".getFastMathFlags()));\n"
+         << curIndent << INDENT;
     vectorValued.push_back(handle(
         curIndent, argName + "_" + Twine(idx), os, pattern, args, builder,
         nameToOrdinal, lookup, retidx, origName, newFromOriginal, intrinsic));
     os << ";\n";
+    if (isDivisor)
+      os << curIndent << "});\n";
     if (names) {
       auto name = names->getAsUnquotedString();
       nameToOrdinal.insert(name, "local_" + name, vectorValued.back(), {},
@@ -1210,6 +1229,8 @@ bool handle(const Twine &curIndent, const Twine &argPattern, raw_ostream &os,
         auto dialect = Def->getValueAsString("dialect");
         os << dialect << "::" << opName << "::create(" << builder
            << ", op.getLoc(), ";
+      } else if (opName == "FDiv") {
+        os << "createDivision(" << builder << ", ";
       } else {
         os << builder << ".Create" << opName << "(";
       }

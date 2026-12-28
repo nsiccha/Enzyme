@@ -8494,6 +8494,19 @@ llvm::FastMathFlags getFast() {
   return f;
 }
 
+llvm::FastMathFlags divisionFlags(llvm::FastMathFlags flags) {
+  if (!EnzymeFastMath)
+    flags.setNoSignedZeros(false);
+  return flags;
+}
+
+llvm::Value *createDivision(llvm::IRBuilderBase &B, llvm::Value *num,
+                            llvm::Value *den, const llvm::Twine &Name) {
+  llvm::IRBuilderBase::FastMathFlagGuard guard(B);
+  B.setFastMathFlags(divisionFlags(B.getFastMathFlags()));
+  return B.CreateFDiv(num, den, Name);
+}
+
 void addValueToCache(llvm::Value *arg, bool cache_arg, llvm::Type *ty,
                      llvm::SmallVectorImpl<llvm::Value *> &cacheValues,
                      llvm::IRBuilder<> &BuilderZ, const Twine &name) {

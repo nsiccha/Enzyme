@@ -10,7 +10,7 @@
 ; would underflow an otherwise representable gradient.
 
 ; CHECK-LABEL: define internal {{.*}} @diffetiny(
-; CHECK: fdiv nsz contract double
+; CHECK: fdiv contract double
 ; CHECK: fmul nsz contract double {{.*}}, 1.000000e-190
 ; CHECK: fadd reassoc nsz contract double
 

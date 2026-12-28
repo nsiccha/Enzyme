@@ -50,15 +50,15 @@ entry:
 
 ; CHECK: define internal {{(dso_local )?}}double @fwddiffetester(double %x, double %"x'", double %y)
 ; CHECK-NEXT: entry:
-; CHECK-NEXT:   %0 = fdiv nsz contract double %"x'", %y
+; CHECK-NEXT:   %0 = fdiv contract double %"x'", %y
 ; CHECK-NEXT:   ret double %0
 ; CHECK-NEXT: }
 
 ; CHECK: define internal {{(dso_local )?}}double @fwddiffetester.1(double %x, double %y, double %"y'")
 ; CHECK-NEXT: entry:
-; CHECK-NEXT:   %0 = fdiv nsz contract double %"y'", %y
+; CHECK-NEXT:   %0 = fdiv contract double %"y'", %y
 ; CHECK-NEXT:   %1 = fmul nsz contract double %0, %x
 ; CHECK-NEXT:   %2 = fsub nsz contract double 0.000000e+00, %1
-; CHECK-NEXT:   %3 = fdiv nsz contract double %2, %y
+; CHECK-NEXT:   %3 = fdiv contract double %2, %y
 ; CHECK-NEXT:   ret double %3
 ; CHECK-NEXT: }

@@ -1103,7 +1103,7 @@ void rev_call_arg(bool forward, const DagInit *ruleDag,
       if (op == "FDivOrZero") {
         if (Dag->getNumArgs() != 2)
           PrintFatalError(pattern.getLoc(), "FDivOrZero takes two operands");
-        os << "  Value *quot = Builder2.CreateFDiv(subarg_0, subarg_1);\n";
+        os << "  Value *quot = createDivision(Builder2, subarg_0, subarg_1);\n";
         os << "  vals.push_back(to_blas_callconv(Builder2, "
               "CreateSelect(Builder2, Builder2.CreateFCmpOEQ(subarg_1, "
               "ConstantFP::get(subarg_1->getType(), 0.0)), "
@@ -2142,7 +2142,7 @@ void emit_dag(const StringMap<TGPattern> &patternMap, bool forward,
           "byRefFloat);\n";
     os << "           assert(subnum);\n";
     os << "           assert(subdenom);\n";
-    os << resultVarName << " = Builder2.CreateFDiv(subnum, subdenom);\n";
+    os << resultVarName << " = createDivision(Builder2, subnum, subdenom);\n";
     if (ZeroOnZeroDivisor)
       os << resultVarName << " = CreateSelect(Builder2, "
          << "Builder2.CreateFCmpOEQ(subdenom, ConstantFP::get(fpType, 0.0)), "
