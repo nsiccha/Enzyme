@@ -2955,6 +2955,20 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
           prevAvailable.insert(pair);
         LoopContext ctx;
         getContext(parent, ctx);
+        // After this loop and others around it, what they computed belongs to
+        // their last iterations. The values below are looked up for a block
+        // inside of these loops, so they need the indices of all of them.
+        if (!isOriginalBlock(*BuilderM.GetInsertBlock()) &&
+            !LI.getLoopFor(ctx.header)->contains(fwd)) {
+          ValueToValueMapTy atExit;
+          for (const auto &pair : available)
+            atExit.insert(pair);
+          if (!lookupExitedLoopIndices(ctx, BuilderM, fwd, atExit))
+            goto endCheck;
+          if (atExit.size() != available.size())
+            return unwrapM(val, BuilderM, atExit, unwrapMode, scope,
+                           permitCache);
+        }
         Value *prevIdx;
         if (prevAvailable.count(ctx.var))
           prevIdx = prevAvailable[ctx.var];
@@ -2976,8 +2990,13 @@ Value *GradientUtils::unwrapM(Value *const val, IRBuilder<> &BuilderM,
               if (ctx.dynamic) {
                 lim = lookupExitedLoopLimit(ctx, BuilderM, fwd, prevAvailable);
               } else {
-                lim = lookupM(ctx.trueLimit, BuilderM, prevAvailable);
+                // prevAvailable has the index of each loop around this one, so
+                // read the limit as in that iteration, not as after the loops.
+                lim = lookupM(ctx.trueLimit, BuilderM, prevAvailable,
+                              /*tryLegalRecomputeCheck*/ true, ctx.preheader);
               }
+              if (!lim)
+                goto endCheck;
               prevIdx = lim;
             }
           } else {
@@ -9547,14 +9566,10 @@ BasicBlock *GradientUtils::reverseLoopEntryForRecompute(
   return entry;
 }
 
-Value *GradientUtils::lookupExitedLoopLimit(
-    const LoopContext &lc, IRBuilder<> &BuilderM, BasicBlock *position,
-    const ValueToValueMapTy &available) {
-  // Must be in a reverse pass fashion for a lookup to index bound to be legal
-  assert(/*ReverseLimit*/ reverseBlocks.size() > 0);
-  ValueToValueMapTy atExit;
-  for (const auto &pair : available)
-    atExit.insert(pair);
+bool GradientUtils::lookupExitedLoopIndices(const LoopContext &lc,
+                                            IRBuilder<> &BuilderM,
+                                            BasicBlock *position,
+                                            ValueToValueMapTy &available) {
   // The loops around this one that position lies outside of too, innermost
   // first. The reverse counter of each is not set at position: it still holds
   // what the reverse of an earlier iteration left there, or nothing at all.
@@ -9564,7 +9579,7 @@ Value *GradientUtils::lookupExitedLoopLimit(
       getContext(outer.parent->getHeader(), outer);
       if (LI.getLoopFor(outer.header)->contains(position))
         break;
-      if (!atExit.count(outer.var))
+      if (!available.count(outer.var))
         exited.push_back(outer);
     }
   // Each of them ran its last iteration before position, within the last
@@ -9577,14 +9592,29 @@ Value *GradientUtils::lookupExitedLoopLimit(
     Loop *L = LI.getLoopFor(I->header);
     Value *lim;
     if (!I->dynamic)
-      lim = lookupM(I->trueLimit, BuilderM, atExit);
+      lim = lookupM(I->trueLimit, BuilderM, available,
+                    /*tryLegalRecomputeCheck*/ true, I->preheader);
     else
       lim = lookupValueFromCache(
           I->var->getType(), /*forwardPass*/ false, BuilderM,
           LimitContext(/*ReverseLimit*/ reverseBlocks.size() > 0, I->preheader),
-          getDynamicLoopLimit(L), /*isi1*/ false, atExit);
-    atExit[I->var] = lim;
+          getDynamicLoopLimit(L), /*isi1*/ false, available);
+    if (!lim)
+      return false;
+    available[I->var] = lim;
   }
+  return true;
+}
+
+Value *GradientUtils::lookupExitedLoopLimit(
+    const LoopContext &lc, IRBuilder<> &BuilderM, BasicBlock *position,
+    const ValueToValueMapTy &available) {
+  // Must be in a reverse pass fashion for a lookup to index bound to be legal
+  assert(/*ReverseLimit*/ reverseBlocks.size() > 0);
+  ValueToValueMapTy atExit;
+  for (const auto &pair : available)
+    atExit.insert(pair);
+  lookupExitedLoopIndices(lc, BuilderM, position, atExit);
   return lookupValueFromCache(
       lc.var->getType(), /*forwardPass*/ false, BuilderM,
       LimitContext(/*ReverseLimit*/ reverseBlocks.size() > 0, lc.preheader),
@@ -9859,7 +9889,10 @@ Value *GradientUtils::lookupM(Value *val, IRBuilder<> &BuilderM,
           position = originalForReverseBlock(*position);
         lim = lookupExitedLoopLimit(lc, BuilderM, position, available);
       } else {
-        lim = lookupM(lc.trueLimit, BuilderM);
+        // The limit can differ between the iterations of the loop around it,
+        // so it belongs to the same one as the value that is asked for.
+        lim = lookupM(lc.trueLimit, BuilderM, available,
+                      /*tryLegalRecomputeCheck*/ true, scope);
       }
       lookup_cache[BuilderM.GetInsertBlock()][val] = lim;
       return lim;

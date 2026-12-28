@@ -906,6 +906,14 @@ public:
                        bool tryLegalRecomputeCheck = true,
                        llvm::BasicBlock *scope = nullptr) override;
 
+  /// Add the last index of each loop around that of \p lc that \p position, a
+  /// block of the forward pass, lies outside of too, unless \p available has
+  /// it already. Returns false if one cannot be computed.
+  bool lookupExitedLoopIndices(const LoopContext &lc,
+                               llvm::IRBuilder<> &BuilderM,
+                               llvm::BasicBlock *position,
+                               llvm::ValueToValueMapTy &available);
+
   /// The limit (last value of the induction variable) of the dynamic loop of
   /// \p lc, read in the reverse pass at \p position, a block of the forward
   /// pass outside that loop. A loop around it that \p position also lies
