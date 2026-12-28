@@ -3829,14 +3829,15 @@ bool AdjointGenerator::handleKnownCallDerivatives(
             uint64_t idx = 0;
             Value *prev = nullptr;
             ;
+            // A shadow in a loop that only the reverse pass uses was handled
+            // above, and is zeroed where the reverse pass recreates it. One that
+            // the forward pass uses as well is not recreated.
             bool zeroShadow =
-                !inLoop &&
-                (Mode == DerivativeMode::ReverseModeCombined ||
-                 (Mode == DerivativeMode::ReverseModePrimal &&
-                  forwardsShadow) ||
-                 (Mode == DerivativeMode::ReverseModeGradient &&
-                  backwardsShadow) ||
-                 (Mode == DerivativeMode::ForwardModeSplit && backwardsShadow));
+                Mode == DerivativeMode::ReverseModeCombined ||
+                (Mode == DerivativeMode::ReverseModePrimal && forwardsShadow) ||
+                (Mode == DerivativeMode::ReverseModeGradient &&
+                 backwardsShadow) ||
+                (Mode == DerivativeMode::ForwardModeSplit && backwardsShadow);
             // On a Julia that zeroes allocations in late-gc-lowering, let it
             // zero the whole shadow instead of emitting a memset.
             bool zeroWithBundle =
@@ -4021,9 +4022,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
                 (Mode == DerivativeMode::ReverseModeGradient &&
                  backwardsShadow) ||
                 (Mode == DerivativeMode::ForwardModeSplit && backwardsShadow)) {
-              if (!inLoop) {
-                assert(zeroed);
-              }
+              assert(zeroed);
             }
           }
           gutils->invertedPointers.insert(

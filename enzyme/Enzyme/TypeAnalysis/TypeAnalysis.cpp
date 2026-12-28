@@ -49,6 +49,7 @@
 #include "llvm/IR/InstIterator.h"
 
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/KnownBits.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -2535,20 +2536,32 @@ void TypeAnalyzer::visitConstantExpr(ConstantExpr &CE) {
   I->eraseFromParent();
 }
 
+static bool holdsNumberBeside(const DataLayout &dl, Type *T,
+                              const TypeTree &TT);
+
+static bool partlyKnown(const DataLayout &dl, Type *T, const TypeTree &TT);
+
 void TypeAnalyzer::visitCmpInst(CmpInst &cmp) {
   // No directionality check needed as always true
   updateAnalysis(&cmp, TypeTree(BaseType::Integer).Only(-1, &cmp), &cmp);
   if (direction & UP) {
-    updateAnalysis(
-        cmp.getOperand(0),
-        TypeTree(getAnalysis(cmp.getOperand(1)).Inner0().PurgeAnything())
-            .Only(-1, &cmp),
-        &cmp);
-    updateAnalysis(
-        cmp.getOperand(1),
-        TypeTree(getAnalysis(cmp.getOperand(0)).Inner0().PurgeAnything())
-            .Only(-1, &cmp),
-        &cmp);
+    // What the first byte of the other operand holds says nothing about an
+    // integer that is known to hold a number beside other values.
+    auto &dl = fntypeinfo.Function->getParent()->getDataLayout();
+    for (int i = 0; i < 2; ++i) {
+      Value *op = cmp.getOperand(i);
+      if (holdsNumberBeside(dl, op->getType(), getAnalysis(op)))
+        continue;
+      // Nor, byte by byte, about one with bytes of which nothing is known yet.
+      if (interprocedural.byByte && !isa<Constant>(op) &&
+          partlyKnown(dl, op->getType(), getAnalysis(op)))
+        continue;
+      updateAnalysis(
+          op,
+          TypeTree(getAnalysis(cmp.getOperand(1 - i)).Inner0().PurgeAnything())
+              .Only(-1, &cmp),
+          &cmp);
+    }
   }
 }
 
@@ -2665,7 +2678,7 @@ bool TypeAnalyzer::deferConflict() {
   // Only a query under way starts again. An update made after its analysis
   // finished (a later query of a constant expression) reports as before.
   if (!EnzymeTypeAnalysisRetry || interprocedural.queryDepth == 0 ||
-      interprocedural.memoryRetry >= 2)
+      interprocedural.nextAttempt() == 0)
     return false;
   if (EnzymePrintType)
     llvm::errs() << "type conflict at memory retry step "
@@ -4160,9 +4173,13 @@ void TypeAnalyzer::visitSelectInst(SelectInst &I) {
              cmpI->getOperand(1) == I.getFalseValue()) ||
             (cmpI->getOperand(1) == I.getTrueValue() &&
              cmpI->getOperand(0) == I.getFalseValue())) {
-          auto vd = getAnalysis(I.getTrueValue()).Inner0();
-          vd &= getAnalysis(I.getFalseValue()).Inner0();
-          if (vd.isKnown()) {
+          auto &DL = fntypeinfo.Function->getParent()->getDataLayout();
+          TypeTree T = getAnalysis(I.getTrueValue());
+          TypeTree F = getAnalysis(I.getFalseValue());
+          auto vd = T.Inner0();
+          vd &= F.Inner0();
+          if (vd.isKnown() && takesFirst(DL, I.getType(), T) &&
+              takesFirst(DL, I.getType(), F)) {
             updateAnalysis(&I, TypeTree(vd).Only(-1, &I), &I);
             return;
           }
@@ -4200,6 +4217,17 @@ void TypeAnalyzer::visitSelectInst(SelectInst &I) {
             IsAnythingEverywhere(getAnalysis(Arms[i])))
           vd |= OutermostEntries(getAnalysis(Arms[1 - i]).PurgeAnything());
     }
+    // So has an integer that holds a number beside other values: a zero, as in
+    // the larger of the integer and 0, is valid as each of them.
+    if (I.getType()->isIntegerTy()) {
+      Value *Arms[2] = {I.getTrueValue(), I.getFalseValue()};
+      for (int i = 0; i < 2; ++i) {
+        TypeTree TT = getAnalysis(Arms[1 - i]);
+        if (IsAnythingEverywhere(getAnalysis(Arms[i])) &&
+            holdsNumberBeside(DL, I.getType(), TT))
+          vd |= OutermostEntries(TT);
+      }
+    }
     if (I.getType()->isIntOrIntVectorTy()) {
       auto getIntType = [&](Value *v) {
         return I.getType()->isIntegerTy() ? getAnalysis(v).Inner0()
@@ -4215,7 +4243,32 @@ void TypeAnalyzer::visitSelectInst(SelectInst &I) {
           if ((t == BaseType::Integer || t == BaseType::Anything) &&
               (f == BaseType::Integer || f == BaseType::Anything)) {
             if (mustRemainInteger(&I)) {
-              vd = TypeTree(BaseType::Integer).Only(-1, &I);
+              // A number packed beside the integer stays one.
+              int size = (DL.getTypeSizeInBits(I.getType()) + 7) / 8;
+              const TypeTree &T = getAnalysis(I.getTrueValue());
+              const TypeTree &F = getAnalysis(I.getFalseValue());
+              auto isInt = [](ConcreteType CT) {
+                return CT == BaseType::Integer || CT == BaseType::Anything;
+              };
+              // A byte without a type may belong to one, too (byByte).
+              bool holdsNumber = false, part = false;
+              if (I.getType()->isIntegerTy())
+                for (int i = 0; i < size; ++i) {
+                  holdsNumber |= T[{i}].isFloat() || F[{i}].isFloat();
+                  part |= !isInt(T[{i}]) || !isInt(F[{i}]);
+                }
+              if (part && !holdsNumber) {
+                holdsNumber = interprocedural.byByte;
+                interprocedural.tookPart = true;
+              }
+              if (!holdsNumber)
+                vd = TypeTree(BaseType::Integer).Only(-1, &I);
+              for (int i = 0; holdsNumber && i < size; ++i) {
+                if (!isInt(T[{i}]) || !isInt(F[{i}]))
+                  continue;
+                vd.remove({i});
+                vd.insert({i}, BaseType::Integer);
+              }
             }
           }
         }
@@ -4765,6 +4818,447 @@ static Type *packedFloatLanes(const DataLayout &dl, Type *T,
   }
 }
 
+/// What the type of the first byte of an integer says about its other bytes
+enum class ByteTypes {
+  /// They have that type, or the first byte has none.
+  Same,
+  /// Some of them have no type yet.
+  Unknown,
+  /// One of them has another type: the integer holds several values.
+  Differ,
+};
+
+/// How many bytes a value of type CT has, 1 if any number of them has it
+static int bytesOfType(const DataLayout &dl, ConcreteType CT) {
+  if (auto FT = CT.isFloat())
+    return (dl.getTypeSizeInBits(FT) + 7) / 8;
+  return CT == BaseType::Pointer ? dl.getPointerSize() : 1;
+}
+
+/// Whether a byte belongs to an integer, or is zero
+static bool isIntegerByte(ConcreteType CT) {
+  return CT == BaseType::Integer || CT == BaseType::Anything;
+}
+
+/// A byte that is zero counts as part of the integer beside it.
+static ByteTypes compareBytes(const DataLayout &dl, Type *T,
+                              const TypeTree &TT) {
+  if (!T || !T->isIntegerTy() || TT[{-1}].isKnown())
+    return ByteTypes::Same;
+  ConcreteType seen = TT[{0}];
+  if (!seen.isKnown())
+    return ByteTypes::Same;
+  int size = (dl.getTypeSizeInBits(T) + 7) / 8;
+  auto result = ByteTypes::Same;
+  for (int i = bytesOfType(dl, seen); i < size;) {
+    ConcreteType CT = TT[{i}];
+    i += bytesOfType(dl, CT);
+    if (!CT.isKnown()) {
+      result = ByteTypes::Unknown;
+    } else if (CT != seen) {
+      if (!isIntegerByte(CT) || !isIntegerByte(seen))
+        return ByteTypes::Differ;
+      seen = BaseType::Integer;
+    }
+  }
+  return result;
+}
+
+/// Whether the type of some bytes of an integer is known and that of others is
+/// not. That a byte is zero says nothing.
+static bool partlyKnown(const DataLayout &dl, Type *T, const TypeTree &TT) {
+  if (!T->isIntegerTy() || TT[{-1}].isKnown())
+    return false;
+  int size = (dl.getTypeSizeInBits(T) + 7) / 8;
+  bool known = false, unknown = false;
+  for (int i = 0; i < size;) {
+    ConcreteType CT = TT[{i}];
+    unknown |= !CT.isKnown();
+    known |= CT.isKnown() && CT != BaseType::Anything;
+    i += bytesOfType(dl, CT);
+  }
+  return known && unknown;
+}
+
+/// Whether an integer holds a number beside values of another type
+static bool holdsNumberBeside(const DataLayout &dl, Type *T,
+                              const TypeTree &TT) {
+  if (compareBytes(dl, T, TT) != ByteTypes::Differ)
+    return false;
+  int size = (dl.getTypeSizeInBits(T) + 7) / 8;
+  for (int i = 0; i < size; ++i)
+    if (TT[{i}].isFloat())
+      return true;
+  return false;
+}
+
+/// Whether all that is known of an integer is that some of its bytes are zero.
+/// That says nothing about the others.
+static bool onlyZerosKnown(const DataLayout &dl, Type *T, const TypeTree &TT) {
+  if (!T || !T->isIntegerTy() || TT[{-1}].isKnown())
+    return false;
+  int size = (dl.getTypeSizeInBits(T) + 7) / 8;
+  bool unknown = false;
+  for (int i = 0; i < size; ++i) {
+    ConcreteType CT = TT[{i}];
+    if (CT.isKnown() && CT != BaseType::Anything)
+      return false;
+    unknown |= !CT.isKnown();
+  }
+  return unknown;
+}
+
+/// Where a byte of the result of an operator comes from: an operand, or one of
+/// these, and its place there
+using ByteSource = std::pair<int, int>;
+/// The byte is zero by construction, which is Anything.
+constexpr int ZeroByte = -1;
+/// The byte is computed from those at its place in both operands.
+constexpr int ComputedByte = -2;
+
+/// The type of an integer with the bytes `from`. Sets keepsFloat if a float
+/// arrives there as a whole.
+static TypeTree typeOfBytes(const DataLayout &dl, ArrayRef<ByteSource> from,
+                            const TypeTree &LHS, const TypeTree &RHS,
+                            bool &keepsFloat) {
+  int size = from.size();
+  TypeTree Result;
+  for (int b = 0; b < size;) {
+    auto [arg, at] = from[b];
+    ConcreteType CT = BaseType::Unknown;
+    if (arg == ZeroByte)
+      CT = BaseType::Anything;
+    else if (arg != ComputedByte)
+      CT = (arg == 0 ? LHS : RHS)[{at}];
+    else if (isIntegerByte(LHS[{at}]) && isIntegerByte(RHS[{at}]))
+      CT = BaseType::Integer;
+    int whole = bytesOfType(dl, CT);
+    // Part of a float or a pointer is neither.
+    bool complete = at % whole == 0 && b + whole <= size;
+    for (int i = 1; complete && i < whole; i++)
+      complete = from[b + i] == ByteSource(arg, at + i);
+    if (!complete) {
+      b++;
+      continue;
+    }
+    if (CT.isKnown())
+      Result.insert({b}, CT);
+    if (CT.isFloat())
+      keepsFloat = true;
+    b += whole;
+  }
+  Result.CanonicalizeInPlace(size, dl);
+  return Result;
+}
+
+/// The type of an integer whose bytes an or or a shift by a constant only moves
+/// around, as where a { float, int } is packed into an i64 with zext, shl and
+/// or, and its int taken out again with lshr. The parts differ in type, so each
+/// byte has the type that it has in the operand it comes from. A byte that is
+/// zero by construction is Anything. Empty if the operator does more than that,
+/// or if the types of the whole operands already say what the result is.
+static TypeTree packedBytes(const DataLayout &dl, Type *T,
+                            Instruction::BinaryOps Opcode, Value *Args[2],
+                            const TypeTree &LHS, const TypeTree &RHS) {
+  if (!T || !T->isIntegerTy() || dl.isBigEndian())
+    return TypeTree();
+  unsigned width = T->getIntegerBitWidth();
+  if (width % 8 != 0 || width > 128)
+    return TypeTree();
+  int size = width / 8;
+  SmallVector<ByteSource, 16> from(size, {ZeroByte, 0});
+  // An or keeps its former type unless it puts a float beside something else.
+  bool moves = false;
+  switch (Opcode) {
+  case BinaryOperator::Or: {
+    if (!Args[0] || !Args[1] || !isStructurallyDisjointOr(Args[0], Args[1]))
+      return TypeTree();
+    for (int i = 0; i < 2; i++) {
+      APInt zero = structurallyZeroBits(Args[i]);
+      for (int b = 0; b < size; b++) {
+        if (zero.extractBits(8, 8 * b).isAllOnes())
+          continue;
+        // The byte holds bits of both operands.
+        if (from[b].first != ZeroByte)
+          return TypeTree();
+        from[b] = {i, b};
+      }
+    }
+    break;
+  }
+  case BinaryOperator::LShr:
+  case BinaryOperator::Shl: {
+    auto CI = dyn_cast_or_null<ConstantInt>(Args[1]);
+    if (!CI || !CI->getValue().ult(width) || CI->getValue().urem(8) != 0 ||
+        LHS[{-1}].isKnown())
+      return TypeTree();
+    int by = CI->getZExtValue() / 8;
+    if (Opcode == BinaryOperator::Shl)
+      by = -by;
+    for (int b = 0; b < size; b++)
+      if (b + by >= 0 && b + by < size)
+        from[b] = {0, b + by};
+    moves = true;
+    break;
+  }
+  default:
+    return TypeTree();
+  }
+
+  TypeTree Result = typeOfBytes(dl, from, LHS, RHS, moves);
+  return moves ? Result : TypeTree();
+}
+
+/// Whether no number that an operand holds is left in the result, as where a
+/// hash is computed from a struct in an integer
+static bool breaksNumbers(Instruction::BinaryOps Opcode, Value *Args[2]) {
+  auto CI = dyn_cast_or_null<ConstantInt>(Args[1]);
+  if (!CI)
+    return false;
+  const APInt &C = CI->getValue();
+  switch (Opcode) {
+  case BinaryOperator::Mul:
+  case BinaryOperator::UDiv:
+  case BinaryOperator::SDiv:
+  case BinaryOperator::URem:
+  case BinaryOperator::SRem:
+    return C.ugt(1) && !C.isPowerOf2();
+  case BinaryOperator::Shl:
+  case BinaryOperator::LShr:
+  case BinaryOperator::AShr:
+    return C.ult(C.getBitWidth()) && C.urem(8) != 0;
+  default:
+    return false;
+  }
+}
+
+/// The type of the result where an operand is an integer that holds several
+/// values, of which the type of its first byte says nothing. An and, or or xor
+/// changes each byte by itself, and leaves one alone for some constants, as
+/// where a flag beside a float is changed. What a shift by a constant leaves of
+/// an integer is one. Anything else mixes the values up and has no type.
+static TypeTree mixedBytes(const DataLayout &dl, Type *T,
+                           Instruction::BinaryOps Opcode, Value *Args[2],
+                           const TypeTree &LHS, const TypeTree &RHS) {
+  unsigned width = T->getIntegerBitWidth();
+  if (width % 8 != 0 || width > 128 || dl.isBigEndian())
+    return TypeTree();
+  int size = width / 8;
+  bool keepsFloat = false;
+  switch (Opcode) {
+  case BinaryOperator::And:
+  case BinaryOperator::Or:
+  case BinaryOperator::Xor: {
+    SmallVector<ByteSource, 16> from;
+    for (int b = 0; b < size; b++)
+      from.push_back({ComputedByte, b});
+    for (int i = 0; i < 2; i++) {
+      if (!Args[i])
+        continue;
+      APInt zero = structurallyZeroBits(Args[i]);
+      auto CI = dyn_cast<ConstantInt>(Args[i]);
+      for (int b = 0; b < size; b++) {
+        bool zeros = zero.extractBits(8, 8 * b).isAllOnes();
+        bool ones = CI && CI->getValue().extractBits(8, 8 * b).isAllOnes();
+        if (Opcode == BinaryOperator::And
+                ? zeros
+                : Opcode == BinaryOperator::Or && ones)
+          from[b] = {ZeroByte, 0};
+        else if ((Opcode == BinaryOperator::And ? ones : zeros) &&
+                 from[b].first == ComputedByte)
+          from[b] = {1 - i, b};
+      }
+    }
+    TypeTree Result = typeOfBytes(dl, from, LHS, RHS, keepsFloat);
+    for (int b = 0; b < size; b++)
+      if (!isIntegerByte(Result[{b}]))
+        return Result;
+    return TypeTree(BaseType::Integer).Only(-1, nullptr);
+  }
+  case BinaryOperator::Shl:
+  case BinaryOperator::LShr:
+  case BinaryOperator::AShr: {
+    auto CI = dyn_cast_or_null<ConstantInt>(Args[1]);
+    if (!CI || !CI->getValue().ult(width))
+      return TypeTree();
+    int by = CI->getZExtValue() / 8;
+    bool up = Opcode == BinaryOperator::Shl;
+    for (int b = up ? 0 : by; b < (up ? size - by : size); b++)
+      if (!isIntegerByte(LHS[{b}]))
+        return TypeTree();
+    return TypeTree(BaseType::Integer).Only(-1, nullptr);
+  }
+  default:
+    return TypeTree();
+  }
+}
+
+bool TypeAnalyzer::takesFirst(const DataLayout &dl, Type *T,
+                              const TypeTree &V) {
+  auto bytes = compareBytes(dl, T, V);
+  if (bytes == ByteTypes::Unknown && !interprocedural.byByte)
+    interprocedural.tookPart = true;
+  return bytes == ByteTypes::Same ||
+         (bytes == ByteTypes::Unknown && !interprocedural.byByte);
+}
+
+/// The place of a number of `size` bytes in the result of I if it is at byte
+/// `at` of an operand and I leaves it whole, -1 otherwise
+static int placeInResult(const DataLayout &dl, const Use &U, int at, int size) {
+  auto &I = *cast<Instruction>(U.getUser());
+  unsigned op = U.getOperandNo();
+  if (!I.getType()->isIntOrIntVectorTy())
+    return -1;
+  if (isa<PHINode>(I) || isa<FreezeInst>(I) || isa<BitCastInst>(I))
+    return at;
+  if (isa<SelectInst>(I))
+    return op == 0 ? -1 : at;
+  int resultBits = dl.getTypeSizeInBits(I.getType());
+  auto fits = [&](int place) {
+    return place >= 0 && 8 * (place + size) <= resultBits ? place : -1;
+  };
+  if (auto II = dyn_cast<IntrinsicInst>(&I))
+    switch (II->getIntrinsicID()) {
+    case Intrinsic::expect:
+    case Intrinsic::expect_with_probability:
+      return op == 0 ? at : -1;
+    case Intrinsic::smax:
+    case Intrinsic::smin:
+    case Intrinsic::umax:
+    case Intrinsic::umin:
+      return at;
+    default:
+      return -1;
+    }
+  if (isa<InsertElementInst>(I) || isa<ExtractElementInst>(I)) {
+    bool insert = isa<InsertElementInst>(I);
+    auto CI = dyn_cast<ConstantInt>(I.getOperand(insert ? 2 : 1));
+    int bits =
+        dl.getTypeSizeInBits(insert ? I.getOperand(1)->getType() : I.getType());
+    if (!CI || bits % 8 != 0 || CI->getValue().ugt(64))
+      return -1;
+    int from = CI->getZExtValue() * bits / 8;
+    if (!insert)
+      return fits(at - from);
+    if (op == 1)
+      return fits(from + at);
+    return at + size <= from || from + bits / 8 <= at ? at : -1;
+  }
+  if (!I.getType()->isIntegerTy())
+    return -1;
+  if (isa<TruncInst>(I) || isa<ZExtInst>(I) || isa<SExtInst>(I))
+    return fits(at);
+  auto BO = dyn_cast<BinaryOperator>(&I);
+  if (!BO)
+    return -1;
+  Value *other = I.getOperand(1 - op);
+  auto CI = dyn_cast<ConstantInt>(other);
+  switch (BO->getOpcode()) {
+  case BinaryOperator::And:
+    return CI && CI->getValue().extractBits(8 * size, 8 * at).isAllOnes() ? at
+                                                                          : -1;
+  case BinaryOperator::Sub:
+    if (op == 1)
+      return -1;
+    [[fallthrough]];
+  case BinaryOperator::Or:
+  case BinaryOperator::Xor:
+  case BinaryOperator::Add:
+    return structurallyZeroBits(other).extractBits(8 * size, 8 * at).isAllOnes()
+               ? at
+               : -1;
+  case BinaryOperator::Shl:
+  case BinaryOperator::LShr:
+  case BinaryOperator::AShr: {
+    if (op != 0 || !CI || !CI->getValue().ult(resultBits) ||
+        CI->getZExtValue() % 8 != 0)
+      return -1;
+    int by = CI->getZExtValue() / 8;
+    return fits(BO->getOpcode() == BinaryOperator::Shl ? at + by : at - by);
+  }
+  default:
+    return -1;
+  }
+}
+
+void TypeAnalyzer::checkPackedNumbers() {
+  auto &dl = fntypeinfo.Function->getParent()->getDataLayout();
+  if (dl.isBigEndian())
+    return;
+  // Each integer that holds a whole number, with the place and size of that
+  SetVector<std::pair<Value *, std::pair<int, int>>> numbers;
+  auto addNumbersOf = [&](Value &V) {
+    if (!V.getType()->isIntOrIntVectorTy() ||
+        isa<ScalableVectorType>(V.getType()))
+      return;
+    auto found = analysis.find(&V);
+    if (found == analysis.end())
+      return;
+    int size = dl.getTypeSizeInBits(V.getType()) / 8;
+    // A float that is widened with zeros has its type in all bytes.
+    auto isZero = [&](int at, int bytes) {
+      return V.getType()->isIntegerTy() &&
+             (structurallyZeroBits(&V) | computeKnownBits(&V, dl).Zero)
+                 .extractBits(8 * bytes, 8 * at)
+                 .isAllOnes();
+    };
+    for (int at = 0; at < size;) {
+      ConcreteType CT = found->second[{at}];
+      int bytes = bytesOfType(dl, CT);
+      if (CT.isFloat() && at + bytes <= size && !isZero(at, bytes))
+        numbers.insert({&V, {at, bytes}});
+      at += bytes;
+    }
+  };
+  for (auto &arg : fntypeinfo.Function->args())
+    addNumbersOf(arg);
+  for (auto &I : instructions(*fntypeinfo.Function))
+    addNumbersOf(I);
+
+  for (size_t i = 0; i < numbers.size(); ++i) {
+    Value *V = numbers[i].first;
+    auto [at, size] = numbers[i].second;
+    for (const Use &U : V->uses()) {
+      auto I = dyn_cast<Instruction>(U.getUser());
+      if (!I)
+        continue;
+      int place = placeInResult(dl, U, at, size);
+      if (place != -1) {
+        numbers.insert({I, {place, size}});
+        continue;
+      }
+      auto call = dyn_cast<CallBase>(I);
+      bool leaves = isa<ReturnInst>(I) || isa<InsertValueInst>(I) ||
+                    (isa<StoreInst>(I) && U.getOperandNo() == 0) ||
+                    (isa<AtomicRMWInst>(I) && U.getOperandNo() == 1) ||
+                    (isa<AtomicCmpXchgInst>(I) && U.getOperandNo() == 2) ||
+                    (call && !isa<IntrinsicInst>(I) && call->isArgOperand(&U));
+      if (!leaves)
+        continue;
+      const TypeTree &TT = getAnalysis(V);
+      bool lost = false;
+      for (int b = at; b < at + size; ++b)
+        lost |= isIntegerByte(TT[{b}]);
+      if (!lost)
+        continue;
+      interprocedural.tookPart = true;
+      if (deferConflict())
+        return;
+      std::string str;
+      raw_string_ostream ss(str);
+      ss << "Illegal type analysis: the number at byte " << at << " of " << *V
+         << " " << TT.str() << " is taken for an integer in " << *I << "\n";
+      if (CustomErrorHandler) {
+        CustomErrorHandler(str.c_str(), wrap(V), ErrorType::IllegalTypeAnalysis,
+                           (void *)this, wrap(I), nullptr);
+        return;
+      }
+      EmitFailure("IllegalUpdateAnalysis", I->getDebugLoc(), I, ss.str());
+      report_fatal_error("Performed illegal updateAnalysis");
+    }
+  }
+}
+
 /// How many addresses the integer S adds up: 1 for a pointer cast to an
 /// integer, with or without an offset, 0 for an integer or the distance between
 /// two pointers, and -1 for an address with its sign reversed, as in
@@ -4853,6 +5347,21 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
     auto AnalysisLHS = LHS.Data0();
     auto AnalysisRHS = RHS.Data0();
     auto AnalysisRet = Ret.Data0();
+    if (onlyZerosKnown(dl, T, LHS))
+      AnalysisLHS = TypeTree();
+    if (onlyZerosKnown(dl, T, RHS))
+      AnalysisRHS = TypeTree();
+    if (onlyZerosKnown(dl, T, Ret))
+      AnalysisRet = TypeTree();
+
+    if (Opcode == BinaryOperator::Add || Opcode == BinaryOperator::Sub) {
+      if (!takesFirst(dl, T, LHS))
+        AnalysisLHS = TypeTree();
+      if (!takesFirst(dl, T, RHS))
+        AnalysisRHS = TypeTree();
+    }
+    if (!takesFirst(dl, T, Ret) && interprocedural.byByte)
+      AnalysisRet = TypeTree();
 
     // LLVM hoists the part `offset - src` of an overlap check
     // `dst - src + offset < size` out of a loop. That part holds an address
@@ -5102,6 +5611,38 @@ void TypeAnalyzer::visitBinaryOperation(const DataLayout &dl, llvm::Type *T,
         return;
       if (Type *FT = packedFloatLanes(dl, T, Opcode, Args, LHS, RHS)) {
         Ret = TypeTree(ConcreteType(FT)).Only(-1, nullptr);
+        return;
+      }
+      // A shift moves the bytes, but while only an integer is known in them,
+      // the result counts as one.
+      bool shiftsPart =
+          (Opcode == BinaryOperator::Shl || Opcode == BinaryOperator::LShr) &&
+          AnalysisLHS[{}] == BaseType::Integer &&
+          compareBytes(dl, T, LHS) == ByteTypes::Unknown &&
+          takesFirst(dl, T, LHS);
+      TypeTree Packed =
+          shiftsPart ? TypeTree() : packedBytes(dl, T, Opcode, Args, LHS, RHS);
+      if (Packed.isKnown()) {
+        Ret = Packed;
+        return;
+      }
+      bool takesLHS = takesFirst(dl, T, LHS), takesRHS = takesFirst(dl, T, RHS);
+      if ((!takesLHS || !takesRHS) && !breaksNumbers(Opcode, Args)) {
+        TypeTree Mixed = mixedBytes(dl, T, Opcode, Args, LHS, RHS);
+        // The result has a type as a whole from before the types of all bytes
+        // of the operand were known: the query starts again byte by byte. A
+        // small result, as of `x & 1`, is an integer whatever x holds.
+        ConcreteType former = isa<BinaryOperator>(origin)
+                                  ? getAnalysis(origin)[{-1}]
+                                  : ConcreteType(BaseType::Unknown);
+        if (!interprocedural.byByte && former.isKnown() &&
+            former != BaseType::Anything && Mixed[{-1}] != former &&
+            !hasSmallIntegerRange(origin, SE)) {
+          interprocedural.tookPart = true;
+          updateAnalysis(origin, takesLHS ? RHS : LHS, origin);
+          return;
+        }
+        Ret = Mixed;
         return;
       }
       TypeTree Result = AnalysisLHS;
@@ -5358,6 +5899,7 @@ void TypeAnalyzer::visitBinaryOperator(BinaryOperator &I) {
   TypeTree Ret = getAnalysis(&I);
   TypeTree LHS = getAnalysis(I.getOperand(0));
   TypeTree RHS = getAnalysis(I.getOperand(1));
+  auto &DL = I.getParent()->getParent()->getParent()->getDataLayout();
   bool smallInt = false;
   if ((direction & DOWN) && I.getType()->isIntegerTy()) {
     auto cur = Ret[{-1}];
@@ -5367,7 +5909,6 @@ void TypeAnalyzer::visitBinaryOperator(BinaryOperator &I) {
       Ret = TypeTree(BaseType::Integer).Only(-1, &I);
     }
   }
-  auto &DL = I.getParent()->getParent()->getParent()->getDataLayout();
   visitBinaryOperation(DL, I.getType(), I.getOpcode(), Args, Ret, LHS, RHS, &I);
 
   if (direction & UP) {
@@ -8596,6 +9137,9 @@ bool TypeAnalyzer::mustRemainInteger(Value *val, bool *returned,
       seen[val].first = false;
       continue;
     }
+    // The value of an integer, not its bits.
+    if (isa<SIToFPInst>(u) || isa<UIToFPInst>(u))
+      continue;
     if (isa<CastInst>(u)) {
       if (!u->getType()->isIntOrIntVectorTy()) {
         seen[val].first = false;
@@ -8841,7 +9385,20 @@ void TypeAnalyzer::visitIPOCall(CallBase &call, Function &fn) {
       bool returned = false;
       if (mustRemainInteger(&call, &returned, /*offsetsIntoObjects*/ true) &&
           !returned) {
-        vd = TypeTree(BaseType::Integer).Only(-1, &call);
+        // A number packed beside the integer stays one.
+        auto &DL = call.getParent()->getParent()->getParent()->getDataLayout();
+        int size = (DL.getTypeSizeInBits(call.getType()) + 7) / 8;
+        bool holdsNumber = false;
+        for (int i = 0; i < size; ++i)
+          holdsNumber |= vd[{i}].isFloat() != nullptr;
+        if (!holdsNumber)
+          vd = TypeTree(BaseType::Integer).Only(-1, &call);
+        for (int i = 0; holdsNumber && i < size; ++i) {
+          if (vd[{i}] != BaseType::Anything)
+            continue;
+          vd.remove({i});
+          vd.insert({i}, BaseType::Integer);
+        }
       }
     }
     refineAggregateIntegerFields(&call, vd);
@@ -8859,7 +9416,9 @@ TypeResults TypeAnalysis::analyzeFunction(const FnTypeInfo &fn) {
   // A query answered at a later step before is answered there again.
   unsigned step = retryStepOf(fn);
   while (true) {
-    memoryRetry = step;
+    attempt = step;
+    memoryRetry = attempts[step].memoryRetry;
+    byByte = attempts[step].byByte;
     if (step != 0)
       std::swap(analyzedFunctions, retriedFunctions[step - 1]);
     TypeResults result = analyzeFunctionAtStep(fn);
@@ -8872,7 +9431,10 @@ TypeResults TypeAnalysis::analyzeFunction(const FnTypeInfo &fn) {
     abandonedQueries.clear();
     if (step != 0)
       std::swap(analyzedFunctions, retriedFunctions[step - 1]);
+    unsigned next = nextAttempt();
+    attempt = 0;
     memoryRetry = 0;
+    byByte = false;
     retryPending = false;
     if (!retry) {
       if (step != 0)
@@ -8880,8 +9442,19 @@ TypeResults TypeAnalysis::analyzeFunction(const FnTypeInfo &fn) {
       return result;
     }
     // deferConflict defers nothing at the last step, so this ends there
-    ++step;
+    assert(next > step);
+    step = next;
   }
+}
+
+const TypeAnalysis::Attempt TypeAnalysis::attempts[numAttempts] = {
+    {0, false}, {0, true}, {1, false}, {2, false}, {2, true}};
+
+unsigned TypeAnalysis::nextAttempt() const {
+  for (unsigned i = attempt + 1; i < numAttempts; ++i)
+    if (tookPart || !attempts[i].byByte)
+      return i;
+  return 0;
 }
 
 unsigned TypeAnalysis::retryStepOf(const FnTypeInfo &fn) const {
@@ -8922,6 +9495,8 @@ TypeResults TypeAnalysis::analyzeFunctionAtStep(const FnTypeInfo &fn) {
     llvm::errs() << "analyzing function " << fn.Function->getName();
     if (memoryRetry != 0)
       llvm::errs() << " at memory retry step " << memoryRetry;
+    if (byByte)
+      llvm::errs() << " byte by byte";
     llvm::errs() << "\n";
     for (auto &pair : fn.Arguments) {
       llvm::errs() << " + knowndata: ";
@@ -8940,6 +9515,8 @@ TypeResults TypeAnalysis::analyzeFunctionAtStep(const FnTypeInfo &fn) {
   analysis.prepareArgs();
   analysis.considerTBAA();
   analysis.run();
+  if (!retryPending && !analysis.Invalid)
+    analysis.checkPackedNumbers();
   --queryDepth;
 
   // A conflict stopped this analysis before it finished: the query that
@@ -9124,6 +9701,44 @@ bool TypeResults::anyFloat(StoreInst *SI, bool anythingIsFloat) const {
   return anyFloat(sval, anythingIsFloat);
 }
 
+// Whether the part of type `T` at `offset` of a value of type tree `q` may hold
+// a pointer. What is of unknown type may, unless it is a floating-point part of
+// an aggregate.
+static bool anyPointerAt(const TypeTree &q, Type *T, size_t offset,
+                         const DataLayout &DL, bool inAggregate = false) {
+  if (auto ST = dyn_cast<StructType>(T)) {
+    auto SL = DL.getStructLayout(ST);
+    for (unsigned i = 0; i < ST->getNumElements(); i++)
+      if (anyPointerAt(q, ST->getElementType(i),
+                       offset + (size_t)SL->getElementOffset(i), DL, true))
+        return true;
+    return false;
+  }
+  if (auto AT = dyn_cast<ArrayType>(T)) {
+    size_t size = DL.getTypeAllocSize(AT->getElementType());
+    for (size_t i = 0; i < AT->getNumElements(); i++)
+      if (anyPointerAt(q, AT->getElementType(), offset + i * size, DL, true))
+        return true;
+    return false;
+  }
+
+  bool isNumber = inAggregate && T->isFPOrFPVectorTy();
+  size_t end = offset + (DL.getTypeSizeInBits(T) + 7) / 8;
+  for (size_t i = offset; i < end;) {
+    auto dt = q[{(int)i}];
+    if (auto FT = dt.isFloat()) {
+      i += (DL.getTypeSizeInBits(FT) + 7) / 8;
+      continue;
+    }
+    if (dt == BaseType::Integer || (isNumber && dt != BaseType::Pointer)) {
+      i++;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 bool TypeResults::anyPointer(Value *val) const {
   assert(val);
   assert(val->getType());
@@ -9136,26 +9751,7 @@ bool TypeResults::anyPointer(Value *val) const {
     return false;
 
   auto &dl = analyzer->fntypeinfo.Function->getParent()->getDataLayout();
-  SmallSet<size_t, 8> offs;
-  size_t ObjSize = skippedBytes(offs, val->getType(), dl);
-
-  for (size_t i = 0; i < ObjSize;) {
-    dt = q[{(int)i}];
-    if (dt == BaseType::Integer) {
-      i++;
-      continue;
-    }
-    if (auto FT = dt.isFloat()) {
-      i += (dl.getTypeSizeInBits(FT) + 7) / 8;
-      continue;
-    }
-    if (offs.count(i)) {
-      i++;
-      continue;
-    }
-    return true;
-  }
-  return false;
+  return anyPointerAt(q, val->getType(), 0, dl);
 }
 
 void TypeResults::dump(llvm::raw_ostream &ss) const { analyzer->dump(ss); }
@@ -9348,7 +9944,10 @@ void TypeAnalysis::clear() {
     analyses.clear();
   retriedQueries.clear();
   abandonedQueries.clear();
+  attempt = 0;
   memoryRetry = 0;
+  byByte = false;
+  tookPart = false;
   retryPending = false;
   pointeeNamingTBAA.clear();
 }

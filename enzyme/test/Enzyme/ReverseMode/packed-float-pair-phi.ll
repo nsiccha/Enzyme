@@ -51,7 +51,7 @@ declare void @__enzyme_autodiff(...)
 ; CHECK-NEXT: %{{.+}} = shl i64 %[[dsh]], 32
 ; CHECK: invertjoin:
 ; CHECK: %[[dhishl:.+]] = and i64 %[[dpack:.+]], -4294967296
-; CHECK-NEXT: %{{.+}} = and i64 %[[dpack]], 4294967295
+; CHECK: %{{.+}} = and i64 %[[dpack]], 4294967295
 ; CHECK: store i64 0, i64* %"lo.ext'de"
 ; CHECK-NEXT: %[[dhs:.+]] = load i64, i64* %"hi.shl'de"
 ; CHECK-NEXT: %{{.+}} = lshr i64 %[[dhs]], 32

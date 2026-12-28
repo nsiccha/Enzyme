@@ -518,6 +518,10 @@ public:
   /// the current contents of knownRecomputeHeuristic.
   mutable llvm::SmallPtrSet<const llvm::Value *, 1>
       verifiedNoCacheWholeAllocation;
+  /// The inactive calls for which DifferentialUseAnalysis is finding out, or
+  /// has found out for its current question, whether their reverse has to free
+  /// memory.
+  mutable llvm::DenseMap<const llvm::CallBase *, bool> allocationNeededAnswers;
   bool shouldRecompute(const llvm::Value *val,
                        const llvm::ValueToValueMapTy &available,
                        llvm::IRBuilder<> *BuilderM);
