@@ -6432,14 +6432,16 @@ static bool hasConstantShadow(const GlobalVariable &GV, DerivativeMode mode,
 /// and width. The first shadow that is needed is "enzyme_shadow", which a
 /// program can also give itself. That one serves every mode with the
 /// supplied layout. A shadow made here has one lane for each derivative, and it
-/// may serve one mode only.
+/// may serve one mode only. A table of functions holds either the derivatives
+/// that compare addresses when they run or those that do not.
 static std::string getShadowKind(const GlobalVariable &GV, DerivativeMode mode,
-                                 unsigned width) {
+                                 unsigned width, bool runtimeActivity) {
   auto md = GV.getMetadata("enzyme_shadow_purpose");
   if (!md)
     return "enzyme_shadow";
   auto lanes = std::to_string(width);
-  auto purpose = getShadowPurpose(mode, width);
+  auto purpose =
+      getShadowPurpose(mode, width, runtimeActivity && holdsFunctions(GV));
   if (cast<MDString>(md->getOperand(0))->getString() == purpose)
     return "enzyme_shadow";
   if (hasShadowPerMode(GV, width))
@@ -6452,14 +6454,18 @@ static std::string getShadowKind(const GlobalVariable &GV, DerivativeMode mode,
 /// Record a shadow of GV that was made for derivatives of the given mode and
 /// width as what getShadowKind returned.
 static void setShadow(GlobalVariable &GV, StringRef kind, Constant *shadow,
-                      DerivativeMode mode, unsigned width) {
+                      DerivativeMode mode, unsigned width,
+                      bool runtimeActivity) {
   auto &C = GV.getContext();
   GV.setMetadata(kind, MDTuple::get(C, {ConstantAsMetadata::get(shadow)}));
   if (kind == "enzyme_shadow")
     GV.setMetadata(
         "enzyme_shadow_purpose",
-        MDTuple::get(C, {MDString::get(C, getShadowPurpose(mode, width)),
-                         MDString::get(C, std::to_string(width))}));
+        MDTuple::get(
+            C, {MDString::get(
+                    C, getShadowPurpose(mode, width,
+                                        runtimeActivity && holdsFunctions(GV))),
+                MDString::get(C, std::to_string(width))}));
 }
 
 /// A user-supplied !enzyme_shadow describes one layout. Never index a
@@ -6665,7 +6671,7 @@ Constant *GradientUtils::GetOrCreateShadowConstant(
         startsWith(arg->getName(), "??_R")) // any of the MS RTTI manglings
       return arg;
 
-    const std::string kind = getShadowKind(*arg, mode, width);
+    const std::string kind = getShadowKind(*arg, mode, width, runtimeActivity);
     if (hasMetadata(arg, kind)) {
       auto md = arg->getMetadata(kind);
       if (!isa<MDTuple>(md)) {
@@ -6708,7 +6714,7 @@ Constant *GradientUtils::GetOrCreateShadowConstant(
           getShadowLinkage(*arg), Constant::getNullValue(type),
           arg->getName() + "_shadow", arg, arg->getThreadLocalMode(),
           arg->getType()->getAddressSpace(), arg->isExternallyInitialized());
-      setShadow(*arg, kind, shadow, mode, width);
+      setShadow(*arg, kind, shadow, mode, width, runtimeActivity);
       shadow->setAlignment(arg->getAlign());
       shadow->setUnnamedAddr(arg->getUnnamedAddr());
       if (arg->hasInitializer())
@@ -8100,7 +8106,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
   } else if (auto arg = dyn_cast<GlobalVariable>(oval)) {
     if (!checkShadowLayout(*arg, width, *oldFunc))
       return UndefValue::get(getShadowType(arg->getType()));
-    const std::string kind = getShadowKind(*arg, mode, width);
+    const std::string kind = getShadowKind(*arg, mode, width, runtimeActivity);
     if (!hasMetadata(arg, kind)) {
 
       if ((kind == "enzyme_shadow" || !holdsFunctions(*arg)) &&
@@ -8242,7 +8248,7 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
                 getOrCreateCommonGlobalShadow(arg, TTG, [&](Constant *C) {
                   return invertPointerM(C, BuilderM, TTG);
                 })) {
-          setShadow(*arg, kind, shadow, mode, width);
+          setShadow(*arg, kind, shadow, mode, width, runtimeActivity);
           if (shadow->getMetadata(GeneratedShadow))
             if (auto users = arg->getMetadata("enzyme_shadow_users"))
               shadow->setMetadata(GeneratedShadow, users);
@@ -8303,7 +8309,8 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
         };
 
         Value *shadow = applyChainRule(oval->getType(), BuilderM, rule);
-        setShadow(*arg, kind, cast<Constant>(shadow), mode, width);
+        setShadow(*arg, kind, cast<Constant>(shadow), mode, width,
+                  runtimeActivity);
         if (getWidth() != 1) {
           BuilderM.Insert(InsertValueInst::Create(shadow, arg, {0}), "tmp");
         }
@@ -12267,78 +12274,6 @@ void GradientUtils::eraseFictiousPHIs() {
   }
 }
 
-/// Whether \p call can return the address that it gets for an argument from a
-/// function that is called through a pointer, by itself or further inside.
-static bool returnsFromPointerCall(CallBase &call,
-                                   SmallPtrSetImpl<const Value *> &seen) {
-  if (call.isInlineAsm())
-    return false;
-  auto F = getFunctionFromCall(&call);
-  // The address of a function of the runtime is a constant.
-  if (!F)
-    return !isa<Constant>(call.getCalledOperand());
-  if (F->empty() || !seen.insert(F).second)
-    return false;
-  SmallVector<Value *, 4> todo;
-  for (auto &BB : *F)
-    if (auto RI = dyn_cast<ReturnInst>(BB.getTerminator()))
-      if (auto RV = RI->getReturnValue())
-        todo.push_back(RV);
-  while (!todo.empty()) {
-    auto V = todo.pop_back_val();
-    if (!seen.insert(V).second)
-      continue;
-    if (auto CB = dyn_cast<CallBase>(V)) {
-      if (returnsFromPointerCall(*CB, seen))
-        return true;
-    } else if (auto LI = dyn_cast<LoadInst>(V)) {
-      // Unoptimized code keeps what it returns in a local variable.
-      if (auto AI =
-              dyn_cast<AllocaInst>(getBaseObject(LI->getPointerOperand())))
-        for (auto U : AI->users())
-          if (auto SI = dyn_cast<StoreInst>(U))
-            if (SI->getPointerOperand() == AI)
-              todo.push_back(SI->getValueOperand());
-    } else if (isa<CastInst>(V) || isa<GetElementPtrInst>(V) ||
-               isa<ExtractValueInst>(V) || isa<FreezeInst>(V))
-      todo.push_back(cast<Instruction>(V)->getOperand(0));
-    else if (isa<SelectInst>(V) || isa<PHINode>(V) || isa<InsertValueInst>(V))
-      for (auto &op : cast<Instruction>(V)->operands())
-        todo.push_back(op);
-  }
-  return false;
-}
-
-/// Whether the function passes a constant address to a function that is called
-/// through a pointer, and uses an address that it returns. That can be the same
-/// address, which then is its own shadow.
-static bool usesReturnedConstants(const GradientUtils &gutils) {
-  auto &DL = gutils.oldFunc->getParent()->getDataLayout();
-  for (auto &BB : *gutils.oldFunc)
-    for (auto &I : BB) {
-      auto call = dyn_cast<CallBase>(&I);
-      if (!call)
-        continue;
-      // A struct that is too large for the registers is returned in memory.
-      bool address = !call->getType()->isVoidTy() &&
-                     !gutils.isConstantValue(call) &&
-                     canHoldPointer(call->getType(), DL);
-      if (call->hasStructRetAttr())
-        address |= !gutils.isConstantValue(call->getArgOperand(0)) &&
-                   canHoldPointer(call->getParamStructRetType(0), DL);
-      if (!address || none_of(call->args(), [&](Use &arg) {
-            return arg->getType()->isPtrOrPtrVectorTy() &&
-                   !isa<ConstantPointerNull>(arg) && !isa<UndefValue>(arg) &&
-                   !isa<Function>(arg) && gutils.isConstantValue(arg);
-          }))
-        continue;
-      SmallPtrSet<const Value *, 8> seen;
-      if (returnsFromPointerCall(*call, seen))
-        return true;
-    }
-  return false;
-}
-
 void GradientUtils::forceActiveDetection() {
 
   TimeTraceScope timeScope("Activity Analysis", oldFunc->getName());
@@ -12358,8 +12293,10 @@ void GradientUtils::forceActiveDetection() {
   }
 
   // The caller of a function that is called through a pointer cannot tell which
-  // address it returns before the program runs. Compare the two then.
-  if (!runtimeActivity && usesReturnedConstants(*this))
+  // address it gives back before the program runs. Compare the two then. Julia
+  // has its own calls through pointers and its own error for this.
+  if (!runtimeActivity && !CustomErrorHandler &&
+      Logic.Addresses.canBeConstant(*this))
     runtimeActivity = true;
 }
 

@@ -12109,6 +12109,7 @@ void EnzymeLogic::replaceLocalGlobalShadows(GlobalVariable *Global,
 
 void EnzymeLogic::clear() {
   PPC.clear();
+  Addresses.clear();
   LocalGlobalShadows.clear();
   IgnoredPrimalArguments.clear();
   AugmentedCachedFunctions.clear();

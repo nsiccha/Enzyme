@@ -141,7 +141,8 @@ static Function *getInactiveVirtualMethod(Module &M, VirtualMethod Method) {
   return F;
 }
 
-std::string getShadowPurpose(DerivativeMode mode, unsigned width) {
+std::string getShadowPurpose(DerivativeMode mode, unsigned width,
+                             bool runtimeActivity) {
   std::string Name;
   switch (mode) {
   case DerivativeMode::ForwardMode:
@@ -161,6 +162,8 @@ std::string getShadowPurpose(DerivativeMode mode, unsigned width) {
   }
   if (width > 1)
     Name += std::to_string(width);
+  if (runtimeActivity)
+    Name += "_checked";
   return Name;
 }
 
@@ -243,7 +246,8 @@ getInactiveShadowVTable(Module &M, StringRef VTable, unsigned Prefix,
                         unsigned NumMethods,
                         const ShadowFunctionOptions &options) {
   std::string Name =
-      (VTable + "_shadow_" + getShadowPurpose(options.mode, options.width))
+      (VTable + "_shadow_" +
+       getShadowPurpose(options.mode, options.width, options.runtimeActivity))
           .str();
   if (auto GV = M.getNamedGlobal(Name))
     return GV;

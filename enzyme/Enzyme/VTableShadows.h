@@ -50,7 +50,8 @@
 /// What the derivatives of a function that is called through a pointer are for,
 /// as part of a name: a mode, and the number of derivatives if there are
 /// several. A shadow that holds such derivatives serves no other purpose.
-std::string getShadowPurpose(DerivativeMode mode, unsigned width);
+std::string getShadowPurpose(DerivativeMode mode, unsigned width,
+                             bool runtimeActivity = false);
 
 /// Whether the program itself gives GV a shadow.
 bool hasShadowFromProgram(const llvm::GlobalVariable &GV);

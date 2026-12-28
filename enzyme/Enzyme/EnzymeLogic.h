@@ -51,6 +51,7 @@
 #include "BatchedRules.h"
 #include "ConstantShadows.h"
 #include "FunctionUtils.h"
+#include "ReturnedAddresses.h"
 #include "RuleArguments.h"
 #include "TraceUtils.h"
 #include "TypeAnalysis/TypeAnalysis.h"
@@ -593,6 +594,9 @@ public:
   /// nothing. The plugin sets it for a first attempt at a derivative, to learn
   /// whether the request needs the proof in ConstantPlaces.h.
   std::vector<MixedActivityRecord> *MixedActivitySink = nullptr;
+
+  /// Which functions can give back the address of constant memory.
+  ReturnedAddresses Addresses;
 
   /// \p PostOpt is whether to perform basic
   ///  optimization of the function after synthesis

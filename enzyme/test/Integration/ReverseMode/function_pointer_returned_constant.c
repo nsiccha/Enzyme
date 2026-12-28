@@ -5,12 +5,13 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "../test_utils.h"
 
-// A function that is called through a pointer returns one of two addresses, of
-// which one is constant. Only the running program can tell which. The constant
-// memory has no derivative, and must not change.
+// A function that is called through a pointer gives back one of two addresses,
+// of which one is constant. Only the running program can tell which. The
+// constant memory has no derivative, and must not change.
 
 extern int enzyme_width;
 extern int enzyme_dup;
@@ -73,6 +74,84 @@ static double viewed(double *a, double *b, int i) {
   return a[0] * v.data[0] * v.data[1];
 }
 
+// Stored for the caller.
+NOINLINE static void store(double *a, double *b, int i, double **to) {
+  *to = i ? a : b;
+}
+NOINLINE static void storeOther(double *a, double *b, int i, double **to) {
+  *to = i ? b : a;
+}
+typedef void Store(double *, double *, int, double **);
+static Store *const stores[] = {store, storeOther};
+static double stored(double *a, double *b, int i) {
+  double *r;
+  stores[first](a, b, i, &r);
+  return a[0] * r[0] * r[1];
+}
+
+// Kept in a struct by a function that is called by its name.
+NOINLINE static void fill(View *v, double *a, double *b, int i) {
+  v->data = picks[first](a, b, i);
+  v->n = 2;
+}
+static double filled(double *a, double *b, int i) {
+  View v;
+  fill(&v, a, b, i);
+  return a[0] * v.data[0] * v.data[1];
+}
+
+// In a struct that a function returns that is called by its name.
+NOINLINE static View make(double *a, double *b, int i) {
+  View v = {picks[first](a, b, i), 1, 2, 3};
+  return v;
+}
+static double made(double *a, double *b, int i) {
+  View v = make(a, b, i);
+  return a[0] * v.data[0] * v.data[1];
+}
+
+// Through one more function.
+NOINLINE static double *same(double *p) { return p + first; }
+NOINLINE static double *chooseSame(double *a, double *b, int i) {
+  return same(picks[first](a, b, i));
+}
+static double forwarded(double *a, double *b, int i) {
+  double *r = chooseSame(a, b, i);
+  return a[0] * r[0] * r[1];
+}
+
+// In new memory.
+typedef struct {
+  double *data;
+  long n;
+} Small;
+NOINLINE static Small *allocate(double *a, double *b, int i) {
+  Small *v = (Small *)malloc(sizeof(Small));
+  v->data = picks[first](a, b, i);
+  v->n = 2;
+  return v;
+}
+static double allocated(double *a, double *b, int i) {
+  Small *v = allocate(a, b, i);
+  double r = a[0] * v->data[0] * v->data[1];
+  free(v);
+  return r;
+}
+
+// Passed as an integer.
+NOINLINE static double *pickInteger(double *a, unsigned long b, int i) {
+  return i ? a : (double *)b;
+}
+NOINLINE static double *otherInteger(double *a, unsigned long b, int i) {
+  return i ? (double *)b : a;
+}
+typedef double *PickInteger(double *, unsigned long, int);
+static PickInteger *const integerPicks[] = {pickInteger, otherInteger};
+static double integer(double *a, double *b, int i) {
+  double *r = integerPicks[first](a, (unsigned long)b, i);
+  return a[0] * r[0] * r[1];
+}
+
 // The value is a[0] * r[0] * r[1], where r is a or b.
 #ifdef FORWARD
 #define CHECK(f, i)                                                            \
@@ -115,4 +194,16 @@ int main() {
   CHECK(passed, 1);
   CHECK(viewed, 0);
   CHECK(viewed, 1);
+  CHECK(stored, 0);
+  CHECK(stored, 1);
+  CHECK(filled, 0);
+  CHECK(filled, 1);
+  CHECK(made, 0);
+  CHECK(made, 1);
+  CHECK(forwarded, 0);
+  CHECK(forwarded, 1);
+  CHECK(allocated, 0);
+  CHECK(allocated, 1);
+  CHECK(integer, 0);
+  CHECK(integer, 1);
 }
