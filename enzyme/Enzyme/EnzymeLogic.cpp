@@ -4410,6 +4410,14 @@ bool legalCombinedForwardReverse(
   Function *called = origop->getCalledFunction();
   Value *calledValue = origop->getCalledOperand();
 
+  // The frontend can ask to run the forward part where the call is, for
+  // example if a custom rule in the function must see the shadow memory as it
+  // is before the reverse pass of what follows the call. This is about this one
+  // call: each caller up to where that memory is used needs the attribute too,
+  // and so does the call itself if the function is not known here.
+  if (origop->hasFnAttr("enzyme_split_reverse"))
+    return false;
+
   if (isa<PointerType>(origop->getType())) {
     bool sret = subretused;
     if (!sret && !gutils->isConstantValue(origop)) {
