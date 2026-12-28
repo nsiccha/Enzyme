@@ -3444,12 +3444,20 @@ void TypeAnalyzer::visitGEPOperator(GEPOperator &gep) {
   }
 }
 
-// Two freshly boxed Julia objects can meet at a control-flow join even when
+// Two boxed Julia objects can meet at a control-flow join even when
 // the fields reached through their pointers have different layouts.
 static const Value *juliaAllocationType(Value *value) {
   auto *call = dyn_cast<CallInst>(value);
-  if (!call || call->arg_size() != 3 || !call->getCalledFunction() ||
-      call->getCalledFunction()->getName() != "julia.gc_alloc_obj")
+  if (!call || !call->getCalledFunction())
+    return nullptr;
+  auto *callee = call->getCalledFunction();
+  auto name = callee->getName();
+  // Julia also boxes scalars through runtime calls. Each constructor
+  // identifies one concrete type, even when it returns a cached object.
+  if (call->arg_size() == 1 &&
+      (startsWith(name, "jl_box_") || startsWith(name, "ijl_box_")))
+    return callee;
+  if (call->arg_size() != 3 || name != "julia.gc_alloc_obj")
     return nullptr;
   Value *tag = call->getArgOperand(2)->stripPointerCasts();
   if (isa<GlobalVariable>(tag))
