@@ -73,6 +73,7 @@
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/GenericDomTreeConstruction.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/TimeProfiler.h"
 #if __has_include("llvm/Transforms/Utils/MetadataUtils.h")
 #include "llvm/Transforms/Utils/MetadataUtils.h"
@@ -6428,11 +6429,19 @@ static bool hasConstantShadow(const GlobalVariable &GV, DerivativeMode mode,
           (isForwardMode(mode) && hasShadowPerMode(GV, width)));
 }
 
+/// Whether the derivatives in a shadow of GV compare addresses when they run. A
+/// global variable that can change has one shadow for all derivatives of a
+/// mode, because one can read what another wrote. Its functions have to be
+/// right for each of them.
+static bool comparesAddresses(const GlobalVariable &GV, bool runtimeActivity) {
+  return holdsFunctions(GV) && (runtimeActivity || !GV.isConstant());
+}
+
 /// The metadata of GV that names its shadow for derivatives of the given mode
 /// and width. The first shadow that is needed is "enzyme_shadow", which a
 /// program can also give itself. That one serves every mode with the
 /// supplied layout. A shadow made here has one lane for each derivative, and it
-/// may serve one mode only. A table of functions holds either the derivatives
+/// may serve one mode only. A constant table holds either the derivatives
 /// that compare addresses when they run or those that do not.
 static std::string getShadowKind(const GlobalVariable &GV, DerivativeMode mode,
                                  unsigned width, bool runtimeActivity) {
@@ -6441,7 +6450,7 @@ static std::string getShadowKind(const GlobalVariable &GV, DerivativeMode mode,
     return "enzyme_shadow";
   auto lanes = std::to_string(width);
   auto purpose =
-      getShadowPurpose(mode, width, runtimeActivity && holdsFunctions(GV));
+      getShadowPurpose(mode, width, comparesAddresses(GV, runtimeActivity));
   if (cast<MDString>(md->getOperand(0))->getString() == purpose)
     return "enzyme_shadow";
   if (hasShadowPerMode(GV, width))
@@ -6462,9 +6471,9 @@ static void setShadow(GlobalVariable &GV, StringRef kind, Constant *shadow,
     GV.setMetadata(
         "enzyme_shadow_purpose",
         MDTuple::get(
-            C, {MDString::get(
-                    C, getShadowPurpose(mode, width,
-                                        runtimeActivity && holdsFunctions(GV))),
+            C, {MDString::get(C, getShadowPurpose(
+                                     mode, width,
+                                     comparesAddresses(GV, runtimeActivity))),
                 MDString::get(C, std::to_string(width))}));
 }
 
@@ -6720,7 +6729,8 @@ Constant *GradientUtils::GetOrCreateShadowConstant(
       if (arg->hasInitializer())
         shadow->setInitializer(GetOrCreateShadowConstant(
             context, Logic, TLI, TA, cast<Constant>(arg->getOperand(0)), mode,
-            runtimeActivity, strongZero, width, AtomicAdd));
+            runtimeActivity || comparesAddresses(*arg, runtimeActivity),
+            strongZero, width, AtomicAdd));
       Logic.replaceLocalGlobalShadows(arg, {shadow}, mode,
                                       hasShadowPerMode(*arg, width));
       return shadow;
@@ -6885,6 +6895,7 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
     auto GV = new GlobalVariable(*fn->getParent(), init->getType(), true,
                                  GlobalValue::LinkageTypes::InternalLinkage,
                                  init, globalname);
+    Logic.Addresses.addTargets(init);
     return ConstantExpr::getPointerCast(GV, fn->getType());
   };
 
@@ -8207,6 +8218,10 @@ Value *GradientUtils::invertPointerM(Value *const oval, IRBuilder<> &BuilderM,
           }
         }
       }
+
+      SaveAndRestore<bool> ForFunctions(
+          runtimeActivity,
+          runtimeActivity || comparesAddresses(*arg, runtimeActivity));
 
       // The shadow made below also takes the place of local ones.
       const bool perMode = hasShadowPerMode(*arg, width);

@@ -15,9 +15,12 @@
 
 #include "ReturnedAddresses.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -49,27 +52,56 @@ bool fitsAddress(Type *T, const DataLayout &DL) {
          DL.getTypeStoreSize(T) >= DL.getPointerSize();
 }
 
+/// Whether a value of type \p T is or contains a floating-point number.
+bool hasNumber(Type *T) {
+  if (auto ST = dyn_cast<StructType>(T))
+    return any_of(ST->elements(), hasNumber);
+  if (auto AT = dyn_cast<ArrayType>(T))
+    return hasNumber(AT->getElementType());
+  return T->isFPOrFPVectorTy();
+}
+
 /// Whether \p V is a table of functions, such as that of a class with virtual
-/// methods, or such a function. Their addresses lead to no data.
+/// methods, or such a function. Their addresses lead to no data. A struct with
+/// functions can also have numbers, or lead to some.
 bool isCode(const Value *V) {
   if (isa<Function>(V))
     return true;
-  auto GV = dyn_cast<GlobalVariable>(V);
-  if (!GV || !GV->isConstant())
+  auto Table = dyn_cast<GlobalVariable>(V);
+  if (!Table)
     return false;
-  if (!GV->hasInitializer())
-    return startsWith(GV->getName(), "_ZTV") ||
-           startsWith(GV->getName(), "_ZTI");
-  SmallVector<const Constant *, 4> Todo = {GV->getInitializer()};
+  auto isClass = [](const GlobalVariable *GV) {
+    for (const char *Prefix : {"_ZTV", "_ZTI", "_ZTS", "_ZTT", "??_7", "??_R"})
+      if (startsWith(GV->getName(), Prefix))
+        return true;
+    return false;
+  };
+  if (isClass(Table))
+    return true;
+  bool Functions = false;
+  SmallVector<const Constant *, 8> Todo = {Table};
+  SmallPtrSet<const Constant *, 8> Seen;
   while (!Todo.empty()) {
     auto C = Todo.pop_back_val();
-    if (isa<Function>(C))
-      return true;
-    if (!isa<GlobalValue>(C))
+    if (!Seen.insert(C).second)
+      continue;
+    if (isa<Function>(C)) {
+      Functions = true;
+    } else if (auto GV = dyn_cast<GlobalVariable>(C)) {
+      if (isClass(GV))
+        continue;
+      if (!GV->isConstant() || !GV->hasInitializer() ||
+          hasNumber(GV->getValueType()))
+        return false;
+      auto Text = dyn_cast<ConstantDataArray>(GV->getInitializer());
+      if (!Text || !Text->isCString())
+        Todo.push_back(GV->getInitializer());
+    } else {
       for (auto &Op : C->operands())
         Todo.push_back(cast<Constant>(Op));
+    }
   }
-  return false;
+  return Functions;
 }
 
 /// The function that \p Call names, and whether it calls through a pointer.
@@ -81,8 +113,13 @@ Function *calledFunction(CallBase &Call, bool &Pointer) {
   return F;
 }
 
-/// The values and the calls that write to \p Slot.
-void writtenTo(AllocaInst *Slot, SmallVectorImpl<Value *> &Values) {
+/// The bit that stands for calls with \p Args arguments.
+uint64_t arityBit(size_t Args) {
+  return uint64_t(1) << std::min<size_t>(Args, 63);
+}
+
+/// The instructions that write to \p Slot, or can do so.
+void writersOf(AllocaInst *Slot, SmallVectorImpl<Instruction *> &Writers) {
   SmallVector<Value *, 4> Todo = {Slot};
   SmallPtrSet<Value *, 8> Seen;
   while (!Todo.empty()) {
@@ -92,14 +129,15 @@ void writtenTo(AllocaInst *Slot, SmallVectorImpl<Value *> &Values) {
     for (User *U : Ptr->users()) {
       if (auto Store = dyn_cast<StoreInst>(U)) {
         if (Store->getPointerOperand() == Ptr)
-          Values.push_back(Store->getValueOperand());
+          Writers.push_back(Store);
       } else if (auto Copy = dyn_cast<MemTransferInst>(U)) {
         if (Copy->getRawDest() == Ptr)
-          Values.push_back(Copy->getRawSource());
-      } else if (isa<CallBase>(U) && !isa<IntrinsicInst>(U))
-        Values.push_back(U);
-      else if (isa<GetElementPtrInst, CastInst, PHINode, SelectInst>(U))
+          Writers.push_back(Copy);
+      } else if (isa<GetElementPtrInst, CastInst, PHINode, SelectInst>(U))
         Todo.push_back(U);
+      else if (isa<AtomicRMWInst, AtomicCmpXchgInst>(U) ||
+               (isa<CallBase>(U) && !isa<IntrinsicInst>(U)))
+        Writers.push_back(cast<Instruction>(U));
     }
   }
 }
@@ -128,6 +166,31 @@ void ReturnedAddresses::clear() {
   Known->clear();
   Targets.clear();
   HasTargets = false;
+  PointerArities = 0;
+}
+
+void ReturnedAddresses::addTargets(Constant *C) {
+  // Without the list, the function is found in the module.
+  if (!HasTargets)
+    return;
+  auto F = dyn_cast<Function>(C);
+  if (!F) {
+    if (!isa<GlobalValue>(C))
+      for (auto &Op : C->operands())
+        addTargets(cast<Constant>(Op));
+    return;
+  }
+  Targets.push_back(F);
+  // Forget what depends on the calls that can lead to it.
+  const uint64_t Calls = F->isVarArg() ? ~uint64_t(0) : arityBit(F->arg_size());
+  if (!(PointerArities & Calls))
+    return;
+  SmallVector<const Function *, 8> Old;
+  for (auto Entry : *Known)
+    if (Entry.second.PointerArities & Calls)
+      Old.push_back(Entry.first);
+  for (auto Caller : Old)
+    Known->erase(Caller);
 }
 
 void ReturnedAddresses::forEachTarget(CallBase &Call,
@@ -157,6 +220,7 @@ ReturnedAddresses::Summary ReturnedAddresses::summaryOf(CallBase &Call) {
   bool Pointer;
   calledFunction(Call, Pointer);
   Result.Returns = Pointer && hasPointer(Call.getType());
+  Result.PointerArities = Pointer ? arityBit(Call.arg_size()) : 0;
   forEachTarget(Call, [&](Function &F) {
     auto Found = Known->find(&F);
     if (Found == Known->end())
@@ -167,62 +231,132 @@ ReturnedAddresses::Summary ReturnedAddresses::summaryOf(CallBase &Call) {
     Result.Stores |= S.Stores;
     Result.GetsArgument |= S.GetsArgument;
     Result.GetsGlobal |= S.GetsGlobal;
+    Result.PointerArities |= S.PointerArities;
   });
   return Result;
 }
 
-ReturnedAddresses::Origins ReturnedAddresses::origins(Value *V) {
-  Origins Result;
-  SmallVector<Value *, 8> Todo = {V};
-  SmallPtrSet<Value *, 16> Seen;
-  while (!Todo.empty()) {
-    V = Todo.pop_back_val();
-    if (!Seen.insert(V).second || isa<AllocaInst>(V))
-      continue;
-    if (isa<GlobalVariable>(V))
-      Result.Global |= !isCode(V);
-    else if (isa<Argument>(V))
-      Result.Argument = true;
-    else if (auto C = dyn_cast<Constant>(V)) {
-      if (!isa<Function>(C))
-        Todo.append(C->op_begin(), C->op_end());
-    } else if (auto Load = dyn_cast<LoadInst>(V)) {
-      Result.Address |= Load->getType()->isAggregateType();
-      auto Ptr = Load->getPointerOperand();
-      if (auto Slot = dyn_cast<AllocaInst>(getUnderlyingObject(Ptr)))
-        writtenTo(Slot, Todo);
-      else
-        Todo.push_back(Ptr);
-    } else if (auto Call = dyn_cast<CallBase>(V)) {
-      if (isa<IntrinsicInst>(Call))
-        continue;
-      auto S = summaryOf(*Call);
-      Result.Address |= S.Returns;
-      Result.Global |= S.ReturnsGlobal;
-      Todo.append(Call->arg_begin(), Call->arg_end());
-    } else if (auto GEP = dyn_cast<GetElementPtrInst>(V))
-      Todo.push_back(GEP->getPointerOperand());
-    else if (auto Sel = dyn_cast<SelectInst>(V)) {
-      Todo.push_back(Sel->getTrueValue());
-      Todo.push_back(Sel->getFalseValue());
-    } else if (isa<CastInst, PHINode, FreezeInst, BinaryOperator,
-                   ExtractValueInst, InsertValueInst, ExtractElementInst,
-                   InsertElementInst, ShuffleVectorInst>(V)) {
-      Result.Address |= isa<PtrToIntInst>(V);
-      auto I = cast<Instruction>(V);
-      Todo.append(I->op_begin(), I->op_end());
-    }
+uint8_t ReturnedAddresses::Flow::of(Value *V) {
+  if (isa<Argument>(V))
+    return FromArgument;
+  auto C = dyn_cast<Constant>(V);
+  if (!C)
+    return Bits.lookup(V);
+  if (isa<Function, ConstantData>(C))
+    return 0;
+  auto Found = Bits.find(C);
+  if (Found != Bits.end())
+    return Found->second;
+  uint8_t Result = 0;
+  if (isa<GlobalVariable>(C))
+    Result = isCode(C) ? 0 : FromGlobal;
+  else {
+    for (auto &Op : C->operands())
+      Result |= of(Op);
+    if (auto CE = dyn_cast<ConstantExpr>(C))
+      if (CE->getOpcode() == Instruction::PtrToInt)
+        Result |= Address;
   }
+  Bits[C] = Result;
   return Result;
+}
+
+uint8_t ReturnedAddresses::Flow::through(Instruction &I,
+                                         ReturnedAddresses &Known) {
+  auto operands = [&]() {
+    uint8_t Result = 0;
+    for (Value *Op : I.operands())
+      if (!isa<BasicBlock, MetadataAsValue, InlineAsm>(Op))
+        Result |= of(Op);
+    return Result;
+  };
+  // These also stand for what they write to a slot.
+  if (auto Store = dyn_cast<StoreInst>(&I))
+    return of(Store->getValueOperand());
+  if (auto Copy = dyn_cast<MemTransferInst>(&I))
+    return of(Copy->getRawSource());
+  if (auto Call = dyn_cast<CallBase>(&I)) {
+    uint8_t Result = 0;
+    for (Use &Arg : Call->args())
+      if (!isa<MetadataAsValue>(Arg))
+        Result |= of(Arg);
+    if (isa<IntrinsicInst>(Call))
+      return Call->getType()->isPointerTy() ? Result : 0;
+    auto S = Known.summaryOf(*Call);
+    return (Result & ~Copied) | (S.Returns ? Address : 0) |
+           (S.ReturnsGlobal ? FromGlobal : 0);
+  }
+  auto &DL = I.getModule()->getDataLayout();
+  const bool Integer = !hasPointer(I.getType());
+  if (isa<AllocaInst>(I) || (Integer && !fitsAddress(I.getType(), DL)))
+    return 0;
+  if (auto Load = dyn_cast<LoadInst>(&I)) {
+    // An optimization copies a pointer in memory as an integer. That is one
+    // only if nothing is computed from it.
+    uint8_t Result = of(Load->getPointerOperand()) & ~Copied;
+    if (Integer)
+      Result |= I.getType()->isAggregateType() ? Address : Copied;
+    return Result;
+  }
+  if (isa<AtomicRMWInst, AtomicCmpXchgInst>(I))
+    return operands() | (Integer ? Copied : 0);
+  if (auto GEP = dyn_cast<GetElementPtrInst>(&I))
+    return of(GEP->getPointerOperand());
+  if (auto Sel = dyn_cast<SelectInst>(&I))
+    return of(Sel->getTrueValue()) | of(Sel->getFalseValue());
+  if (isa<PHINode, FreezeInst, BitCastInst, ExtractValueInst, InsertValueInst,
+          ExtractElementInst, InsertElementInst, ShuffleVectorInst>(I))
+    return operands();
+  if (isa<PtrToIntInst>(I))
+    return operands() | Address;
+  if (isa<CastInst, BinaryOperator>(I))
+    return operands() & ~Copied;
+  return 0;
+}
+
+ReturnedAddresses::Flow::Flow(Function &F, ReturnedAddresses &Known) {
+  DenseMap<Instruction *, SmallVector<AllocaInst *, 1>> Slots;
+  SetVector<Instruction *> Todo;
+  for (Instruction &I : instructions(F))
+    if (auto Slot = dyn_cast<AllocaInst>(&I)) {
+      SmallVector<Instruction *, 8> Writers;
+      writersOf(Slot, Writers);
+      for (Instruction *Writer : Writers)
+        Slots[Writer].push_back(Slot);
+    }
+  // Each value has a few bits, and gets each of them once.
+  auto add = [&](Instruction *I, uint8_t New) {
+    uint8_t &Old = Bits[I];
+    if ((Old | New) == Old)
+      return;
+    Old |= New;
+    for (User *U : I->users())
+      if (auto Next = dyn_cast<Instruction>(U))
+        Todo.insert(Next);
+  };
+  auto visit = [&](Instruction *I) {
+    const uint8_t New = through(*I, Known);
+    add(I, New);
+    auto Found = Slots.find(I);
+    if (Found != Slots.end())
+      for (AllocaInst *Slot : Found->second)
+        add(Slot, New);
+  };
+  for (BasicBlock *BB : ReversePostOrderTraversal<Function *>(&F))
+    for (Instruction &I : *BB)
+      visit(&I);
+  while (!Todo.empty())
+    visit(Todo.pop_back_val());
 }
 
 ReturnedAddresses::Summary ReturnedAddresses::summarize(Function &F) {
   Summary Result;
   auto &DL = F.getParent()->getDataLayout();
+  Flow From(F, *this);
   auto isAddress = [&](Value *V) {
     if (hasPointer(V->getType()))
       return !isa<ConstantPointerNull>(V) && !isCode(getUnderlyingObject(V));
-    return fitsAddress(V->getType(), DL) && origins(V).Address;
+    return fitsAddress(V->getType(), DL) && From.isAddress(V);
   };
   auto isSlot = [](Value *Ptr) {
     return isa<AllocaInst>(getUnderlyingObject(Ptr));
@@ -232,11 +366,17 @@ ReturnedAddresses::Summary ReturnedAddresses::summarize(Function &F) {
       auto V = Ret->getReturnValue();
       if (V && isAddress(V)) {
         Result.Returns = true;
-        Result.ReturnsGlobal |= origins(V).Global;
+        Result.ReturnsGlobal |= From.of(V) & Flow::FromGlobal;
       }
     } else if (auto Store = dyn_cast<StoreInst>(&I)) {
       Result.Stores |= !isSlot(Store->getPointerOperand()) &&
                        isAddress(Store->getValueOperand());
+    } else if (auto RMW = dyn_cast<AtomicRMWInst>(&I)) {
+      Result.Stores |=
+          !isSlot(RMW->getPointerOperand()) && isAddress(RMW->getValOperand());
+    } else if (auto Swap = dyn_cast<AtomicCmpXchgInst>(&I)) {
+      Result.Stores |= !isSlot(Swap->getPointerOperand()) &&
+                       isAddress(Swap->getNewValOperand());
     } else if (auto Copy = dyn_cast<MemTransferInst>(&I)) {
       Result.Stores |= copiesAddress(*Copy);
     } else if (auto Call = dyn_cast<CallBase>(&I)) {
@@ -245,6 +385,7 @@ ReturnedAddresses::Summary ReturnedAddresses::summarize(Function &F) {
       bool Pointer;
       calledFunction(*Call, Pointer);
       auto S = summaryOf(*Call);
+      Result.PointerArities |= S.PointerArities;
       Result.Stores |= S.Stores && any_of(Call->args(), [&](Use &Arg) {
                          return hasPointer(Arg->getType()) && !isSlot(Arg);
                        });
@@ -256,9 +397,8 @@ ReturnedAddresses::Summary ReturnedAddresses::summarize(Function &F) {
       for (Use &Arg : Call->args()) {
         if (!hasPointer(Arg->getType()) && !fitsAddress(Arg->getType(), DL))
           continue;
-        auto From = origins(Arg);
-        Result.GetsArgument |= From.Argument;
-        Result.GetsGlobal |= From.Global;
+        Result.GetsArgument |= From.of(Arg) & Flow::FromArgument;
+        Result.GetsGlobal |= From.of(Arg) & Flow::FromGlobal;
       }
     }
   }
@@ -287,23 +427,38 @@ void ReturnedAddresses::learn(CallBase &Call) {
       }
     }
   }
-  for (Function *F : Fresh)
+  for (Function *F : Fresh) {
     Known->insert({F, Summary()});
+    PointerArities |= Known->lookup(F).PointerArities;
+  }
 }
 
 bool ReturnedAddresses::canBeConstant(const GradientUtils &gutils) {
   auto &DL = gutils.oldFunc->getParent()->getDataLayout();
-  auto isConstantAddress = [&](Value *V) {
-    if (!gutils.isConstantValue(V) || isa<ConstantPointerNull, UndefValue>(V))
-      return false;
-    if (hasPointer(V->getType()))
-      return !isCode(getUnderlyingObject(V));
-    // Most integers are sizes and indices.
-    return fitsAddress(V->getType(), DL) && !isa<ConstantInt>(V) &&
-           (V->getType()->isAggregateType() ||
-            gutils.TR.query(V)[{-1}] == BaseType::Pointer ||
-            origins(V).Address);
+  std::unique_ptr<Flow> Values;
+  auto from = [&](Value *V) {
+    if (!Values)
+      Values = std::make_unique<Flow>(*gutils.oldFunc, *this);
+    return Values->of(V);
   };
+  auto isConstantAddress = [&](Value *V) {
+    if (isa<ConstantPointerNull, UndefValue, ConstantInt>(V))
+      return false;
+    if (hasPointer(V->getType())) {
+      if (isCode(getUnderlyingObject(V)))
+        return false;
+      // A constant struct with a function has a shadow, and counts as active.
+      // The numbers that it leads to can still be constant.
+      return gutils.isConstantValue(V) || (from(V) & Flow::FromGlobal);
+    }
+    // Most integers are sizes and indices.
+    if (!fitsAddress(V->getType(), DL) || !gutils.isConstantValue(V))
+      return false;
+    return V->getType()->isAggregateType() ||
+           gutils.TR.query(V)[{-1}] == BaseType::Pointer ||
+           (from(V) & (Flow::Address | Flow::Copied));
+  };
+  SmallVector<CallBase *, 8> Calls;
   for (Instruction &I : instructions(*gutils.oldFunc)) {
     auto Call = dyn_cast<CallBase>(&I);
     if (!Call || isa<IntrinsicInst>(Call))
@@ -312,8 +467,11 @@ bool ReturnedAddresses::canBeConstant(const GradientUtils &gutils) {
     if (ConstantResult && gutils.isConstantInstruction(Call))
       continue;
     learn(*Call);
+    Calls.push_back(Call);
+  }
+  for (CallBase *Call : Calls) {
     auto S = summaryOf(*Call);
-    if (!S.Stores && (ConstantResult || !S.Returns))
+    if (!S.Stores && (gutils.isConstantValue(Call) || !S.Returns))
       continue;
     if (S.GetsGlobal)
       return true;

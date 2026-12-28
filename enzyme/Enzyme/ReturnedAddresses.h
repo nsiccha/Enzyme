@@ -16,9 +16,11 @@
 #ifndef ENZYME_RETURNED_ADDRESSES_H
 #define ENZYME_RETURNED_ADDRESSES_H
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstrTypes.h"
@@ -42,6 +44,10 @@ public:
   /// pointer gave it back, here or in a function that this one calls.
   bool canBeConstant(const GradientUtils &gutils);
 
+  /// Note that \p C takes the addresses of functions that Enzyme has made. A
+  /// derivative of a derivative can call them.
+  void addTargets(llvm::Constant *C);
+
   void clear();
 
 private:
@@ -57,19 +63,40 @@ private:
     bool GetsArgument = false;
     /// The same for the address of a global variable.
     bool GetsGlobal = false;
+    /// How many arguments the calls through pointers have that it leads to, as
+    /// one bit for each number.
+    uint64_t PointerArities = 0;
 
     bool operator!=(const Summary &O) const {
       return Returns != O.Returns || Stores != O.Stores ||
              ReturnsGlobal != O.ReturnsGlobal ||
-             GetsArgument != O.GetsArgument || GetsGlobal != O.GetsGlobal;
+             GetsArgument != O.GetsArgument || GetsGlobal != O.GetsGlobal ||
+             PointerArities != O.PointerArities;
     }
   };
 
-  /// Where an address can come from.
-  struct Origins {
-    bool Argument = false, Global = false;
-    /// Whether an integer holds an address at all.
-    bool Address = false;
+  /// Where the values in a function come from.
+  class Flow {
+  public:
+    enum : uint8_t {
+      /// An argument of the function, or memory behind one.
+      FromArgument = 1,
+      /// A global variable, or memory behind one.
+      FromGlobal = 2,
+      /// An integer that is computed from an address.
+      Address = 4,
+      /// An integer as it was in memory, which can be a pointer.
+      Copied = 8
+    };
+
+    Flow(llvm::Function &F, ReturnedAddresses &Known);
+    uint8_t of(llvm::Value *V);
+    /// Whether the integer \p V can be an address.
+    bool isAddress(llvm::Value *V) { return of(V) & (Address | Copied); }
+
+  private:
+    llvm::DenseMap<const llvm::Value *, uint8_t> Bits;
+    uint8_t through(llvm::Instruction &I, ReturnedAddresses &Known);
   };
 
   using SummaryMap = llvm::ValueMap<const llvm::Function *, Summary>;
@@ -78,6 +105,8 @@ private:
   /// The functions that a pointer can lead to.
   std::vector<llvm::WeakVH> Targets;
   bool HasTargets = false;
+  /// The PointerArities of all that is known.
+  uint64_t PointerArities = 0;
 
   /// Call \p Use with each function that \p Call can lead to.
   void forEachTarget(llvm::CallBase &Call,
@@ -87,7 +116,6 @@ private:
   /// What the functions together do that \p Call can lead to.
   Summary summaryOf(llvm::CallBase &Call);
   Summary summarize(llvm::Function &F);
-  Origins origins(llvm::Value *V);
 };
 
 #endif // ENZYME_RETURNED_ADDRESSES_H
