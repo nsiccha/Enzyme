@@ -2642,6 +2642,65 @@ public:
     }
   }
 
+  /// Add what `loaded`, the adjoint of `SVI`, holds for operand `opnum` in one
+  /// or more whole vectors, if the operand holds a number in several elements,
+  /// such as a float in two halves. Return false if it does not, or if `SVI`
+  /// takes only a part of such a number.
+  bool addShuffledNumbers(llvm::ShuffleVectorInst &SVI, unsigned opnum,
+                          llvm::Value *loaded, llvm::IRBuilder<> &B) {
+    using namespace llvm;
+    Value *op = SVI.getOperand(opnum);
+    auto VT = cast<FixedVectorType>(op->getType());
+    auto &DL = gutils->newFunc->getParent()->getDataLayout();
+    size_t bits = DL.getTypeSizeInBits(VT->getElementType());
+    size_t size = (DL.getTypeSizeInBits(VT) + 7) / 8;
+    auto numbers = TR.numbersIn(op, 0, size);
+    if (llvm::all_of(numbers, [&](std::pair<size_t, Type *> number) {
+          return DL.getTypeSizeInBits(number.second) <= bits;
+        }))
+      return false;
+    // An element that is taken twice goes into a second vector. Index `none`
+    // is a zero.
+    int count = VT->getNumElements();
+    int none = SVI.getShuffleMask().size();
+    SmallVector<SmallVector<int, 8>, 1> vectors;
+    for (auto en : llvm::enumerate(SVI.getShuffleMask())) {
+      int from = en.value() - (int)opnum * count;
+      if (en.value() < 0 || from < 0 || from >= count)
+        continue;
+      auto free = llvm::find_if(
+          vectors, [&](ArrayRef<int> mask) { return mask[from] == none; });
+      if (free == vectors.end()) {
+        vectors.emplace_back(count, none);
+        free = std::prev(vectors.end());
+      }
+      (*free)[from] = en.index();
+    }
+    for (ArrayRef<int> mask : vectors)
+      for (auto number : numbers) {
+        size_t first = number.first * 8 / bits;
+        size_t end =
+            (number.first * 8 + DL.getTypeSizeInBits(number.second) - 1) /
+                bits +
+            1;
+        if (end > (size_t)count)
+          return false;
+        auto part = mask.slice(first, end - first);
+        if (llvm::is_contained(part, none) &&
+            !llvm::all_of(part, [&](int i) { return i == none; }))
+          return false;
+      }
+    for (ArrayRef<int> mask : vectors) {
+      auto rule = [&](Value *dif) {
+        return B.CreateShuffleVector(
+            dif, Constant::getNullValue(dif->getType()), mask);
+      };
+      addToDiffe(op, applyChainRule(VT, B, rule, loaded), B,
+                 TR.addingType(size, op));
+    }
+    return true;
+  }
+
   void visitShuffleVectorInst(llvm::ShuffleVectorInst &SVI) {
     using namespace llvm;
 
@@ -2666,6 +2725,10 @@ public:
           cast<VectorType>(SVI.getOperand(0)->getType())->getElementCount();
       assert(!count.isScalable());
       size_t l1 = count.getKnownMinValue();
+      bool added[2];
+      for (unsigned i = 0; i < 2; i++)
+        added[i] = !gutils->isConstantValue(SVI.getOperand(i)) &&
+                   addShuffledNumbers(SVI, i, loaded, Builder2);
 
       for (auto en : llvm::enumerate(SVI.getShuffleMask())) {
         size_t instidx = en.index();
@@ -2681,7 +2744,7 @@ public:
         auto opnum = (idx < l1) ? 0 : 1;
         auto opidx = (idx < l1) ? idx : (idx - l1);
 
-        if (!gutils->isConstantValue(SVI.getOperand(opnum))) {
+        if (!gutils->isConstantValue(SVI.getOperand(opnum)) && !added[opnum]) {
           size_t size = 1;
           if (SVI.getOperand(opnum)->getType()->isSized())
             size = (gutils->newFunc->getParent()
@@ -7266,45 +7329,6 @@ public:
     return false;
   }
 
-  /// The shadow of the argument `arg` of a call through a pointer. A constant
-  /// number in an integer has the shadow zero there. So has an active one that
-  /// has not collected anything, whose derivative the called function cannot
-  /// hand back. To tell them apart, the constant one gets -0.0
-  /// (`errorIfAdjointIsLost`).
-  llvm::Value *markConstantNumbers(llvm::IRBuilder<> &B, llvm::Value *arg,
-                                   llvm::Value *primal, llvm::Value *shadow) {
-    using namespace llvm;
-    Type *T = arg->getType();
-    unsigned bits = T->getPrimitiveSizeInBits();
-    if (!T->isIntOrIntVectorTy() || bits % 8 != 0 ||
-        !gutils->isConstantValue(arg) || isa<UndefValue>(primal))
-      return shadow;
-    auto &DL = gutils->newFunc->getParent()->getDataLayout();
-    TypeTree TT = TR.query(arg);
-    if (auto I = dyn_cast<Instruction>(arg))
-      if (auto MD = hasMetadata(I, "enzyme_truetype"))
-        TT = TypeTree::fromTrueTypeMD(MD, bits / 8, DL);
-    APInt signs(bits, 0);
-    for (auto part : numberParts(TT, bits / 8, DL))
-      signs |= signOfPart(part.second, bits, DL);
-    if (signs == 0)
-      return shadow;
-    Type *I = B.getIntNTy(bits);
-    Value *value = B.CreateBitCast(primal, I);
-    // The address of a global is its own shadow.
-    auto rule = [&](Value *s) {
-      s = B.CreateBitCast(s, I);
-      Value *isNumber =
-          B.CreateOr(B.CreateICmpNE(s, value),
-                     B.CreateICmpEQ(value, Constant::getNullValue(I)));
-      return B.CreateBitCast(
-          B.CreateSelect(isNumber, B.CreateOr(s, ConstantInt::get(I, signs)),
-                         s),
-          T);
-    };
-    return applyChainRule(T, B, rule, shadow);
-  }
-
   /// Whether `arg`, which a call takes with a shadow, also holds a number that
   /// may be active. A shadow does not hand the adjoint of the number back.
   bool passesActiveNumber(llvm::Value *arg) {
@@ -8136,12 +8160,8 @@ public:
                                                    : ValueType::Both;
           }
           Value *primal = args.back();
-          darg = lookup(darg, Builder2);
-          if (!called)
-            darg = markConstantNumbers(Builder2, call.getArgOperand(i), primal,
-                                       darg);
-          args.push_back(
-              gutils->getShadowOfByVal(call, i, primal, darg, Builder2));
+          args.push_back(gutils->getShadowOfByVal(
+              call, i, primal, lookup(darg, Builder2), Builder2));
         }
 
         auto baseOp = getBaseObject(call.getArgOperand(i));
@@ -8176,12 +8196,10 @@ public:
           pre_args.push_back(getUndefinedValueForType(M, argi->getType()));
         } else {
           Value *primal = pre_args.back();
-          Value *darg = gutils->invertPointerM(call.getArgOperand(i), BuilderZ);
-          if (!called)
-            darg = markConstantNumbers(BuilderZ, call.getArgOperand(i), primal,
-                                       darg);
-          pre_args.push_back(
-              gutils->getShadowOfByVal(call, i, primal, darg, BuilderZ));
+          pre_args.push_back(gutils->getShadowOfByVal(
+              call, i, primal,
+              gutils->invertPointerM(call.getArgOperand(i), BuilderZ),
+              BuilderZ));
         }
         preType =
             (preType == ValueType::None) ? ValueType::Shadow : ValueType::Both;

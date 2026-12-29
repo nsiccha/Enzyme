@@ -2272,36 +2272,3 @@ void pushLoopyPHIPreheader(const GradientUtils *gutils, llvm::Value *V,
 }
 
 } // namespace DifferentialUseAnalysis
-
-SmallVector<std::pair<unsigned, unsigned>, 2>
-numberParts(TypeTree &TT, unsigned size, const DataLayout &DL) {
-  SmallVector<std::pair<unsigned, unsigned>, 2> parts;
-  auto isUnknown = [&](unsigned i) {
-    auto CT = TT[{(int)i}];
-    return CT != BaseType::Pointer && CT != BaseType::Integer && !CT.isFloat();
-  };
-  for (unsigned i = 0; i < size;) {
-    auto CT = TT[{(int)i}];
-    unsigned start = i;
-    if (CT == BaseType::Pointer) {
-      i += DL.getPointerSize(0);
-    } else if (CT == BaseType::Integer) {
-      i++;
-    } else if (auto FT = CT.isFloat()) {
-      i += DL.getTypeSizeInBits(FT) / 8;
-      if (i <= size)
-        parts.emplace_back(start, i);
-    } else {
-      do
-        i++;
-      while (i % 8 != 0 && i < size && isUnknown(i));
-      parts.emplace_back(start, i);
-    }
-  }
-  return parts;
-}
-
-APInt signOfPart(unsigned end, unsigned bits, const DataLayout &DL) {
-  unsigned at = DL.isBigEndian() ? bits - end * 8 + 7 : end * 8 - 1;
-  return APInt::getOneBitSet(bits, at);
-}

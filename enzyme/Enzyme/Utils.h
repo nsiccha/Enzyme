@@ -1986,12 +1986,6 @@ void ErrorIfRuntimeInactive(llvm::IRBuilder<> &B, llvm::Value *primal,
                             llvm::Value *shadow, const char *Message,
                             llvm::DebugLoc &&loc, llvm::Instruction *orig);
 
-/// Stop with \p Message where the differentiated program reaches this and
-/// \p condition is true.
-void ErrorIf(llvm::IRBuilder<> &B, llvm::Value *condition,
-             const std::string &Message, llvm::Instruction &orig,
-             GradientUtils *gutils);
-
 llvm::Function *GetFunctionFromValue(llvm::Value *fn);
 
 llvm::Function *getFirstFunctionDefinition(llvm::Module &M);

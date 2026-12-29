@@ -668,6 +668,27 @@ static Value *addAdjointContribution(IRBuilder<> &B, Value *old, Value *inc,
   return B.CreateFAdd(old, inc);
 }
 
+// The first byte of the part of `val` that `idxs` selects, which has the type
+// `T`, if that part may hold numbers of several types or of another type than
+// its own. With several directions the first index selects one of them.
+static std::optional<size_t> offsetOfPart(DiffeGradientUtils &gutils,
+                                          Value *val, ArrayRef<Value *> idxs,
+                                          Type *T) {
+  auto &DL = gutils.oldFunc->getParent()->getDataLayout();
+  if (isa<ScalableVectorType>(T) || isa<ScalableVectorType>(val->getType()) ||
+      !(T->isIntOrIntVectorTy() || T->isFPOrFPVectorTy()) ||
+      DL.getTypeSizeInBits(T) % 8 != 0)
+    return std::nullopt;
+  // No number holds one of eight bytes or more in its parts.
+  if (T->isFloatingPointTy() && DL.getTypeSizeInBits(T) >= 64)
+    return std::nullopt;
+  if (gutils.getWidth() > 1 && !idxs.empty())
+    idxs = idxs.drop_front();
+  if (!llvm::all_of(idxs, [](Value *v) { return isa<ConstantInt>(v); }))
+    return std::nullopt;
+  return idxs.empty() ? 0 : DL.getIndexedOffsetInType(val->getType(), idxs);
+}
+
 SmallVector<SelectInst *, 4>
 DiffeGradientUtils::addToDiffe(Value *val, Value *dif, IRBuilder<> &BuilderM,
                                Type *addingType, ArrayRef<Value *> idxs,
@@ -801,6 +822,63 @@ DiffeGradientUtils::addToDiffe(Value *val, Value *dif, IRBuilder<> &BuilderM,
 
   assert(dif->getType() == old->getType());
   Value *res = nullptr;
+
+  // An integer or a vector can hold numbers of other types than its own, such
+  // as a struct of a half and a float that is passed as <4 x half>.
+  auto &DL = oldFunc->getParent()->getDataLayout();
+  if (auto start = offsetOfPart(*this, val, idxs, old->getType())) {
+    bool isInteger = old->getType()->isIntOrIntVectorTy();
+    unsigned bits = DL.getTypeSizeInBits(old->getType());
+    auto numbers = TR.numbersIn(val, *start, *start + (bits + 7) / 8);
+    Type *usual = isInteger
+                      ? (numbers.empty() ? nullptr : numbers.front().second)
+                      : old->getType()->getScalarType();
+    bool mixed = false, cut = false;
+    for (auto [at, FT] : numbers) {
+      mixed |= FT != usual;
+      cut |=
+          at < *start || at * 8 + DL.getTypeSizeInBits(FT) > *start * 8 + bits;
+    }
+    if (mixed && (cut || mask)) {
+      std::string s;
+      llvm::raw_string_ostream ss(s);
+      ss << "Cannot add to a part of a number, or to a part of a vector with "
+            "numbers of several types: "
+         << *val << "\n";
+      EmitNoTypeError(ss.str(), *val, BuilderM.getCurrentDebugLocation(), this,
+                      BuilderM);
+      return addedSelects;
+    }
+    if (mixed) {
+      Type *whole = BuilderM.getIntNTy(bits);
+      Value *oldBits = BuilderM.CreateBitCast(old, whole);
+      Value *difBits = BuilderM.CreateBitCast(dif, whole);
+      Value *sum = oldBits;
+      for (auto [at, FT] : numbers) {
+        unsigned size = DL.getTypeSizeInBits(FT);
+        unsigned shift = (at - *start) * 8;
+        if (DL.isBigEndian())
+          shift = bits - shift - size;
+        Type *part = BuilderM.getIntNTy(size), *type = FT;
+        auto number = [&](Value *v) {
+          return BuilderM.CreateBitCast(
+              BuilderM.CreateTrunc(BuilderM.CreateLShr(v, shift), part), type);
+        };
+        Value *added = faddForNeg(number(oldBits), number(difBits), true);
+        added = BuilderM.CreateShl(
+            BuilderM.CreateZExt(BuilderM.CreateBitCast(added, part), whole),
+            shift);
+        auto others = ~APInt::getBitsSet(bits, shift, shift + size);
+        sum = BuilderM.CreateOr(
+            BuilderM.CreateAnd(sum, ConstantInt::get(whole, others)), added);
+      }
+      BuilderM.CreateStore(BuilderM.CreateBitCast(sum, old->getType()), ptr);
+      return addedSelects;
+    }
+    if (isInteger && usual && !cut)
+      addingType = usual;
+  }
+
   if (old->getType()->isIntOrIntVectorTy() || old->getType()->isPointerTy()) {
     if (!addingType) {
       if (looseTypeAnalysis) {

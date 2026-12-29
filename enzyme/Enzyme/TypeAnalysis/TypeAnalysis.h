@@ -202,7 +202,13 @@ public:
                        GradientUtils *gutils = nullptr,
                        llvm::IRBuilder<> *BuilderIfShouldErr = nullptr,
                        bool pointerIntSame = false) const;
+  /// The type of the first number in the first \p num bytes of \p val.
   llvm::Type *addingType(size_t num, llvm::Value *val, size_t start = 0) const;
+
+  /// The first byte and the type of each number in \p val of which a part lies
+  /// in the bytes from \p start to before \p end.
+  llvm::SmallVector<std::pair<size_t, llvm::Type *>, 2>
+  numbersIn(llvm::Value *val, size_t start, size_t end) const;
 
   /// Returns whether in the first num bytes there is pointer, int, float, or
   /// none If pointerIntSame is set to true, then consider either as the same

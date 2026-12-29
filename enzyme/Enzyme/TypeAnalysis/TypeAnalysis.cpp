@@ -9801,14 +9801,28 @@ Type *TypeResults::addingType(size_t num, Value *val, size_t start) const {
   auto MetadataType = readTrueType(*this, val);
   const TypeTree &q = MetadataType ? *MetadataType : query(val);
   Type *ty = q[{-1}].isFloat();
-  for (size_t i = start; i < num; ++i) {
-    auto ty2 = q[{(int)i}].isFloat();
-    if (!ty)
-      ty = ty2;
-    else if (ty2 && ty != ty2)
-      return nullptr;
-  }
+  for (size_t i = start; i < num && !ty; ++i)
+    ty = q[{(int)i}].isFloat();
   return ty;
+}
+
+SmallVector<std::pair<size_t, Type *>, 2>
+TypeResults::numbersIn(Value *val, size_t start, size_t end) const {
+  auto MetadataType = readTrueType(*this, val);
+  const TypeTree &q = MetadataType ? *MetadataType : query(val);
+  auto &DL = getFunction()->getParent()->getDataLayout();
+  SmallVector<std::pair<size_t, Type *>, 2> numbers;
+  // No number is larger than 16 bytes, so none lies across a multiple of 16.
+  for (size_t i = start / 16 * 16; i < end;) {
+    size_t next = i + 1;
+    if (auto FT = q[{(int)i}].isFloat()) {
+      next = i + (DL.getTypeSizeInBits(FT) + 7) / 8;
+      if (next > start)
+        numbers.emplace_back(i, FT);
+    }
+    i = next;
+  }
+  return numbers;
 }
 
 ConcreteType TypeResults::firstPointer(size_t num, Value *val, Instruction *I,

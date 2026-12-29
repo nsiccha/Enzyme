@@ -871,14 +871,4 @@ void setUnknownFloats(TypeTree &TT, llvm::Type *T, const llvm::DataLayout &DL,
 void setUnknownPointers(TypeTree &TT, llvm::Type *T, const llvm::DataLayout &DL,
                         size_t offset = 0);
 
-/// The bytes, from the first to before the last, of each number that a value of
-/// \p size bytes with the types \p TT may hold. Bytes of unknown type count as
-/// numbers of up to eight bytes.
-llvm::SmallVector<std::pair<unsigned, unsigned>, 2>
-numberParts(TypeTree &TT, unsigned size, const llvm::DataLayout &DL);
-
-/// The sign bit of the number that ends before byte \p end of an integer with
-/// \p bits bits.
-llvm::APInt signOfPart(unsigned end, unsigned bits, const llvm::DataLayout &DL);
-
 #endif

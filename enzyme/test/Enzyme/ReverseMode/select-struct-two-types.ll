@@ -1,4 +1,5 @@
 ; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme" -S | %lli - | FileCheck %s; fi
+; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -enzyme-loose-types -passes="enzyme" -S | %lli - | FileCheck %s; fi
 
 ; A whole value with numbers of two types: each field gets its own derivative.
 ; It used to end the process with a failed assertion.
