@@ -32,6 +32,8 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
+#include <utility>
 
 #include <llvm/Config/llvm-config.h>
 
@@ -59,6 +61,7 @@
 #include "llvm/IR/ModuleSlotTracker.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Value.h"
+#include "llvm/IR/ValueHandle.h"
 
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -1039,19 +1042,35 @@ public:
                                     llvm::Value *prev = nullptr,
                                     bool vectorLayer = false);
 
+  /// Applies rule to one element of each value in args. handles are the values
+  /// in args at present: the rule of an earlier element may have looked up a
+  /// placeholder of a shadow, which replaces and erases it (see unwrapM).
+  template <typename Func, typename... Args, size_t... Is>
+  static auto applyToElement(llvm::IRBuilder<> &Builder, Func &rule,
+                             unsigned element,
+                             llvm::ArrayRef<llvm::WeakTrackingVH> handles,
+                             std::index_sequence<Is...>, Args... args) {
+    if (((args && !handles[Is]) || ...))
+      llvm::report_fatal_error("a vector derivative was erased while in use");
+    auto tup = std::tuple<Args...>{
+        (args ? extractMeta(Builder, handles[Is], element) : nullptr)...};
+    return std::apply(rule, std::move(tup));
+  }
+
   /// Unwraps a vector derivative from its internal representation and applies a
   /// function f to each element. Return values of f are collected and wrapped.
   template <typename Func, typename... Args>
   llvm::Value *applyChainRule(llvm::Type *diffType, llvm::IRBuilder<> &Builder,
                               Func rule, Args... args) {
     if (width > 1) {
-      const int size = sizeof...(args);
-      llvm::Value *vals[size] = {args...};
+      llvm::SmallVector<llvm::WeakTrackingVH, 4> vals = {
+          llvm::WeakTrackingVH(args)...};
 
-      for (size_t i = 0; i < size; ++i)
-        if (vals[i])
-          assert(llvm::cast<llvm::ArrayType>(vals[i]->getType())
-                     ->getNumElements() == width);
+      for (llvm::Value *val : vals)
+        if (val)
+          assert(
+              llvm::cast<llvm::ArrayType>(val->getType())->getNumElements() ==
+              width);
 
       llvm::Type *wrappedType = diffType->isVoidTy()
                                     ? nullptr
@@ -1059,9 +1078,8 @@ public:
       llvm::Value *res =
           diffType->isVoidTy() ? nullptr : llvm::UndefValue::get(wrappedType);
       for (unsigned int i = 0; i < getWidth(); ++i) {
-        auto tup = std::tuple<Args...>{
-            (args ? extractMeta(Builder, args, i) : nullptr)...};
-        auto diff = std::apply(rule, std::move(tup));
+        auto diff = applyToElement(Builder, rule, i, vals,
+                                   std::index_sequence_for<Args...>{}, args...);
         if (!diffType->isVoidTy())
           res = Builder.CreateInsertValue(res, diff, {i});
       }
@@ -1076,18 +1094,18 @@ public:
   template <typename Func, typename... Args>
   void applyChainRule(llvm::IRBuilder<> &Builder, Func rule, Args... args) {
     if (width > 1) {
-      const int size = sizeof...(args);
-      llvm::Value *vals[size] = {args...};
+      llvm::SmallVector<llvm::WeakTrackingVH, 4> vals = {
+          llvm::WeakTrackingVH(args)...};
 
-      for (size_t i = 0; i < size; ++i)
-        if (vals[i])
-          assert(llvm::cast<llvm::ArrayType>(vals[i]->getType())
-                     ->getNumElements() == width);
+      for (llvm::Value *val : vals)
+        if (val)
+          assert(
+              llvm::cast<llvm::ArrayType>(val->getType())->getNumElements() ==
+              width);
 
       for (unsigned int i = 0; i < getWidth(); ++i) {
-        auto tup = std::tuple<Args...>{
-            (args ? extractMeta(Builder, args, i) : nullptr)...};
-        std::apply(rule, std::move(tup));
+        applyToElement(Builder, rule, i, vals,
+                       std::index_sequence_for<Args...>{}, args...);
       }
     } else {
       rule(args...);
