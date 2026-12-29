@@ -3892,11 +3892,14 @@ void calculateUnusedValuesInFunction(
             }
             // Don't need the primal argument if it is write only and not
             // captured: the differentiated call takes undef for it. An
-            // inactive call stays with its own arguments.
+            // inactive call stays with its own arguments, except for the one
+            // that zeroes a stack slot moved to the heap: it is erased with
+            // the slot (see above), so it must not keep the slot itself.
             if (writeOnlyNoCapture &&
-                !DifferentialUseAnalysis::callShouldNotUseDerivative(
-                    gutils, *const_cast<CallInst *>(CI), QueryType::Primal,
-                    nullptr)) {
+                (hasMetadata(CI, "enzyme_zerostack") ||
+                 !DifferentialUseAnalysis::callShouldNotUseDerivative(
+                     gutils, *const_cast<CallInst *>(CI), QueryType::Primal,
+                     nullptr))) {
               return false;
             }
           }
