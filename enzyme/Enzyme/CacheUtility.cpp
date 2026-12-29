@@ -1885,8 +1885,13 @@ static Value *packedSlot(IRBuilder<> &B, Value *table, Type *slotType,
   Value *slot = B.CreateInBoundsGEP(
       slotType, table, B.CreateAdd(indices.front(), B.getInt64(buffers)));
   for (unsigned k = 1; k < indices.size(); ++k) {
-    auto offset =
-        B.CreatePtrToInt(B.CreateLoad(slotType, slot), B.getInt64Ty());
+    // The first entry of the root starts at the first element, so a dynamic
+    // outermost chunk has no offset to read. A derivative of this derivative
+    // could not tell that this entry holds a number and not a pointer, and
+    // then lost the types of all offsets that it indexes.
+    Value *offset = B.getInt64(0);
+    if (k > 1 || !match(indices.front(), PatternMatch::m_ZeroInt()))
+      offset = B.CreatePtrToInt(B.CreateLoad(slotType, slot), B.getInt64Ty());
     auto header = B.CreateInBoundsGEP(slotType, table, B.getInt64(buffers - k));
     auto offsets =
         B.CreatePointerCast(B.CreateLoad(slotType, header), table->getType());
