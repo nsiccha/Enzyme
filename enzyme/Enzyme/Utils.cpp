@@ -1470,6 +1470,46 @@ void ErrorIfRuntimeInactive(llvm::IRBuilder<> &B, llvm::Value *primal,
   call->setDebugLoc(loc);
 }
 
+void ErrorIf(IRBuilder<> &B, Value *condition, const std::string &Message,
+             Instruction &orig, GradientUtils *gutils) {
+  if (CustomErrorHandler) {
+    EmitNoDerivativeError(Message, orig, gutils, B, condition);
+    return;
+  }
+  Module &M = *B.GetInsertBlock()->getParent()->getParent();
+  auto &C = M.getContext();
+  auto FT = FunctionType::get(Type::getVoidTy(C),
+                              {Type::getInt1Ty(C), getInt8PtrTy(C)}, false);
+  auto F =
+      cast<Function>(M.getOrInsertFunction("__enzyme_errorif", FT).getCallee());
+  if (F->empty()) {
+    F->setLinkage(Function::LinkageTypes::InternalLinkage);
+    F->addFnAttr(Attribute::AlwaysInline);
+    auto entry = BasicBlock::Create(C, "entry", F);
+    auto error = BasicBlock::Create(C, "error", F);
+    auto end = BasicBlock::Create(C, "end", F);
+    IRBuilder<> EB(entry);
+    EB.CreateCondBr(F->getArg(0), error, end);
+    EB.SetInsertPoint(error);
+    auto I32 = Type::getInt32Ty(C);
+    EB.CreateCall(M.getOrInsertFunction(
+                      "puts", FunctionType::get(I32, {getInt8PtrTy(C)}, false)),
+                  F->getArg(1));
+    EB.CreateCall(
+        M.getOrInsertFunction(
+            "exit", FunctionType::get(Type::getVoidTy(C), {I32}, false)),
+        ConstantInt::get(I32, 1));
+    EB.CreateUnreachable();
+    EB.SetInsertPoint(end);
+    EB.CreateRetVoid();
+  }
+  std::string str;
+  raw_string_ostream ss(str);
+  ss << Message << "\n";
+  emit_backtrace(&orig, ss);
+  B.CreateCall(F, {condition, getString(M, ss.str())});
+}
+
 Type *BlasInfo::fpType(LLVMContext &ctx, bool to_scalar) const {
   if (floatType == "d" || floatType == "D") {
     return Type::getDoubleTy(ctx);

@@ -7772,6 +7772,72 @@ Value *selectByWidth(IRBuilder<> &B, DiffeGradientUtils *gutils, Value *cond,
   return res;
 }
 
+// An integer argument is passed with a shadow, because it may hold an address.
+// If this function uses it as a number, the caller receives no derivative. It
+// stops with an error if it knows that the integer holds a number. If it does
+// not, because the integer comes from memory and the function is called through
+// a pointer, for example, only this function can tell. Nothing is lost for a
+// constant argument: it is its own shadow, or a number in it has the shadow
+// -0.0 (`markConstantNumbers`).
+static void errorIfAdjointIsLost(DiffeGradientUtils *gutils, Argument &arg,
+                                 IRBuilder<> &B) {
+  Type *T = arg.getType();
+  unsigned bits = T->getPrimitiveSizeInBits();
+  if (!T->isIntOrIntVectorTy() || bits % 8 != 0 ||
+      !gutils->differentials.count(&arg))
+    return;
+  IRBuilder<>::FastMathFlagGuard guard(B);
+  B.clearFastMathFlags();
+  auto &DL = gutils->newFunc->getParent()->getDataLayout();
+  Type *I = B.getIntNTy(bits);
+  Constant *zero = Constant::getNullValue(I);
+  TypeTree TT = gutils->TR.query(&arg);
+  auto parts = numberParts(TT, bits / 8, DL);
+  if (parts.empty())
+    parts.emplace_back(0, bits / 8);
+  Value *adjoint = gutils->diffe(&arg, B);
+  Value *primal = B.CreateBitCast(gutils->getNewFromOriginal(&arg), I);
+  Value *shadow = gutils->invertPointerM(&arg, B);
+  Value *lost = B.getFalse();
+  for (unsigned i = 0; i < gutils->getWidth(); i++) {
+    Value *a = adjoint, *s = shadow;
+    if (gutils->getWidth() > 1) {
+      a = B.CreateExtractValue(a, {i});
+      s = B.CreateExtractValue(s, {i});
+    }
+    a = B.CreateBitCast(a, I);
+    s = B.CreateBitCast(s, I);
+    Value *constant =
+        B.CreateAnd(B.CreateICmpEQ(s, primal), B.CreateICmpNE(primal, zero));
+    Value *present = B.getFalse();
+    for (auto part : parts) {
+      APInt sign = signOfPart(part.second, bits, DL);
+      unsigned size = (part.second - part.first) * 8;
+      unsigned last = sign.logBase2();
+      APInt mask = APInt::getBitsSet(bits, last + 1 - size, last + 1);
+      constant = B.CreateOr(
+          constant, B.CreateICmpEQ(B.CreateAnd(s, ConstantInt::get(I, mask)),
+                                   ConstantInt::get(I, sign)));
+      // The adjoint can be -0.0, too.
+      present = B.CreateOr(
+          present,
+          B.CreateICmpNE(B.CreateAnd(a, ConstantInt::get(I, mask & ~sign)),
+                         zero));
+    }
+    // The shadow may be undefined where no derivative arrives.
+    lost = B.CreateLogicalOr(
+        lost, B.CreateLogicalAnd(present, B.CreateNot(constant)));
+  }
+  std::string s;
+  raw_string_ostream ss(s);
+  ss << "The derivative of the number in an integer argument would be lost: "
+     << arg << " of " << arg.getParent()->getName()
+     << ". The function was called through a pointer, for example, and its "
+        "caller cannot receive that derivative. Pass the number itself, or its "
+        "address.";
+  ErrorIf(B, lost, ss.str(), *arg.getParent()->getEntryBlock().begin(), gutils);
+}
+
 void createInvertedTerminator(DiffeGradientUtils *gutils,
                               ArrayRef<DIFFE_TYPE> argTypes, BasicBlock *oBB,
                               AllocaInst *retAlloca, AllocaInst *dretAlloca,
@@ -7816,10 +7882,12 @@ void createInvertedTerminator(DiffeGradientUtils *gutils,
     }
 
     for (auto &I : gutils->oldFunc->args()) {
-      if (!gutils->isConstantValue(&I) &&
-          argTypes[I.getArgNo()] == DIFFE_TYPE::OUT_DIFF) {
+      if (gutils->isConstantValue(&I))
+        continue;
+      if (argTypes[I.getArgNo()] == DIFFE_TYPE::OUT_DIFF)
         retargs.push_back(gutils->diffe(&I, Builder));
-      }
+      else if (argTypes[I.getArgNo()] == DIFFE_TYPE::DUP_ARG)
+        errorIfAdjointIsLost(gutils, I, Builder);
     }
 
     if (gutils->newFunc->getReturnType()->isVoidTy()) {
@@ -7854,7 +7922,8 @@ void createInvertedTerminator(DiffeGradientUtils *gutils,
     PHINode *orig = dyn_cast<PHINode>(&*I);
     if (orig == nullptr)
       break;
-    if (gutils->isConstantInstruction(orig))
+    if (gutils->isConstantInstruction(orig) ||
+        isReturnedWithoutAdjoint(*orig, retType))
       continue;
 
     size_t size = 1;

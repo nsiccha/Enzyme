@@ -2743,7 +2743,8 @@ public:
     case DerivativeMode::ReverseModeCombined: {
       if (gutils->isConstantInstruction(&EVI))
         return;
-      if (EVI.getType()->isPointerTy())
+      if (EVI.getType()->isPointerTy() ||
+          isReturnedWithoutAdjoint(EVI, retType))
         return;
       IRBuilder<> Builder2(&EVI);
       getReverseBuilder(Builder2);
@@ -2769,6 +2770,8 @@ public:
         auto vd = TR.queryOrTrueType(&EVI);
         setUnknownFloats(vd, EVI.getType(),
                          gutils->newFunc->getParent()->getDataLayout());
+        setUnknownPointers(vd, EVI.getType(),
+                           gutils->newFunc->getParent()->getDataLayout());
 
         while (1) {
           unsigned nextStart = storeSize;
@@ -2861,7 +2864,7 @@ public:
         hasNonPointer = true;
       }
     }
-    if (!hasNonPointer)
+    if (!hasNonPointer || isReturnedWithoutAdjoint(IVI, retType))
       return;
 
     bool floatingInsertion = false;
@@ -2947,6 +2950,7 @@ public:
 
         auto &dl = gutils->newFunc->getParent()->getDataLayout();
         setUnknownFloats(TT, orig_inserted->getType(), dl);
+        setUnknownPointers(TT, orig_inserted->getType(), dl);
         while (1) {
           unsigned nextStart = size0;
 
@@ -3031,6 +3035,7 @@ public:
         else
           TT = TR.queryOrTrueType(orig_agg);
         setUnknownFloats(TT, orig_agg->getType(), dl);
+        setUnknownPointers(TT, orig_agg->getType(), dl);
 
         unsigned start = 0;
 
@@ -3377,7 +3382,7 @@ public:
 
     // What was taken out of a number and an integer packed together, or is yet
     // to be put into such a value.
-    if (holdsNoNumber(&BO))
+    if (holdsNoNumber(&BO) || isReturnedWithoutAdjoint(BO, retType))
       return;
 
     IRBuilder<> Builder2(&BO);
@@ -7261,6 +7266,45 @@ public:
     return false;
   }
 
+  /// The shadow of the argument `arg` of a call through a pointer. A constant
+  /// number in an integer has the shadow zero there. So has an active one that
+  /// has not collected anything, whose derivative the called function cannot
+  /// hand back. To tell them apart, the constant one gets -0.0
+  /// (`errorIfAdjointIsLost`).
+  llvm::Value *markConstantNumbers(llvm::IRBuilder<> &B, llvm::Value *arg,
+                                   llvm::Value *primal, llvm::Value *shadow) {
+    using namespace llvm;
+    Type *T = arg->getType();
+    unsigned bits = T->getPrimitiveSizeInBits();
+    if (!T->isIntOrIntVectorTy() || bits % 8 != 0 ||
+        !gutils->isConstantValue(arg) || isa<UndefValue>(primal))
+      return shadow;
+    auto &DL = gutils->newFunc->getParent()->getDataLayout();
+    TypeTree TT = TR.query(arg);
+    if (auto I = dyn_cast<Instruction>(arg))
+      if (auto MD = hasMetadata(I, "enzyme_truetype"))
+        TT = TypeTree::fromTrueTypeMD(MD, bits / 8, DL);
+    APInt signs(bits, 0);
+    for (auto part : numberParts(TT, bits / 8, DL))
+      signs |= signOfPart(part.second, bits, DL);
+    if (signs == 0)
+      return shadow;
+    Type *I = B.getIntNTy(bits);
+    Value *value = B.CreateBitCast(primal, I);
+    // The address of a global is its own shadow.
+    auto rule = [&](Value *s) {
+      s = B.CreateBitCast(s, I);
+      Value *isNumber =
+          B.CreateOr(B.CreateICmpNE(s, value),
+                     B.CreateICmpEQ(value, Constant::getNullValue(I)));
+      return B.CreateBitCast(
+          B.CreateSelect(isNumber, B.CreateOr(s, ConstantInt::get(I, signs)),
+                         s),
+          T);
+    };
+    return applyChainRule(T, B, rule, shadow);
+  }
+
   /// Whether `arg`, which a call takes with a shadow, also holds a number that
   /// may be active. A shadow does not hand the adjoint of the number back.
   bool passesActiveNumber(llvm::Value *arg) {
@@ -8092,8 +8136,12 @@ public:
                                                    : ValueType::Both;
           }
           Value *primal = args.back();
-          args.push_back(gutils->getShadowOfByVal(
-              call, i, primal, lookup(darg, Builder2), Builder2));
+          darg = lookup(darg, Builder2);
+          if (!called)
+            darg = markConstantNumbers(Builder2, call.getArgOperand(i), primal,
+                                       darg);
+          args.push_back(
+              gutils->getShadowOfByVal(call, i, primal, darg, Builder2));
         }
 
         auto baseOp = getBaseObject(call.getArgOperand(i));
@@ -8128,10 +8176,12 @@ public:
           pre_args.push_back(getUndefinedValueForType(M, argi->getType()));
         } else {
           Value *primal = pre_args.back();
-          pre_args.push_back(gutils->getShadowOfByVal(
-              call, i, primal,
-              gutils->invertPointerM(call.getArgOperand(i), BuilderZ),
-              BuilderZ));
+          Value *darg = gutils->invertPointerM(call.getArgOperand(i), BuilderZ);
+          if (!called)
+            darg = markConstantNumbers(BuilderZ, call.getArgOperand(i), primal,
+                                       darg);
+          pre_args.push_back(
+              gutils->getShadowOfByVal(call, i, primal, darg, BuilderZ));
         }
         preType =
             (preType == ValueType::None) ? ValueType::Shadow : ValueType::Both;

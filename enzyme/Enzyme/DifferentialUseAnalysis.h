@@ -855,9 +855,30 @@ llvm::APInt bitsOfKnownType(const TypeTree &TT, llvm::Type *T,
 llvm::APInt bitsMovedBy(const llvm::Instruction &I, unsigned operand,
                         const llvm::APInt &bits, const llvm::DataLayout &DL);
 
+//! Whether `I` only goes into what the function returns with activity
+//! `retType`, and the callers pass no adjoint of that, because it holds an
+//! address, too. Nothing adds to the adjoint of `I` then, whatever its type is.
+//! Type analysis may not know the type if the function is called through a
+//! pointer: only its callers use the result.
+bool isReturnedWithoutAdjoint(const llvm::Instruction &I, DIFFE_TYPE retType);
+
 //! Gives each floating-point value in `T`, which lies at `offset`, its LLVM
 //! type where `TT` does not know its type.
 void setUnknownFloats(TypeTree &TT, llvm::Type *T, const llvm::DataLayout &DL,
                       size_t offset = 0);
+
+//! The same for the addresses in `T`: a value of pointer type holds no number.
+void setUnknownPointers(TypeTree &TT, llvm::Type *T, const llvm::DataLayout &DL,
+                        size_t offset = 0);
+
+/// The bytes, from the first to before the last, of each number that a value of
+/// \p size bytes with the types \p TT may hold. Bytes of unknown type count as
+/// numbers of up to eight bytes.
+llvm::SmallVector<std::pair<unsigned, unsigned>, 2>
+numberParts(TypeTree &TT, unsigned size, const llvm::DataLayout &DL);
+
+/// The sign bit of the number that ends before byte \p end of an integer with
+/// \p bits bits.
+llvm::APInt signOfPart(unsigned end, unsigned bits, const llvm::DataLayout &DL);
 
 #endif

@@ -1811,25 +1811,52 @@ APInt bitsMovedBy(const Instruction &I, unsigned operand, const APInt &bits,
   return I.getType()->isIntOrIntVectorTy() ? all : none;
 }
 
-void setUnknownFloats(TypeTree &TT, Type *T, const DataLayout &DL,
-                      size_t offset) {
-  if (!holdsFloatingPoint(T) || isa<ScalableVectorType>(T))
+bool isReturnedWithoutAdjoint(const Instruction &I, DIFFE_TYPE retType) {
+  if (retType == DIFFE_TYPE::OUT_DIFF)
+    return false;
+  SmallVector<const Instruction *, 4> todo = {&I};
+  SmallPtrSet<const Instruction *, 4> seen;
+  while (!todo.empty()) {
+    auto cur = todo.pop_back_val();
+    if (!seen.insert(cur).second)
+      continue;
+    for (auto U : cur->users()) {
+      // The adjoint of an operand of these is zero if theirs is.
+      if (isa<InsertValueInst>(U) || isa<ExtractValueInst>(U) ||
+          isa<PHINode>(U) || isa<SelectInst>(U) || isa<CastInst>(U) ||
+          isa<BinaryOperator>(U) || isa<FreezeInst>(U))
+        todo.push_back(cast<Instruction>(U));
+      else if (!isa<ReturnInst>(U))
+        return false;
+    }
+  }
+  return true;
+}
+
+// Gives each scalar in `T` that is a pointer (`pointers`) or a floating-point
+// number (otherwise) its type where `TT` does not know it.
+static void setUnknownScalars(TypeTree &TT, Type *T, const DataLayout &DL,
+                              size_t offset, bool pointers) {
+  if (isa<ScalableVectorType>(T))
     return;
   if (auto ST = dyn_cast<StructType>(T)) {
     auto SL = DL.getStructLayout(ST);
     for (unsigned i = 0; i < ST->getNumElements(); i++)
-      setUnknownFloats(TT, ST->getElementType(i), DL,
-                       offset + (size_t)SL->getElementOffset(i));
+      setUnknownScalars(TT, ST->getElementType(i), DL,
+                        offset + (size_t)SL->getElementOffset(i), pointers);
     return;
   }
   if (auto AT = dyn_cast<ArrayType>(T)) {
     size_t size = DL.getTypeAllocSize(AT->getElementType());
     for (size_t i = 0; i < AT->getNumElements(); i++)
-      setUnknownFloats(TT, AT->getElementType(), DL, offset + i * size);
+      setUnknownScalars(TT, AT->getElementType(), DL, offset + i * size,
+                        pointers);
     return;
   }
-  auto FT = T->getScalarType();
-  size_t size = (DL.getTypeSizeInBits(FT) + 7) / 8;
+  if (pointers ? !T->isPtrOrPtrVectorTy() : !T->isFPOrFPVectorTy())
+    return;
+  auto ET = T->getScalarType();
+  size_t size = (DL.getTypeSizeInBits(ET) + 7) / 8;
   size_t count = 1;
   if (auto VT = dyn_cast<FixedVectorType>(T))
     count = VT->getNumElements();
@@ -1839,8 +1866,20 @@ void setUnknownFloats(TypeTree &TT, Type *T, const DataLayout &DL,
     for (size_t j = start; j < start + size; j++)
       known |= TT[{(int)j}].isKnown();
     if (!known)
-      TT.insert({(int)start}, ConcreteType(FT));
+      TT.insert({(int)start},
+                pointers ? ConcreteType(BaseType::Pointer) : ConcreteType(ET));
   }
+}
+
+void setUnknownFloats(TypeTree &TT, Type *T, const DataLayout &DL,
+                      size_t offset) {
+  if (holdsFloatingPoint(T))
+    setUnknownScalars(TT, T, DL, offset, /*pointers*/ false);
+}
+
+void setUnknownPointers(TypeTree &TT, Type *T, const DataLayout &DL,
+                        size_t offset) {
+  setUnknownScalars(TT, T, DL, offset, /*pointers*/ true);
 }
 
 // Whether Enzyme may have a rule for functions of this name, which then takes
@@ -2233,3 +2272,36 @@ void pushLoopyPHIPreheader(const GradientUtils *gutils, llvm::Value *V,
 }
 
 } // namespace DifferentialUseAnalysis
+
+SmallVector<std::pair<unsigned, unsigned>, 2>
+numberParts(TypeTree &TT, unsigned size, const DataLayout &DL) {
+  SmallVector<std::pair<unsigned, unsigned>, 2> parts;
+  auto isUnknown = [&](unsigned i) {
+    auto CT = TT[{(int)i}];
+    return CT != BaseType::Pointer && CT != BaseType::Integer && !CT.isFloat();
+  };
+  for (unsigned i = 0; i < size;) {
+    auto CT = TT[{(int)i}];
+    unsigned start = i;
+    if (CT == BaseType::Pointer) {
+      i += DL.getPointerSize(0);
+    } else if (CT == BaseType::Integer) {
+      i++;
+    } else if (auto FT = CT.isFloat()) {
+      i += DL.getTypeSizeInBits(FT) / 8;
+      if (i <= size)
+        parts.emplace_back(start, i);
+    } else {
+      do
+        i++;
+      while (i % 8 != 0 && i < size && isUnknown(i));
+      parts.emplace_back(start, i);
+    }
+  }
+  return parts;
+}
+
+APInt signOfPart(unsigned end, unsigned bits, const DataLayout &DL) {
+  unsigned at = DL.isBigEndian() ? bits - end * 8 + 7 : end * 8 - 1;
+  return APInt::getOneBitSet(bits, at);
+}
