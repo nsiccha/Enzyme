@@ -747,6 +747,19 @@ public:
   // (mayReachJuliaArrayResize).
   std::map<llvm::Function *, bool> juliaArrayResizers;
 
+  // Whether a runtime function that takes its arguments as an array
+  // (julia.call) may run code that no body shows. The builtin functions
+  // jl_f_* do not, except for those that call another function.
+  static bool mayRunJuliaCode(llvm::StringRef name) {
+    if (startsWith(name, "ijl_"))
+      name = name.substr(1);
+    if (!startsWith(name, "jl_f_"))
+      return true;
+    return name.contains("apply_iterate") || name.contains("call") ||
+           name.contains("invoke") || name.contains("modify") ||
+           name.contains("finalizer") || name.contains("opaque_closure");
+  }
+
   // Whether a call that is not itself a resize may resize a Julia array: it
   // reaches a resize through the bodies of the functions it calls, or it runs
   // code no body shows. That is an indirect call, or a call of an external
@@ -770,6 +783,12 @@ public:
         return true;
       if (F->isIntrinsic() || F->onlyReadsMemory() || F->doesNotReturn())
         return false;
+      if (name == "julia.call" || name == "julia.call2") {
+        // Its first argument is the runtime function that it calls.
+        auto called =
+            dyn_cast<Function>(call->getArgOperand(0)->stripPointerCasts());
+        return !called || mayRunJuliaCode(called->getName());
+      }
       if (F->empty())
         return !(startsWith(name, "julia.") || isJuliaWriteBarrier(name) ||
                  isAllocationFunction(name, gutils->TLI) ||
