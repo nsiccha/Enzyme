@@ -10849,11 +10849,7 @@ Value *GradientUtils::lookupM(Value *val, IRBuilder<> &BuilderM,
   if (scopeI == inst->getParent() && scopeMap.find(inst) == scopeMap.end()) {
     const Instruction *origForScope = isOriginal(inst);
     if (!origForScope)
-      for (const auto &pair : invertedPointers)
-        if (pair.second == inst) {
-          origForScope = dyn_cast<LoadInst>(pair.first);
-          break;
-        }
+      origForScope = dyn_cast_or_null<LoadInst>(hasUninverted(inst));
     if (origForScope)
       if (auto hoisted = iterationInvariantCacheScope(origForScope))
         scopeI = hoisted;

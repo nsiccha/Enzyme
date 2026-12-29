@@ -9803,12 +9803,10 @@ Type *TypeResults::addingType(size_t num, Value *val, size_t start) const {
   Type *ty = q[{-1}].isFloat();
   for (size_t i = start; i < num; ++i) {
     auto ty2 = q[{(int)i}].isFloat();
-    if (ty) {
-      if (ty2)
-        assert(ty == ty2);
-    } else {
+    if (!ty)
       ty = ty2;
-    }
+    else if (ty2 && ty != ty2)
+      return nullptr;
   }
   return ty;
 }
