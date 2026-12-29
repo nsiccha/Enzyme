@@ -1,0 +1,383 @@
+; RUN: if [ %llvmver -ge 16 ]; then %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme" -S | %lli - | FileCheck %s; fi
+
+; Values whose numbers have several types, or do not lie where the type of the
+; value has them. Each derivative is printed for one direction and then for two.
+; The derivative was wrong without an error, or the process ended with a failed
+; assertion. In @floats_in_doubles all adjoints are kept in doubles.
+
+; CHECK: floats_in_doubles: 8 12 | 8 12 | 8 12
+; CHECK-NEXT: array_in_struct: 3 5 7 | 3 5 7 | 3 5 7
+; CHECK-NEXT: second_vector: 0 0 10 14 7 | 0 0 10 14 7 | 0 0 10 14 7
+; CHECK-NEXT: unknown_number: 3 5 | 3 5 | 3 5
+; CHECK-NEXT: halves_and_float: 3 7 5 | 3 7 5 | 3 7 5
+; CHECK-NEXT: floats_in_a_double: 20 42 | 20 42 | 20 42
+; CHECK-NEXT: moved_double: 8 | 8 | 8
+
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+@number = private constant [4 x i8] c" %g\00"
+@bar = private constant [3 x i8] c" |\00"
+@line = private constant [2 x i8] c"\0A\00"
+declare i32 @printf(ptr, ...)
+declare void @__enzyme_autodiff(...)
+
+define internal double @two_floats(double %e) noinline {
+  %b = bitcast double %e to <2 x float>
+  %a = extractelement <2 x float> %b, i64 0
+  %c = extractelement <2 x float> %b, i64 1
+  %ad = fpext float %a to double
+  %cd = fpext float %c to double
+  %p = fmul double %ad, 10.0
+  %q = fmul double %cd, 21.0
+  %r = fadd double %p, %q
+  ret double %r
+}
+
+@floats_in_doubles.name = private constant [19 x i8] c"floats_in_doubles:\00"
+@floats_in_doubles.x = global <2 x float> <float 2.0, float 3.0>, align 16
+@floats_in_doubles.a = global <2 x float> zeroinitializer, align 16
+@floats_in_doubles.b = global <2 x float> zeroinitializer, align 16
+@floats_in_doubles.c = global <2 x float> zeroinitializer, align 16
+
+define double @floats_in_doubles(ptr noalias %x) {
+  %l = load <2 x float>, ptr %x, align 8
+  %v = fmul <2 x float> %l, %l
+  %d = fpext <2 x float> %v to <2 x double>
+  %e = fpext <2 x float> %v to <2 x double>
+  %s = fadd <2 x double> %d, %e
+  %a = extractelement <2 x double> %s, i64 0
+  %b = extractelement <2 x double> %s, i64 1
+  %r = fadd double %a, %b
+  ret double %r
+}
+
+define void @floats_in_doubles.show(ptr %d) {
+  %p0 = getelementptr i8, ptr %d, i64 0
+  %n0 = load float, ptr %p0
+  %d0 = fpext float %n0 to double
+  call i32 (ptr, ...) @printf(ptr @number, double %d0)
+  %p1 = getelementptr i8, ptr %d, i64 4
+  %n1 = load float, ptr %p1
+  %d1 = fpext float %n1 to double
+  call i32 (ptr, ...) @printf(ptr @number, double %d1)
+  ret void
+}
+
+define void @floats_in_doubles.test() {
+  call void (...) @__enzyme_autodiff(ptr @floats_in_doubles, metadata !"enzyme_dup", ptr @floats_in_doubles.x, ptr @floats_in_doubles.a)
+  call void (...) @__enzyme_autodiff(ptr @floats_in_doubles, metadata !"enzyme_width", i64 2, metadata !"enzyme_dup", ptr @floats_in_doubles.x, ptr @floats_in_doubles.b, ptr @floats_in_doubles.c)
+  call i32 (ptr, ...) @printf(ptr @floats_in_doubles.name)
+  call void @floats_in_doubles.show(ptr @floats_in_doubles.a)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @floats_in_doubles.show(ptr @floats_in_doubles.b)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @floats_in_doubles.show(ptr @floats_in_doubles.c)
+  call i32 (ptr, ...) @printf(ptr @line)
+  ret void
+}
+
+@array_in_struct.name = private constant [17 x i8] c"array_in_struct:\00"
+@array_in_struct.x = global { [2 x float], double } { [2 x float] [float 2.0, float 3.0], double 4.0 }, align 16
+@array_in_struct.a = global { [2 x float], double } zeroinitializer, align 16
+@array_in_struct.b = global { [2 x float], double } zeroinitializer, align 16
+@array_in_struct.c = global { [2 x float], double } zeroinitializer, align 16
+
+define double @array_in_struct(ptr noalias %x) {
+  %v = load { [2 x float], double }, ptr %x, align 8
+  %a = extractvalue { [2 x float], double } %v, 0, 0
+  %b = extractvalue { [2 x float], double } %v, 0, 1
+  %c = extractvalue { [2 x float], double } %v, 1
+  %ad = fpext float %a to double
+  %bd = fpext float %b to double
+  %p = fmul double %ad, 3.0
+  %q = fmul double %bd, 5.0
+  %u = fmul double %c, 7.0
+  %s = fadd double %p, %q
+  %r = fadd double %s, %u
+  ret double %r
+}
+
+define void @array_in_struct.show(ptr %d) {
+  %p0 = getelementptr i8, ptr %d, i64 0
+  %n0 = load float, ptr %p0
+  %d0 = fpext float %n0 to double
+  call i32 (ptr, ...) @printf(ptr @number, double %d0)
+  %p1 = getelementptr i8, ptr %d, i64 4
+  %n1 = load float, ptr %p1
+  %d1 = fpext float %n1 to double
+  call i32 (ptr, ...) @printf(ptr @number, double %d1)
+  %p2 = getelementptr i8, ptr %d, i64 8
+  %n2 = load double, ptr %p2
+  call i32 (ptr, ...) @printf(ptr @number, double %n2)
+  ret void
+}
+
+define void @array_in_struct.test() {
+  call void (...) @__enzyme_autodiff(ptr @array_in_struct, metadata !"enzyme_dup", ptr @array_in_struct.x, ptr @array_in_struct.a)
+  call void (...) @__enzyme_autodiff(ptr @array_in_struct, metadata !"enzyme_width", i64 2, metadata !"enzyme_dup", ptr @array_in_struct.x, ptr @array_in_struct.b, ptr @array_in_struct.c)
+  call i32 (ptr, ...) @printf(ptr @array_in_struct.name)
+  call void @array_in_struct.show(ptr @array_in_struct.a)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @array_in_struct.show(ptr @array_in_struct.b)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @array_in_struct.show(ptr @array_in_struct.c)
+  call i32 (ptr, ...) @printf(ptr @line)
+  ret void
+}
+
+@second_vector.name = private constant [15 x i8] c"second_vector:\00"
+@second_vector.x = global { { <2 x float>, <2 x float> }, double } { { <2 x float>, <2 x float> } { <2 x float> <float 2.0, float 3.0>, <2 x float> <float 5.0, float 7.0> }, double 4.0 }, align 16
+@second_vector.a = global { { <2 x float>, <2 x float> }, double } zeroinitializer, align 16
+@second_vector.b = global { { <2 x float>, <2 x float> }, double } zeroinitializer, align 16
+@second_vector.c = global { { <2 x float>, <2 x float> }, double } zeroinitializer, align 16
+
+define double @second_vector(ptr noalias %x) {
+  %v = load { { <2 x float>, <2 x float> }, double }, ptr %x, align 8
+  %b = extractvalue { { <2 x float>, <2 x float> }, double } %v, 0, 1
+  %b2 = extractvalue { { <2 x float>, <2 x float> }, double } %v, 0, 1
+  %c = extractvalue { { <2 x float>, <2 x float> }, double } %v, 1
+  %m = fmul <2 x float> %b, %b2
+  %m0 = extractelement <2 x float> %m, i64 0
+  %m1 = extractelement <2 x float> %m, i64 1
+  %ad = fpext float %m0 to double
+  %bd = fpext float %m1 to double
+  %u = fmul double %c, 7.0
+  %s = fadd double %ad, %bd
+  %r = fadd double %s, %u
+  ret double %r
+}
+
+define void @second_vector.show(ptr %d) {
+  %p0 = getelementptr i8, ptr %d, i64 0
+  %n0 = load float, ptr %p0
+  %d0 = fpext float %n0 to double
+  call i32 (ptr, ...) @printf(ptr @number, double %d0)
+  %p1 = getelementptr i8, ptr %d, i64 4
+  %n1 = load float, ptr %p1
+  %d1 = fpext float %n1 to double
+  call i32 (ptr, ...) @printf(ptr @number, double %d1)
+  %p2 = getelementptr i8, ptr %d, i64 8
+  %n2 = load float, ptr %p2
+  %d2 = fpext float %n2 to double
+  call i32 (ptr, ...) @printf(ptr @number, double %d2)
+  %p3 = getelementptr i8, ptr %d, i64 12
+  %n3 = load float, ptr %p3
+  %d3 = fpext float %n3 to double
+  call i32 (ptr, ...) @printf(ptr @number, double %d3)
+  %p4 = getelementptr i8, ptr %d, i64 16
+  %n4 = load double, ptr %p4
+  call i32 (ptr, ...) @printf(ptr @number, double %n4)
+  ret void
+}
+
+define void @second_vector.test() {
+  call void (...) @__enzyme_autodiff(ptr @second_vector, metadata !"enzyme_dup", ptr @second_vector.x, ptr @second_vector.a)
+  call void (...) @__enzyme_autodiff(ptr @second_vector, metadata !"enzyme_width", i64 2, metadata !"enzyme_dup", ptr @second_vector.x, ptr @second_vector.b, ptr @second_vector.c)
+  call i32 (ptr, ...) @printf(ptr @second_vector.name)
+  call void @second_vector.show(ptr @second_vector.a)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @second_vector.show(ptr @second_vector.b)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @second_vector.show(ptr @second_vector.c)
+  call i32 (ptr, ...) @printf(ptr @line)
+  ret void
+}
+
+@unknown_number.name = private constant [16 x i8] c"unknown_number:\00"
+@unknown_number.x = global { half, float } { half 2.0, float 5.0 }, align 16
+@unknown_number.a = global { half, float } zeroinitializer, align 16
+@unknown_number.b = global { half, float } zeroinitializer, align 16
+@unknown_number.c = global { half, float } zeroinitializer, align 16
+
+define double @unknown_number(ptr noalias %x) {
+  %l = load <2 x float>, ptr %x, align 8
+  %v = shufflevector <2 x float> %l, <2 x float> poison, <2 x i32> <i32 0, i32 1>
+  %b = bitcast <2 x float> %v to i64
+  %i = trunc i64 %b to i16
+  %h = bitcast i16 %i to half
+  %u = lshr i64 %b, 32
+  %t = trunc i64 %u to i32
+  %g = bitcast i32 %t to float
+  %hd = fpext half %h to double
+  %gd = fpext float %g to double
+  %p = fmul double %hd, 3.0
+  %q = fmul double %gd, 5.0
+  %r = fadd double %p, %q
+  ret double %r
+}
+
+define void @unknown_number.show(ptr %d) {
+  %p0 = getelementptr i8, ptr %d, i64 0
+  %n0 = load half, ptr %p0
+  %d0 = fpext half %n0 to double
+  call i32 (ptr, ...) @printf(ptr @number, double %d0)
+  %p1 = getelementptr i8, ptr %d, i64 4
+  %n1 = load float, ptr %p1
+  %d1 = fpext float %n1 to double
+  call i32 (ptr, ...) @printf(ptr @number, double %d1)
+  ret void
+}
+
+define void @unknown_number.test() {
+  call void (...) @__enzyme_autodiff(ptr @unknown_number, metadata !"enzyme_dup", ptr @unknown_number.x, ptr @unknown_number.a)
+  call void (...) @__enzyme_autodiff(ptr @unknown_number, metadata !"enzyme_width", i64 2, metadata !"enzyme_dup", ptr @unknown_number.x, ptr @unknown_number.b, ptr @unknown_number.c)
+  call i32 (ptr, ...) @printf(ptr @unknown_number.name)
+  call void @unknown_number.show(ptr @unknown_number.a)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @unknown_number.show(ptr @unknown_number.b)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @unknown_number.show(ptr @unknown_number.c)
+  call i32 (ptr, ...) @printf(ptr @line)
+  ret void
+}
+
+@halves_and_float.name = private constant [18 x i8] c"halves_and_float:\00"
+@halves_and_float.x = global <{ half, half, float }> <{ half 0xH3D00, half 0xH4100, float 0.25 }>, align 16
+@halves_and_float.a = global <{ half, half, float }> zeroinitializer, align 16
+@halves_and_float.b = global <{ half, half, float }> zeroinitializer, align 16
+@halves_and_float.c = global <{ half, half, float }> zeroinitializer, align 16
+
+define double @halves_and_float(ptr noalias %x) {
+  %v = load i64, ptr %x, align 8
+  %i = trunc i64 %v to i16
+  %h = bitcast i16 %i to half
+  %f = bitcast i64 %v to <2 x float>
+  %g = extractelement <2 x float> %f, i64 1
+  %s = lshr i64 %v, 16
+  %t = trunc i64 %s to i16
+  %k = bitcast i16 %t to <1 x half>
+  %l = extractelement <1 x half> %k, i64 0
+  %hd = fpext half %h to double
+  %gd = fpext float %g to double
+  %ld = fpext half %l to double
+  %p = fmul double %hd, 3.0
+  %q = fmul double %gd, 5.0
+  %u = fmul double %ld, 7.0
+  %a = fadd double %p, %q
+  %r = fadd double %a, %u
+  ret double %r
+}
+
+define void @halves_and_float.show(ptr %d) {
+  %p0 = getelementptr i8, ptr %d, i64 0
+  %n0 = load half, ptr %p0
+  %d0 = fpext half %n0 to double
+  call i32 (ptr, ...) @printf(ptr @number, double %d0)
+  %p1 = getelementptr i8, ptr %d, i64 2
+  %n1 = load half, ptr %p1
+  %d1 = fpext half %n1 to double
+  call i32 (ptr, ...) @printf(ptr @number, double %d1)
+  %p2 = getelementptr i8, ptr %d, i64 4
+  %n2 = load float, ptr %p2
+  %d2 = fpext float %n2 to double
+  call i32 (ptr, ...) @printf(ptr @number, double %d2)
+  ret void
+}
+
+define void @halves_and_float.test() {
+  call void (...) @__enzyme_autodiff(ptr @halves_and_float, metadata !"enzyme_dup", ptr @halves_and_float.x, ptr @halves_and_float.a)
+  call void (...) @__enzyme_autodiff(ptr @halves_and_float, metadata !"enzyme_width", i64 2, metadata !"enzyme_dup", ptr @halves_and_float.x, ptr @halves_and_float.b, ptr @halves_and_float.c)
+  call i32 (ptr, ...) @printf(ptr @halves_and_float.name)
+  call void @halves_and_float.show(ptr @halves_and_float.a)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @halves_and_float.show(ptr @halves_and_float.b)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @halves_and_float.show(ptr @halves_and_float.c)
+  call i32 (ptr, ...) @printf(ptr @line)
+  ret void
+}
+
+@floats_in_a_double.name = private constant [20 x i8] c"floats_in_a_double:\00"
+@floats_in_a_double.x = global { float, float, double } { float 2.0, float 3.0, double 1.0 }, align 16
+@floats_in_a_double.a = global { float, float, double } zeroinitializer, align 16
+@floats_in_a_double.b = global { float, float, double } zeroinitializer, align 16
+@floats_in_a_double.c = global { float, float, double } zeroinitializer, align 16
+
+define double @floats_in_a_double(ptr noalias %x) {
+  %v = load <2 x double>, ptr %x, align 8
+  %e = extractelement <2 x double> %v, i64 0
+  %a = call double @two_floats(double %e)
+  %b = call double @two_floats(double %e)
+  %r = fadd double %a, %b
+  ret double %r
+}
+
+define void @floats_in_a_double.show(ptr %d) {
+  %p0 = getelementptr i8, ptr %d, i64 0
+  %n0 = load float, ptr %p0
+  %d0 = fpext float %n0 to double
+  call i32 (ptr, ...) @printf(ptr @number, double %d0)
+  %p1 = getelementptr i8, ptr %d, i64 4
+  %n1 = load float, ptr %p1
+  %d1 = fpext float %n1 to double
+  call i32 (ptr, ...) @printf(ptr @number, double %d1)
+  ret void
+}
+
+define void @floats_in_a_double.test() {
+  call void (...) @__enzyme_autodiff(ptr @floats_in_a_double, metadata !"enzyme_dup", ptr @floats_in_a_double.x, ptr @floats_in_a_double.a)
+  call void (...) @__enzyme_autodiff(ptr @floats_in_a_double, metadata !"enzyme_width", i64 2, metadata !"enzyme_dup", ptr @floats_in_a_double.x, ptr @floats_in_a_double.b, ptr @floats_in_a_double.c)
+  call i32 (ptr, ...) @printf(ptr @floats_in_a_double.name)
+  call void @floats_in_a_double.show(ptr @floats_in_a_double.a)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @floats_in_a_double.show(ptr @floats_in_a_double.b)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @floats_in_a_double.show(ptr @floats_in_a_double.c)
+  call i32 (ptr, ...) @printf(ptr @line)
+  ret void
+}
+
+@moved_double.name = private constant [14 x i8] c"moved_double:\00"
+@moved_double.x = global { double, i64 } { double 1.5, i64 4 }, align 16
+@moved_double.a = global { double, i64 } zeroinitializer, align 16
+@moved_double.b = global { double, i64 } zeroinitializer, align 16
+@moved_double.c = global { double, i64 } zeroinitializer, align 16
+
+define double @moved_double(ptr noalias %x) {
+  %m = alloca [16 x i8], align 16
+  %n = alloca [16 x i8], align 16
+  %v = load <4 x i32>, ptr %x, align 8
+  %s = shufflevector <4 x i32> %v, <4 x i32> poison, <4 x i32> <i32 undef, i32 0, i32 1, i32 2>
+  %w = bitcast <4 x i32> %s to <2 x i64>
+  store <2 x i64> %w, ptr %m, align 16
+  store <2 x i64> %w, ptr %n, align 16
+  %p = getelementptr i8, ptr %m, i64 4
+  %q = getelementptr i8, ptr %n, i64 4
+  %a = load double, ptr %p, align 1
+  %b = load double, ptr %q, align 1
+  %c = fmul double %a, 3.0
+  %d = fmul double %b, 5.0
+  %r = fadd double %c, %d
+  ret double %r
+}
+
+define void @moved_double.show(ptr %d) {
+  %p0 = getelementptr i8, ptr %d, i64 0
+  %n0 = load double, ptr %p0
+  call i32 (ptr, ...) @printf(ptr @number, double %n0)
+  ret void
+}
+
+define void @moved_double.test() {
+  call void (...) @__enzyme_autodiff(ptr @moved_double, metadata !"enzyme_dup", ptr @moved_double.x, ptr @moved_double.a)
+  call void (...) @__enzyme_autodiff(ptr @moved_double, metadata !"enzyme_width", i64 2, metadata !"enzyme_dup", ptr @moved_double.x, ptr @moved_double.b, ptr @moved_double.c)
+  call i32 (ptr, ...) @printf(ptr @moved_double.name)
+  call void @moved_double.show(ptr @moved_double.a)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @moved_double.show(ptr @moved_double.b)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @moved_double.show(ptr @moved_double.c)
+  call i32 (ptr, ...) @printf(ptr @line)
+  ret void
+}
+
+define i32 @main() {
+  call void @floats_in_doubles.test()
+  call void @array_in_struct.test()
+  call void @second_vector.test()
+  call void @unknown_number.test()
+  call void @halves_and_float.test()
+  call void @floats_in_a_double.test()
+  call void @moved_double.test()
+  ret i32 0
+}

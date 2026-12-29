@@ -669,8 +669,8 @@ static Value *addAdjointContribution(IRBuilder<> &B, Value *old, Value *inc,
 }
 
 // The first byte of the part of `val` that `idxs` selects, which has the type
-// `T`, if that part may hold numbers of several types or of another type than
-// its own. With several directions the first index selects one of them.
+// `T`, if that part may hold numbers of other types than its own. With several
+// directions the first index selects one of them.
 static std::optional<size_t> offsetOfPart(DiffeGradientUtils &gutils,
                                           Value *val, ArrayRef<Value *> idxs,
                                           Type *T) {
@@ -679,14 +679,15 @@ static std::optional<size_t> offsetOfPart(DiffeGradientUtils &gutils,
       !(T->isIntOrIntVectorTy() || T->isFPOrFPVectorTy()) ||
       DL.getTypeSizeInBits(T) % 8 != 0)
     return std::nullopt;
-  // No number holds one of eight bytes or more in its parts.
-  if (T->isFloatingPointTy() && DL.getTypeSizeInBits(T) >= 64)
-    return std::nullopt;
   if (gutils.getWidth() > 1 && !idxs.empty())
     idxs = idxs.drop_front();
   if (!llvm::all_of(idxs, [](Value *v) { return isa<ConstantInt>(v); }))
     return std::nullopt;
-  return idxs.empty() ? 0 : DL.getIndexedOffsetInType(val->getType(), idxs);
+  // The first index of `getIndexedOffsetInType` steps over whole values.
+  SmallVector<Value *, 4> path = {
+      ConstantInt::get(Type::getInt32Ty(val->getContext()), 0)};
+  path.append(idxs.begin(), idxs.end());
+  return DL.getIndexedOffsetInType(val->getType(), path);
 }
 
 SmallVector<SelectInst *, 4>
@@ -823,21 +824,27 @@ DiffeGradientUtils::addToDiffe(Value *val, Value *dif, IRBuilder<> &BuilderM,
   assert(dif->getType() == old->getType());
   Value *res = nullptr;
 
-  // An integer or a vector can hold numbers of other types than its own, such
-  // as a struct of a half and a float that is passed as <4 x half>.
+  // A value can hold numbers of other types than its own, such as a struct of
+  // a half and a float that is passed as <4 x half>, or hold them elsewhere
+  // than its elements, as a packed struct does. Not if its adjoint is kept in
+  // doubles (`wideAdjoints`): those are all floats.
   auto &DL = oldFunc->getParent()->getDataLayout();
-  if (auto start = offsetOfPart(*this, val, idxs, old->getType())) {
+  std::optional<size_t> start;
+  if (!wideAdjoints.count(val))
+    start = offsetOfPart(*this, val, idxs, old->getType());
+  if (start) {
     bool isInteger = old->getType()->isIntOrIntVectorTy();
     unsigned bits = DL.getTypeSizeInBits(old->getType());
     auto numbers = TR.numbersIn(val, *start, *start + (bits + 7) / 8);
     Type *usual = isInteger
                       ? (numbers.empty() ? nullptr : numbers.front().second)
                       : old->getType()->getScalarType();
+    // Whether the value is not only a row of numbers of the usual type.
     bool mixed = false, cut = false;
     for (auto [at, FT] : numbers) {
-      mixed |= FT != usual;
-      cut |=
-          at < *start || at * 8 + DL.getTypeSizeInBits(FT) > *start * 8 + bits;
+      unsigned size = DL.getTypeSizeInBits(FT);
+      cut |= at < *start || at * 8 + size > *start * 8 + bits;
+      mixed |= FT != usual || (at > *start && (at - *start) * 8 % size != 0);
     }
     if (mixed && (cut || mask)) {
       std::string s;
@@ -853,25 +860,44 @@ DiffeGradientUtils::addToDiffe(Value *val, Value *dif, IRBuilder<> &BuilderM,
       Type *whole = BuilderM.getIntNTy(bits);
       Value *oldBits = BuilderM.CreateBitCast(old, whole);
       Value *difBits = BuilderM.CreateBitCast(dif, whole);
-      Value *sum = oldBits;
-      for (auto [at, FT] : numbers) {
+      Value *sum = BuilderM.CreateOr(oldBits, difBits);
+      auto add = [&](size_t at, Type *FT, bool known) {
         unsigned size = DL.getTypeSizeInBits(FT);
         unsigned shift = (at - *start) * 8;
         if (DL.isBigEndian())
           shift = bits - shift - size;
-        Type *part = BuilderM.getIntNTy(size), *type = FT;
-        auto number = [&](Value *v) {
-          return BuilderM.CreateBitCast(
-              BuilderM.CreateTrunc(BuilderM.CreateLShr(v, shift), part), type);
-        };
-        Value *added = faddForNeg(number(oldBits), number(difBits), true);
-        added = BuilderM.CreateShl(
-            BuilderM.CreateZExt(BuilderM.CreateBitCast(added, part), whole),
-            shift);
+        Type *part = BuilderM.getIntNTy(size);
+        Value *a =
+            BuilderM.CreateTrunc(BuilderM.CreateLShr(oldBits, shift), part);
+        Value *b =
+            BuilderM.CreateTrunc(BuilderM.CreateLShr(difBits, shift), part);
+        Value *added = BuilderM.CreateBitCast(
+            faddForNeg(BuilderM.CreateBitCast(a, FT),
+                       BuilderM.CreateBitCast(b, FT), true),
+            part);
+        if (!known) {
+          Value *zero = Constant::getNullValue(part);
+          Value *single = BuilderM.CreateOr(BuilderM.CreateICmpEQ(a, zero),
+                                            BuilderM.CreateICmpEQ(b, zero));
+          added = BuilderM.CreateSelect(single, BuilderM.CreateOr(a, b), added);
+        }
+        added = BuilderM.CreateShl(BuilderM.CreateZExt(added, whole), shift);
         auto others = ~APInt::getBitsSet(bits, shift, shift + size);
         sum = BuilderM.CreateOr(
             BuilderM.CreateAnd(sum, ConstantInt::get(whole, others)), added);
-      }
+      };
+      for (auto [at, FT] : numbers)
+        add(at, FT, true);
+      // Type analysis may not know all numbers. Where it knows none, a single
+      // contribution keeps its bits, and two are added in the usual type.
+      size_t step = (DL.getTypeSizeInBits(usual) + 7) / 8;
+      for (size_t i = *start; i + step <= *start + bits / 8; i += step)
+        if (llvm::none_of(numbers, [&](std::pair<size_t, Type *> number) {
+              return number.first < i + step &&
+                     i < number.first +
+                             (DL.getTypeSizeInBits(number.second) + 7) / 8;
+            }))
+          add(i, usual, false);
       BuilderM.CreateStore(BuilderM.CreateBitCast(sum, old->getType()), ptr);
       return addedSelects;
     }
