@@ -3390,6 +3390,11 @@ static inline void addCallSiteNoCapture(llvm::CallBase *call, size_t idx) {
 #endif
 }
 
+/// `Attrs`, of a function or of a call, without what rules out that the
+/// function writes to the memory that its arguments point to.
+llvm::AttributeList allowArgumentMemoryWrites(llvm::LLVMContext &Ctx,
+                                              llvm::AttributeList Attrs);
+
 static inline void addFunctionNoCapture(llvm::Function *call, size_t idx) {
 #if LLVM_VERSION_MAJOR > 20
   call->addParamAttr(
