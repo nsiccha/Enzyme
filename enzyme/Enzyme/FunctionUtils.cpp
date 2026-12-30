@@ -48,6 +48,7 @@
 
 #include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/DenseMapInfo.h"
+#include "llvm/ADT/SCCIterator.h"
 #include "llvm/ADT/SetOperations.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallSet.h"
@@ -5501,6 +5502,7 @@ class AbortIgnoringPostDom {
   SmallVector<SmallVector<unsigned, 2>, 32> Preds;
   SmallVector<unsigned, 32> Rank; // post-order number in the reversed CFG
   SmallVector<unsigned, 32> IPDom;
+  SmallPtrSet<BasicBlock *, 8> Cyclic;
   unsigned Root; // virtual exit, sitting behind every returning block
 
   unsigned intersect(unsigned A, unsigned B) const {
@@ -5522,6 +5524,12 @@ public:
     Root = 0;
     if (F.empty() || Unreachable.count(&F.getEntryBlock()))
       return;
+
+    // Most single ends are already in the right place. Avoid walking
+    // the suffix of the function for each such acyclic region.
+    for (auto SCC = scc_begin(&F); !SCC.isAtEnd(); ++SCC)
+      if (SCC.hasCycle())
+        Cyclic.insert(SCC->begin(), SCC->end());
 
     SmallVector<BasicBlock *, 32> Todo = {&F.getEntryBlock()};
     Ids[&F.getEntryBlock()] = 0;
@@ -5606,6 +5614,8 @@ public:
   /// Whether every path through `BB` ends in an abort rather than a return.
   bool isAbort(BasicBlock *BB) const { return Unreachable.count(BB); }
 
+  bool inCycle(BasicBlock *BB) const { return Cyclic.count(BB); }
+
   /// The nearest block that every returning path out of each of `BBs` runs
   /// through, or null if there is none.
   BasicBlock *nearestCommonPostDominator(ArrayRef<BasicBlock *> BBs) const {
@@ -5616,13 +5626,19 @@ public:
         return nullptr;
       Cur = (Cur == Undef) ? Found->second : intersect(Found->second, Cur);
     }
+    // When the begin runs once, its end must also run once. In particular
+    // the first common post-dominator can be the header of a loop when we
+    // have widened a region to its preheader. Close it past that loop.
+    if (!BBs.empty() && !inCycle(BBs.front()))
+      while (Cur != Undef && Cur != Root && inCycle(Nodes[Cur]))
+        Cur = IPDom[Cur];
     if (Cur == Undef || Cur == Root)
       return nullptr;
     return Nodes[Cur];
   }
 };
 
-enum class MergeResult { Merged, NoMergePoint, Failed };
+enum class MergeResult { Unchanged, Merged, NoMergePoint, Failed };
 
 } // namespace
 
@@ -5739,8 +5755,8 @@ static MergeResult MergeGCPreserveEnds(CallInst *Begin,
   for (auto End : AllEnds)
     if (!PDT.isAbort(End->getParent()))
       Ends.push_back(End);
-  if (Ends.size() < 2)
-    return MergeResult::Failed;
+  if (Ends.empty())
+    return MergeResult::Unchanged;
 
   auto EndFn = Ends[0]->getCalledFunction();
   if (!EndFn)
@@ -5791,9 +5807,13 @@ static MergeResult MergeGCPreserveEnds(CallInst *Begin,
   // Post-dominance does not stop the begin from running again before `Merge`,
   // e.g. when one end sat on a loop back edge.  Each begin must meet exactly
   // one end before the next begin, and vice versa.
-  if (Merge != BB && (reachesAvoiding(BB, BB, Merge, PDT) ||
-                      reachesAvoiding(Merge, Merge, BB, PDT)))
+  if (Merge != BB &&
+      ((PDT.inCycle(BB) && reachesAvoiding(BB, BB, Merge, PDT)) ||
+       (PDT.inCycle(Merge) && reachesAvoiding(Merge, Merge, BB, PDT))))
     return MergeResult::Failed;
+
+  if (Ends.size() == 1 && Ends.front()->getParent() == Merge)
+    return MergeResult::Unchanged;
 
   // Placing the end at the top of `Merge` is only right if none of the old
   // ends sit in `Merge` themselves: the region used to cover everything up to
@@ -5819,6 +5839,23 @@ static MergeResult MergeGCPreserveEnds(CallInst *Begin,
   return MergeResult::Merged;
 }
 
+/// Widen a region around multiple exits, possibly out of a loop, only as
+/// far as the definitions of the roots allow. All definitions that dominate
+/// the begin lie on one path in the dominator tree.
+static BasicBlock *earliestGCPreserveBlock(CallInst *Begin, DominatorTree &DT) {
+  auto *Anchor = &Begin->getFunction()->getEntryBlock();
+  for (auto &Arg : Begin->args())
+    if (auto *Def = dyn_cast<Instruction>(Arg))
+      if (DT.dominates(Anchor, Def->getParent()))
+        Anchor = Def->getParent();
+  if (Anchor == Begin->getParent())
+    return nullptr;
+  for (auto &Arg : Begin->args())
+    if (!DT.dominates(Arg.get(), Anchor->getTerminator()))
+      return nullptr;
+  return Anchor;
+}
+
 /// A pass such as JumpThreading is free to clone a basic block holding an
 /// `llvm.julia.gc_preserve_end`: the token it consumes may legally have many
 /// uses, and only the instruction *producing* a token blocks duplication.  That
@@ -5827,8 +5864,9 @@ static MergeResult MergeGCPreserveEnds(CallInst *Begin,
 /// Reverse mode mirrors a preserve region by emitting a `gc_preserve_begin` at
 /// the invert of the end and the matching `gc_preserve_end` at the invert of
 /// the begin, so it needs the end to post-dominate the begin.  With several
-/// ends no mirrored begin dominates the mirrored end, and the differentiated
-/// function fails verification.
+/// ends or a return that bypasses even the only end, no mirrored begin
+/// dominates the mirrored end, and the differentiated function fails
+/// verification.
 ///
 /// Restore the one-end invariant.  The preserved region can only grow, which is
 /// always safe.
@@ -5857,7 +5895,8 @@ static bool CanonicalizeGCPreserveEnds(Function &F,
       if (auto CI = dyn_cast<CallInst>(U))
         if (getFuncNameFromCall(CI) == "llvm.julia.gc_preserve_end")
           Ends.push_back(CI);
-    if (Ends.size() < 2)
+    if (Ends.empty() ||
+        (Ends.size() == 1 && Ends[0]->getParent() == Begin->getParent()))
       continue;
 
     if (!DT) {
@@ -5878,7 +5917,8 @@ static bool CanonicalizeGCPreserveEnds(Function &F,
     // post-dominator short of the function exit itself.  Give the function a
     // single return block and try once more; that block, or the edges from the
     // region into it, is then the place for the merged end.
-    if (Result == MergeResult::NoMergePoint && !UnifiedExits) {
+    if ((Result == MergeResult::NoMergePoint || Result == MergeResult::Failed) &&
+        !UnifiedExits) {
       UnifiedExits = true;
       if (unifyReturnBlocks(F)) {
         FAM.invalidate(F, PreservedAnalyses::none());
@@ -5890,6 +5930,30 @@ static bool CanonicalizeGCPreserveEnds(Function &F,
         if (Split)
           PDT.reset();
       }
+    }
+    if (Result == MergeResult::Failed || Result == MergeResult::NoMergePoint) {
+      if (auto *Anchor = earliestGCPreserveBlock(Begin, *DT)) {
+        auto *Next = Begin->getNextNode();
+        Begin->moveBefore(Anchor->getTerminator());
+        if (!PDT)
+          PDT = std::make_unique<AbortIgnoringPostDom>(F, Unreachable);
+        Split = false;
+        Result = MergeGCPreserveEnds(Begin, Ends, *DT, *PDT, Split);
+        if (Split) {
+          CFGChanged = true;
+          PDT.reset();
+        }
+        if (Result == MergeResult::Failed || Result == MergeResult::NoMergePoint)
+          Begin->moveBefore(Next);
+        else
+          changed = true;
+      }
+    }
+    if (Result == MergeResult::Failed || Result == MergeResult::NoMergePoint) {
+      // Counting markers alone would accept a single unmatched end.
+      Begin->setMetadata("enzyme_unmatched_preserve",
+                         MDNode::get(F.getContext(), {}));
+      changed = true;
     }
     changed |= Result == MergeResult::Merged;
   }

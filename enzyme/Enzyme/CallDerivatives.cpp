@@ -40,6 +40,8 @@ void (*EnzymeShadowAllocRewrite)(LLVMValueRef, void *, LLVMValueRef, uint64_t,
 /// abort-only blocks the reverse pass drops, as reversing the region requires;
 /// CanonicalizeGCPreserveEnds merges them where it can.
 static bool hasSingleGCPreserveEnd(CallInst *Begin, GradientUtils *gutils) {
+  if (Begin->getMetadata("enzyme_unmatched_preserve"))
+    return false;
   unsigned Ends = 0;
   for (auto U : Begin->users())
     if (auto CI = dyn_cast<CallInst>(U))
@@ -2874,7 +2876,7 @@ bool AdjointGenerator::handleKnownCallDerivatives(
         if (!hasSingleGCPreserveEnd(begin_call, gutils)) {
           std::string s;
           llvm::raw_string_ostream ss(s);
-          ss << "cannot reverse gc preserve region with several ends: "
+          ss << "cannot reverse gc preserve region without a single matching end: "
              << *begin_call << "\n";
           EmitNoDerivativeError(ss.str(), call, gutils, Builder2);
           return true;
@@ -2954,6 +2956,12 @@ bool AdjointGenerator::handleKnownCallDerivatives(
         if (!hasSingleGCPreserveEnd(&call, gutils)) {
           gutils->invertedPointers.erase(ifound);
           gutils->erase(placeholder);
+          // A path that bypasses the end must also report the error.
+          BuilderZ.SetInsertPoint(newp);
+          if (call.getMetadata("enzyme_unmatched_preserve"))
+            EmitNoDerivativeError(
+                "cannot reverse gc preserve region without a single matching end",
+                call, gutils, BuilderZ);
           return true;
         }
         Builder2.CreateCall(
