@@ -74,11 +74,10 @@ define void @test(ptr %x, ptr %dx, ptr %y, ptr %dy, ptr %lengths, i64 %n) {
 ; CHECK-NEXT: %[[PW:.+]] = getelementptr inbounds double, ptr %{{.+}}, i64 %[[RW]]
 ; CHECK-NEXT: store double %w, ptr %[[PW]]
 ; CHECK-NOT: @malloc
-; The buffer and the table are released once.
+; Free the current buffer directly, then the table, once each.
 ; CHECK: invertevent.preheader:
-; CHECK-NEXT: %[[BUF:.+]] = load ptr, ptr %[[ROOT:.+]], align 8
-; CHECK-NEXT: tail call void @free(ptr %[[BUF]])
-; CHECK-NEXT: tail call void @free(ptr nonnull %[[ROOT]])
+; CHECK-NEXT: tail call void @free(ptr %{{.+}})
+; CHECK-NEXT: tail call void @free(ptr nonnull %[[TABLE]])
 ; CHECK-NEXT: br label %invertentry
 
 ; Without grouping, each cache has its own table and its own growth.

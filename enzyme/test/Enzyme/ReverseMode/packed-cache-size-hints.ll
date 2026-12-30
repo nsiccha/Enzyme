@@ -288,7 +288,8 @@ entry:
 ; CHECK-NEXT: %[[START:.+]] = phi ptr [ null, %event.preheader ], [ %{{.+}}, %allocated.i ]
 ; CHECK-NEXT: store ptr %[[START]], ptr %malloccall, align 8
 ; CHECK: event:
-; CHECK-NEXT: %v_groupcapacity.0 = phi i64 [ %[[HINT]], %__enzyme_grow_ragged_cache_double.exit ], [ %v_groupcapacity.1, %event.end ]
+; CHECK-DAG: %v_groupbuffer.0 = phi ptr [ %[[START]], %__enzyme_grow_ragged_cache_double.exit ], [ %v_groupbuffer.1, %event.end ]
+; CHECK-DAG: %v_groupcapacity.0 = phi i64 [ %[[HINT]], %__enzyme_grow_ragged_cache_double.exit ], [ %v_groupcapacity.1, %event.end ]
 ; CHECK: exit.loopexit:
 ; CHECK-NEXT: %[[OLD:.+]] = load atomic i64, ptr @v_groupsizehint0 monotonic, align 8
 ; CHECK-NEXT: %[[MORE:.+]] = icmp ugt i64 %v_groupused.1, %[[OLD]]

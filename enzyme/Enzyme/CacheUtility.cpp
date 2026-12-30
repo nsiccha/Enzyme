@@ -1975,7 +1975,10 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
     group->table = root;
     auto invariant = MDNode::getDistinct(alloc->getContext(), {});
     CachePointerInvariantGroups[root][buffers] = invariant;
+    SmallVector<AllocaInst *, 3> localBuffers;
     if (allocateInternal) {
+      if (shouldFree)
+        localBuffers.resize(buffers);
       if (shared) {
         group->width = entry.CreateAlloca(i64, nullptr, name + "_groupwidth");
         group->widthStore = entry.CreateStore(entry.getInt64(0), group->width);
@@ -2080,8 +2083,24 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
             init.CreateStore(grown, current);
           recordCacheInstructions(owner, init, before);
         };
+        // A later Forward pass can give the growing buffer a shadow even
+        // when the table of offsets is inactive. Keep the final free on the
+        // same pointer as growth, so it releases that shadow as well. A
+        // separate pass reading the tape still needs the table header.
+        AllocaInst *current = nullptr;
+        if (dynamic || shouldFree) {
+          current = entry.CreateAlloca(
+              rawPtr, nullptr, name + (shared ? "_groupbuffer" : "_buffer"));
+          if (owner)
+            scopeInstructions[owner].push_back(current);
+          before = previousInstruction(init);
+          init.CreateStore(Constant::getNullValue(rawPtr), current);
+          recordCacheInstructions(owner, init, before);
+          if (shouldFree)
+            localBuffers[level] = current;
+        }
         if (!dynamic)
-          startFromHint(nullptr);
+          startFromHint(current);
         IRBuilder<> B(chunkLoop.preheader->getTerminator());
         SmallVector<Value *, 4> indices;
         ValueToValueMapTy available;
@@ -2121,13 +2140,6 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
           auto stride = elementBytes(B);
           auto headerSlot = B.CreatePointerCast(header, getPointerType(rawPtr));
           recordCacheInstructions(owner, B, before);
-          auto current = entry.CreateAlloca(
-              rawPtr, nullptr, name + (shared ? "_groupbuffer" : "_buffer"));
-          if (owner)
-            scopeInstructions[owner].push_back(current);
-          before = previousInstruction(init);
-          init.CreateStore(Constant::getNullValue(rawPtr), current);
-          recordCacheInstructions(owner, init, before);
           // A dynamic integer cache can have an inactive initial allocation
           // but still need a shadow for the loop-carried buffer when taking
           // another derivative. Start that phi at null, as on a cold call.
@@ -2209,7 +2221,8 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
           B.CreateStore(required, used);
           values = reserved;
         } else {
-          auto buffer = B.CreateLoad(slotType, header);
+          auto buffer = current ? B.CreateLoad(rawPtr, current)
+                                : B.CreateLoad(slotType, header);
           offset = B.CreateLoad(i64, used);
           auto old = B.CreateLoad(i64, capacity);
           auto stride = elementBytes(B);
@@ -2230,6 +2243,8 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
                            name + (shared ? "_groupgrowcache" : "_growcache"));
           group->allocations.push_back(grown);
           B.CreateStore(B.CreatePointerCast(grown, slotType), header);
+          if (current)
+            B.CreateStore(grown, current);
           B.CreateStore(next, capacity);
           B.CreateStore(required, used);
           auto saved = B.CreateStore(B.CreateIntToPtr(offset, slotType), slot);
@@ -2273,10 +2288,10 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
       }
     }
 
-    auto free = shouldFree
-                    ? freeCache(outer, sublimits, buffers, root, rootType,
-                                slotBytes, root, invariant, slotType)
-                    : nullptr;
+    auto free = shouldFree ? freeCache(outer, sublimits, buffers, root,
+                                       rootType, slotBytes, root, invariant,
+                                       slotType, localBuffers)
+                           : nullptr;
     if (allocateInternal || free) {
       auto ident = MDNode::getDistinct(
           alloc->getContext(),

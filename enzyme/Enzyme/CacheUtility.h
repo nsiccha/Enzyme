@@ -625,7 +625,8 @@ public:
   freeCache(llvm::BasicBlock *forwardPreheader, const SubLimitType &antimap,
             int i, llvm::AllocaInst *alloc, llvm::Type *myType,
             llvm::ConstantInt *byteSizeOfType, llvm::Value *storeInto,
-            llvm::MDNode *InvariantMD, llvm::Type *packedType = nullptr) {
+            llvm::MDNode *InvariantMD, llvm::Type *packedType = nullptr,
+            llvm::ArrayRef<llvm::AllocaInst *> localBuffers = {}) {
     assert(0 && "freeing cache not handled in this scenario");
     llvm_unreachable("freeing cache not handled in this scenario");
   }

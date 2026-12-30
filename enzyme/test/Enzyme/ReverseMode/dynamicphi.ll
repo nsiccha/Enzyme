@@ -114,9 +114,13 @@ attributes #1 = { noinline nounwind uwtable }
 ; PACKED-NEXT:   store double %phi, double* %[[slot]], align 8
 ; PACKED:   br i1 %exitcond, label %for.outerbody.loopexit, label %for.body
 
+; Free the two loop-carried buffers directly. A later Forward pass may
+; give them shadows without giving the table a shadow.
 ; PACKED: invertentry:
 ; PACKED:   tail call void @free(
+; PACKED-NOT: load double*
 ; PACKED:   tail call void @free(
+; PACKED-NOT: load double*
 ; PACKED:   tail call void @free(
 ; PACKED:   tail call void @free(i8* nonnull %malloccall)
 ; PACKED-NEXT:   ret { double }

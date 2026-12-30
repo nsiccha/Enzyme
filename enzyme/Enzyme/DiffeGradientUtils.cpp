@@ -1142,7 +1142,8 @@ CallInst *DiffeGradientUtils::freeCache(BasicBlock *forwardPreheader,
                                         AllocaInst *alloc, llvm::Type *T,
                                         ConstantInt *byteSizeOfType,
                                         Value *storeInto, MDNode *InvariantMD,
-                                        Type *packedType) {
+                                        Type *packedType,
+                                        ArrayRef<AllocaInst *> localBuffers) {
   // Split Forward runs in the order of the program and has no reverse blocks.
   // It is done with the cache where it leaves the loop, and `storeInto`, which
   // is computed before the loop, still holds the cache's address there.
@@ -1166,7 +1167,7 @@ CallInst *DiffeGradientUtils::freeCache(BasicBlock *forwardPreheader,
                             {ConstantAsMetadata::get(
                                 ConstantInt::getFalse(last->getContext()))})}));
       last = freeCacheAt(tbuild, storeInto, i, alloc, T, byteSizeOfType,
-                         InvariantMD, packedType);
+                         InvariantMD, packedType, localBuffers);
     }
     return last;
   }
@@ -1198,15 +1199,15 @@ CallInst *DiffeGradientUtils::freeCache(BasicBlock *forwardPreheader,
                                UnwrapMode::AttemptFullUnwrapWithLookup);
 
   return freeCacheAt(tbuild, metaforfree, i, alloc, T, byteSizeOfType,
-                     InvariantMD, packedType);
+                     InvariantMD, packedType, localBuffers);
 }
 
 CallInst *DiffeGradientUtils::freeCacheAt(IRBuilder<> &tbuild,
                                           Value *metaforfree, int i,
                                           AllocaInst *alloc, llvm::Type *T,
                                           ConstantInt *byteSizeOfType,
-                                          MDNode *InvariantMD,
-                                          Type *packedType) {
+                                          MDNode *InvariantMD, Type *packedType,
+                                          ArrayRef<AllocaInst *> localBuffers) {
 #if LLVM_VERSION_MAJOR < 17
   if (metaforfree->getContext().supportsTypedPointers()) {
     assert(T == metaforfree->getType()->getPointerElementType());
@@ -1225,9 +1226,15 @@ CallInst *DiffeGradientUtils::freeCacheAt(IRBuilder<> &tbuild,
   forfree->setAlignment(Align(align));
 
   for (int level = 0; packedType && level < i; ++level) {
-    auto header =
-        tbuild.CreateInBoundsGEP(packedType, forfree, tbuild.getInt64(level));
-    auto buffer = tbuild.CreateLoad(packedType, header);
+    Value *buffer;
+    if (localBuffers.empty()) {
+      auto header =
+          tbuild.CreateInBoundsGEP(packedType, forfree, tbuild.getInt64(level));
+      buffer = tbuild.CreateLoad(packedType, header);
+    } else {
+      auto slot = localBuffers[level];
+      buffer = tbuild.CreateLoad(slot->getAllocatedType(), slot);
+    }
     if (auto ci = CreateDealloc(tbuild, buffer)) {
       // A nest containing no rows never grows its initially null buffer.
       ci->removeParamAttr(0, Attribute::NonNull);

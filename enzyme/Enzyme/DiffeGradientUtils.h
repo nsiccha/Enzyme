@@ -112,19 +112,19 @@ public:
   void setDiffe(llvm::Value *val, llvm::Value *toset,
                 llvm::IRBuilder<> &BuilderM);
 
-  llvm::CallInst *freeCache(llvm::BasicBlock *forwardPreheader,
-                            const SubLimitType &sublimits, int i,
-                            llvm::AllocaInst *alloc, llvm::Type *myType,
-                            llvm::ConstantInt *byteSizeOfType,
-                            llvm::Value *storeInto, llvm::MDNode *InvariantMD,
-                            llvm::Type *packedType = nullptr) override;
+  llvm::CallInst *
+  freeCache(llvm::BasicBlock *forwardPreheader, const SubLimitType &sublimits,
+            int i, llvm::AllocaInst *alloc, llvm::Type *myType,
+            llvm::ConstantInt *byteSizeOfType, llvm::Value *storeInto,
+            llvm::MDNode *InvariantMD, llvm::Type *packedType = nullptr,
+            llvm::ArrayRef<llvm::AllocaInst *> localBuffers = {}) override;
   /// Free the cache whose address `metaforfree` holds, where `tbuild` is.
   llvm::CallInst *freeCacheAt(llvm::IRBuilder<> &tbuild,
                               llvm::Value *metaforfree, int i,
                               llvm::AllocaInst *alloc, llvm::Type *T,
                               llvm::ConstantInt *byteSizeOfType,
-                              llvm::MDNode *InvariantMD,
-                              llvm::Type *packedType);
+                              llvm::MDNode *InvariantMD, llvm::Type *packedType,
+                              llvm::ArrayRef<llvm::AllocaInst *> localBuffers);
 
   /// align is the alignment that should be specified for load/store to pointer
   void addToInvertedPtrDiffe(llvm::Instruction *orig, llvm::Value *origVal,
