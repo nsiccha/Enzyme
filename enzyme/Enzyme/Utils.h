@@ -1428,6 +1428,13 @@ void mayExecuteAfter(llvm::SmallVectorImpl<llvm::Instruction *> &results,
                      const llvm::SetVector<llvm::Instruction *> &stores,
                      const llvm::Loop *region);
 
+/// Alias analysis compares two pointers at one moment: two phis of a block edge
+/// by edge, and two selects with one condition arm by arm. In different rounds
+/// of a loop each may be any of its objects, as when a loop swaps two buffers.
+/// Return the objects of \p ptr if it is a phi or a select in a cycle, or none.
+llvm::SmallVector<const llvm::Value *, 4>
+objectsInOtherRounds(const llvm::Value *ptr);
+
 /// Return whether maybeWriter can write to memory at maybeReader
 bool writesToMemoryReadBy(llvm::AAResults &AA, llvm::TargetLibraryInfo &TLI,
                           const llvm::MemoryLocation &maybeReader,

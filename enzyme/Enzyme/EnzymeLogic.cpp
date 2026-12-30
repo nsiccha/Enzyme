@@ -2056,11 +2056,14 @@ struct CacheAnalysis {
   // Julia 1.12, may point into any object. Alias analysis would say that it
   // points into none.
   bool mayAliasAnyObject(Value *ptr, ArrayRef<Value *> ptrs) {
+    auto objects = objectsInOtherRounds(ptr);
+    objects.push_back(ptr);
     for (auto other : ptrs)
-      if (!other->getType()->isPointerTy() ||
-          !AA.isNoAlias(MemoryLocation::getBeforeOrAfter(ptr),
-                        MemoryLocation::getBeforeOrAfter(other)))
-        return true;
+      for (auto object : objects)
+        if (!other->getType()->isPointerTy() ||
+            !AA.isNoAlias(MemoryLocation::getBeforeOrAfter(object),
+                          MemoryLocation::getBeforeOrAfter(other)))
+          return true;
     return false;
   }
 
