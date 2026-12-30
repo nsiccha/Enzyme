@@ -791,14 +791,16 @@ public:
   /// from its accesses to the tape (see CacheUtility::cacheAliasScope).
   void separateProgramFromCaches();
 
-  void setPtrDiffe(llvm::Instruction *orig, llvm::Value *ptr,
-                   llvm::Value *newval, llvm::IRBuilder<> &BuilderM,
-                   llvm::MaybeAlign align, unsigned start, unsigned size,
-                   bool isVolatile, llvm::AtomicOrdering ordering,
-                   llvm::SyncScope::ID syncScope, llvm::Value *mask,
-                   llvm::ArrayRef<llvm::Metadata *> noAlias,
-                   llvm::ArrayRef<llvm::Metadata *> scopes,
-                   bool needs_post_cache = false);
+  /// Values that are known where \p BuilderM inserts, such as the counters of a
+  /// loop that is run again, can be given in \p available.
+  void setPtrDiffe(
+      llvm::Instruction *orig, llvm::Value *ptr, llvm::Value *newval,
+      llvm::IRBuilder<> &BuilderM, llvm::MaybeAlign align, unsigned start,
+      unsigned size, bool isVolatile, llvm::AtomicOrdering ordering,
+      llvm::SyncScope::ID syncScope, llvm::Value *mask,
+      llvm::ArrayRef<llvm::Metadata *> noAlias,
+      llvm::ArrayRef<llvm::Metadata *> scopes, bool needs_post_cache = false,
+      const llvm::ValueToValueMapTy &available = llvm::ValueToValueMapTy());
 
 private:
   llvm::BasicBlock *originalForReverseBlock(llvm::BasicBlock &BB2) const;

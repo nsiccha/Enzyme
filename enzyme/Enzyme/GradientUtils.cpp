@@ -4865,7 +4865,8 @@ BasicBlock *GradientUtils::prepRematerializedLoopEntry(LoopContext &lc) {
               setPtrDiffe(SI, orig_ptr, valueop, NB, align, 0, storeSize,
                           SI->isVolatile(), SI->getOrdering(),
                           SI->getSyncScopeID(),
-                          /*mask*/ nullptr, prevNoAlias, prevScopes);
+                          /*mask*/ nullptr, prevNoAlias, prevScopes,
+                          /*needs_post_cache*/ false, available);
             }
             // TODO shadow memtransfer
           } else if (auto MS = dyn_cast<MemSetInst>(&I)) {
@@ -7212,14 +7213,12 @@ void GradientUtils::getForwardBuilder(IRBuilder<> &Builder2) {
   Builder2.setFastMathFlags(getFast());
 }
 
-void GradientUtils::setPtrDiffe(Instruction *orig, Value *ptr, Value *newval,
-                                IRBuilder<> &BuilderM, MaybeAlign align,
-                                unsigned start, unsigned size, bool isVolatile,
-                                AtomicOrdering ordering,
-                                SyncScope::ID syncScope, Value *mask,
-                                ArrayRef<Metadata *> noAlias,
-                                ArrayRef<Metadata *> scopes,
-                                bool needs_post_cache) {
+void GradientUtils::setPtrDiffe(
+    Instruction *orig, Value *ptr, Value *newval, IRBuilder<> &BuilderM,
+    MaybeAlign align, unsigned start, unsigned size, bool isVolatile,
+    AtomicOrdering ordering, SyncScope::ID syncScope, Value *mask,
+    ArrayRef<Metadata *> noAlias, ArrayRef<Metadata *> scopes,
+    bool needs_post_cache, const ValueToValueMapTy &available) {
 #ifndef NDEBUG
   if (auto inst = dyn_cast<Instruction>(ptr)) {
     assert(inst->getParent()->getParent() == oldFunc);
@@ -7235,12 +7234,12 @@ void GradientUtils::setPtrDiffe(Instruction *orig, Value *ptr, Value *newval,
   if (!isOriginalBlock(*BuilderM.GetInsertBlock()) &&
       mode != DerivativeMode::ForwardMode &&
       mode != DerivativeMode::ForwardModeError)
-    ptr = lookupM(ptr, BuilderM);
+    ptr = lookupM(ptr, BuilderM, available);
 
   if (mask && !isOriginalBlock(*BuilderM.GetInsertBlock()) &&
       mode != DerivativeMode::ForwardMode &&
       mode != DerivativeMode::ForwardModeError)
-    mask = lookupM(mask, BuilderM);
+    mask = lookupM(mask, BuilderM, available);
 
   size_t idx = 0;
 
@@ -7283,7 +7282,7 @@ void GradientUtils::setPtrDiffe(Instruction *orig, Value *ptr, Value *newval,
       if (!isOriginalBlock(*BuilderM.GetInsertBlock()) &&
           mode != DerivativeMode::ForwardMode &&
           mode != DerivativeMode::ForwardModeError)
-        obj = lookupM(obj, BuilderM);
+        obj = lookupM(obj, BuilderM, available);
 
       invertedBarrier = obj;
     }
