@@ -3810,7 +3810,8 @@ bool AdjointGenerator::handleKnownCallDerivatives(
             if (Mode == DerivativeMode::ReverseModeCombined ||
                 (Mode == DerivativeMode::ReverseModePrimal && forwardsShadow) ||
                 (Mode == DerivativeMode::ReverseModeGradient &&
-                 backwardsShadow)) {
+                 backwardsShadow) ||
+                (Mode == DerivativeMode::ForwardModeSplit && backwardsShadow)) {
               anti = applyChainRule(call.getType(), bb, [&]() {
                 return shadowHandlers[funcName](bb, &call, args, gutils);
               });

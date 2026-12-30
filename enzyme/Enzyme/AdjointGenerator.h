@@ -27,6 +27,8 @@
 #ifndef ENZYME_ADJOINT_GENERATOR_H
 #define ENZYME_ADJOINT_GENERATOR_H
 
+#include <map>
+
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
@@ -989,7 +991,13 @@ public:
           return;
         }
 
-        if (can_modref) {
+        // In split Forward the tape can hold the address of a copied
+        // number. Its tangent still comes from the current shadow. Check
+        // whether that shadow aliases the primal before using the load.
+        bool checkActivity = Mode == DerivativeMode::ForwardModeSplit &&
+                             gutils->runtimeActivity && !mask &&
+                             vd[{-1}].isFloat();
+        if (can_modref && !checkActivity) {
           if (vd[{-1}].isPossiblePointer()) {
             Value *newip = gutils->cacheForReverse(
                 BuilderZ, placeholder,
@@ -4383,6 +4391,18 @@ public:
     return entry.first->second.count(element);
   }
 
+  // Width of an entry in an indexed array's layout. Type analysis records
+  // integers byte by byte, and a pointer or a float at its first byte.
+  static uint64_t indexedWidth(ConcreteType CT, const llvm::DataLayout &DL) {
+    if (auto FT = CT.isFloat())
+      return DL.getTypeSizeInBits(FT) / 8;
+    if (CT == BaseType::Pointer)
+      return DL.getPointerSize();
+    if (CT == BaseType::Integer)
+      return 1;
+    return 0;
+  }
+
   /// The types of the size bytes at ptr when ptr indexes an array at a
   /// run-time index, as type analysis knows them of the array's elements, or
   /// an empty tree. A record appended to an in-place array,
@@ -4545,15 +4565,6 @@ public:
       unrolled = true;
     }
 
-    auto width = [&](ConcreteType CT) -> uint64_t {
-      if (auto FT = CT.isFloat())
-        return DL.getTypeSizeInBits(FT) / 8;
-      if (CT == BaseType::Pointer)
-        return DL.getPointerSize();
-      if (CT == BaseType::Integer)
-        return 1;
-      return 0;
-    };
     auto position = [&](int64_t o) -> uint64_t {
       int64_t p = (int64_t)period;
       return (uint64_t)((((o - (int64_t)regionStart) % p) + p) % p);
@@ -4573,7 +4584,7 @@ public:
         return TypeTree();
       if ((uint64_t)o < regionStart || (regionEnd && (uint64_t)o >= regionEnd))
         continue;
-      uint64_t w = width(pair.second);
+      uint64_t w = indexedWidth(pair.second, DL);
       if (w == 0)
         return TypeTree();
       uint64_t p = position(o);
@@ -4607,13 +4618,160 @@ public:
       // The call starts in the middle of a value.
       if (Start[p] != (int64_t)p)
         return TypeTree();
-      uint64_t w = width(Layout[p]);
+      uint64_t w = indexedWidth(Layout[p], DL);
       if (k + w > size)
         return TypeTree();
       Result.insert({(int)k}, Layout[p]);
       k += w;
     }
     return Result;
+  }
+
+  // What the element type of an indexed address declares at one byte.
+  enum class DeclaredByte { Unknown, Number, Padding, Other };
+
+  // The type of the element that ptr indexes, if it is a record. LLVM may move
+  // a constant offset into the base: &a[i + 1].x becomes &(&a[1].x)[i], and
+  // the element type then does not describe the bytes at ptr.
+  static llvm::StructType *indexedRecord(llvm::Value *ptr) {
+    using namespace llvm;
+    auto stripCasts = [](Value *V) {
+      while (isa<BitCastOperator>(V) || isa<AddrSpaceCastOperator>(V))
+        V = cast<Operator>(V)->getOperand(0);
+      return V;
+    };
+    auto gep = dyn_cast<GEPOperator>(stripCasts(ptr));
+    if (!gep)
+      return nullptr;
+    auto record = dyn_cast<StructType>(gep->getResultElementType());
+    for (auto outer = gep; record;) {
+      auto start = stripCasts(outer->getPointerOperand());
+      // Each address that this chooses from may have the offset.
+      if (isa<PHINode>(start) || isa<SelectInst>(start))
+        return nullptr;
+      auto base = dyn_cast<GEPOperator>(start);
+      if (!base)
+        break;
+      // An array starts with its first element, and a record with its first
+      // field.
+      Type *first = base->getResultElementType();
+      while (first != outer->getSourceElementType()) {
+        if (auto AT = dyn_cast<ArrayType>(first))
+          first = AT->getElementType();
+        else if (auto ST = dyn_cast<StructType>(first)) {
+          if (ST->getNumElements() == 0)
+            return nullptr;
+          first = ST->getElementType(0);
+        } else
+          return nullptr;
+      }
+      outer = base;
+    }
+    return record;
+  }
+
+  // Number: a floating-point field of the type FT starts at this byte.
+  // The members of a union share their bytes, so its one LLVM type says
+  // nothing. The same holds for a record that has lost its name.
+  static DeclaredByte declaredByte(llvm::StructType *record, uint64_t offset,
+                                   llvm::Type *FT, const llvm::DataLayout &DL) {
+    using namespace llvm;
+    if (!record)
+      return DeclaredByte::Unknown;
+    Type *T = record;
+    if (!T->isSized() || DL.getTypeAllocSize(T).isScalable())
+      return DeclaredByte::Other;
+    while (true) {
+      if (offset >= DL.getTypeAllocSize(T).getFixedValue())
+        return DeclaredByte::Other;
+      if (auto ST = dyn_cast<StructType>(T)) {
+        if (!ST->isLiteral() &&
+            (!ST->hasName() || startsWith(ST->getName(), "union.")))
+          return DeclaredByte::Other;
+        auto layout = DL.getStructLayout(ST);
+        // For a byte of padding, this is the field before it.
+        auto field = layout->getElementContainingOffset(offset);
+        offset -= (uint64_t)layout->getElementOffset(field);
+        T = ST->getElementType(field);
+        if (offset >= DL.getTypeAllocSize(T).getFixedValue())
+          return DeclaredByte::Padding;
+      } else if (auto AT = dyn_cast<ArrayType>(T)) {
+        T = AT->getElementType();
+        offset %= DL.getTypeAllocSize(T).getFixedValue();
+      } else {
+        if (offset >= DL.getTypeStoreSize(T).getFixedValue())
+          return DeclaredByte::Padding;
+        return offset == 0 && FT && T == FT ? DeclaredByte::Number
+                                            : DeclaredByte::Other;
+      }
+    }
+  }
+
+  // For a[i] = b[j], TBAA may describe only the last integer or pointer
+  // in the record. Otherwise the transfer would treat the unknown bytes
+  // before it as part of that field too. Add the numbers there, but only
+  // when nothing else is missing but padding, and the layouts agree on whole
+  // values. The record's own type has to declare each number, too: plain
+  // bytes may hold a number in one element and a pointer in another.
+  static void completeIndexedCopy(TypeTree &known, const TypeTree &dst,
+                                  const TypeTree &src, llvm::Value *dstPtr,
+                                  llvm::Value *srcPtr, size_t size,
+                                  const llvm::DataLayout &DL) {
+    if (!dst.isKnownPastPointer() && !src.isKnownPastPointer())
+      return;
+    llvm::StructType *records[] = {indexedRecord(dstPtr),
+                                   indexedRecord(srcPtr)};
+    // Whether one record declares this, and the other does not contradict it.
+    auto declares = [&](size_t offset, llvm::Type *FT, DeclaredByte expected) {
+      bool found = false;
+      for (auto record : records) {
+        auto declared = declaredByte(record, offset, FT, DL);
+        if (declared == expected)
+          found = true;
+        else if (declared != DeclaredByte::Unknown)
+          return false;
+      }
+      return found;
+    };
+    llvm::SmallVector<std::pair<int, ConcreteType>, 8> missing;
+    bool named = false; // Whether TBAA names an integer or a pointer.
+    size_t end = 0;
+    for (size_t i = 0; i < size; ++i) {
+      auto current = known[{(int)i}];
+      named |= current == BaseType::Integer || current == BaseType::Pointer;
+      auto type = current;
+      for (const auto *array : {&dst, &src}) {
+        auto entry = (*array)[{(int)i}];
+        if (!entry.isKnown())
+          continue;
+        if (type.isKnown() && entry != type)
+          return;
+        type = entry;
+      }
+      if (i < end) {
+        if (type.isKnown())
+          return; // A field starts in the middle of another one.
+        continue;
+      }
+      if (!type.isKnown() && declares(i, nullptr, DeclaredByte::Padding))
+        continue;
+      auto width = indexedWidth(type, DL);
+      if (!width || width > size - i)
+        return;
+      end = i + width;
+      if (!current.isKnown()) {
+        // An integer or a pointer that TBAA leaves out would lose its shadow
+        // to the numbers beside it.
+        if (!type.isFloat() ||
+            !declares(i, type.isFloat(), DeclaredByte::Number))
+          return;
+        missing.emplace_back((int)i, type);
+      }
+    }
+    if (!named)
+      return;
+    for (const auto &entry : missing)
+      known.insert({entry.first}, entry.second);
   }
 
   /// The record a pointer's TBAA declares it to point to: N where the tag of
@@ -4757,6 +4915,408 @@ public:
       return Found;
     }
   };
+
+  /// Whether the second pass of split Forward writes a derivative wherever
+  /// `store` does: `visitCommonStore` takes all that it stores for numbers.
+  bool storesNumbers(llvm::StoreInst &store) {
+    using namespace llvm;
+    auto T = store.getValueOperand()->getType();
+    if (!store.isSimple() || !T->isFPOrFPVectorTy() ||
+        isa<ScalableVectorType>(T) || unnecessaryStores.count(&store) ||
+        gutils->isConstantValue(store.getPointerOperand()))
+      return false;
+    auto &DL = store.getModule()->getDataLayout();
+    auto size = (DL.getTypeSizeInBits(T).getFixedValue() + 7) / 8;
+    auto stored = TR.query(store.getPointerOperand()).Lookup(size, DL);
+    if (auto MD = hasMetadata(&store, "enzyme_truetype")) {
+      auto known = TypeTree::fromTrueTypeMD(MD, size, DL);
+      if (known.isKnown())
+        stored = known;
+    }
+    // Then it goes by the LLVM type.
+    if (!stored.isKnown())
+      return true;
+    for (size_t i = 0; i < size;) {
+      auto FT = stored[{(int)i}].isFloat();
+      if (!FT)
+        return false;
+      i += DL.getTypeSizeInBits(FT).getFixedValue() / 8;
+    }
+    return true;
+  }
+
+  /// Bytes of the memory that a memset or a copy writes, from its start on.
+  /// `end` is INT64_MAX if they reach as far as it does.
+  struct ByteRange {
+    int64_t start, end;
+    // A loop may only have stored these numbers on one edge of its guard.
+    llvm::Value *condition = nullptr;
+    bool onTrue = true;
+  };
+
+  static std::optional<int64_t> smallConstant(const llvm::SCEV *S) {
+    auto C = llvm::dyn_cast<llvm::SCEVConstant>(S);
+    if (!C || !C->getAPInt().isSignedIntN(32))
+      return std::nullopt;
+    return C->getAPInt().getSExtValue();
+  }
+
+  /// `S` without the extensions around it. As an unsigned number, that is never
+  /// more than `S`.
+  static const llvm::SCEV *withoutExtensions(const llvm::SCEV *S) {
+    using namespace llvm;
+    while (isa<SCEVZeroExtendExpr>(S) || isa<SCEVSignExtendExpr>(S))
+      S = cast<SCEVCastExpr>(S)->getOperand(0);
+    return S;
+  }
+
+  /// Whether `A` and `B` find the same value of `S`: a loop that only one of
+  /// them is in changes nothing of it.
+  bool sameValueAt(const llvm::SCEV *S, const llvm::Instruction &A,
+                   const llvm::Instruction &B) {
+    using namespace llvm;
+    auto &LI = *gutils->OrigLI;
+    return !SCEVExprContains(S, [&](const SCEV *part) {
+      const Loop *L = nullptr;
+      if (auto AR = dyn_cast<SCEVAddRecExpr>(part))
+        L = AR->getLoop();
+      else if (auto U = dyn_cast<SCEVUnknown>(part))
+        if (auto I = dyn_cast<Instruction>(U->getValue()))
+          L = LI.getLoopFor(I->getParent());
+      for (; L; L = L->getParentLoop())
+        if (L->contains(&A) != L->contains(&B))
+          return true;
+      return false;
+    });
+  }
+
+  /// How many of the first rounds of `L` certainly run `I`, which is in it.
+  int64_t certainRounds(const llvm::Instruction &I, const llvm::Loop *L) {
+    auto &DT = *gutils->OrigDT;
+    auto exiting = L->getExitingBlock();
+    auto latch = L->getLoopLatch();
+    if (!exiting || !latch || !DT.dominates(I.getParent(), latch))
+      return 0;
+    // The first round, if the number of rounds is not known.
+    int64_t rounds = std::max(1u, gutils->OrigSE->getSmallConstantTripCount(L));
+    // The last round may leave the loop before.
+    if (!DT.dominates(I.getParent(), exiting))
+      rounds--;
+    return std::min<int64_t>(rounds, 1 << 30);
+  }
+
+  /// What the branch in front of a loop says about the number of its rounds if
+  /// it goes around the loop.
+  enum class SkippedIf { Unknown, NotPositive, Zero };
+
+  /// The block in front of `L` that branches around it, and what it says about
+  /// `count`.
+  std::pair<const llvm::BasicBlock *, SkippedIf>
+  loopGuard(const llvm::Loop *L, const llvm::SCEV *count) {
+    using namespace llvm;
+    auto preheader = L->getLoopPreheader();
+    auto guard = preheader ? preheader->getSinglePredecessor() : nullptr;
+    auto branch =
+        guard ? dyn_cast<BranchInst>(guard->getTerminator()) : nullptr;
+    if (!branch || !branch->isConditional())
+      return {nullptr, SkippedIf::Unknown};
+    auto cmp = dyn_cast<ICmpInst>(branch->getCondition());
+    auto limit = cmp ? dyn_cast<ConstantInt>(cmp->getOperand(1)) : nullptr;
+    if (!limit ||
+        withoutExtensions(gutils->OrigSE->getSCEV(cmp->getOperand(0))) != count)
+      return {nullptr, SkippedIf::Unknown};
+    auto skipped = branch->getSuccessor(0) == preheader
+                       ? cmp->getInversePredicate()
+                       : cmp->getPredicate();
+    if (limit->isZero() &&
+        (skipped == ICmpInst::ICMP_EQ || skipped == ICmpInst::ICMP_ULE))
+      return {guard, SkippedIf::Zero};
+    if (limit->isOne() && skipped == ICmpInst::ICMP_ULT)
+      return {guard, SkippedIf::Zero};
+    if ((limit->isZero() && skipped == ICmpInst::ICMP_SLE) ||
+        (limit->isOne() && skipped == ICmpInst::ICMP_SLT))
+      return {guard, SkippedIf::NotPositive};
+    return {nullptr, SkippedIf::Unknown};
+  }
+
+  /// Whether a loop that writes `bytes` per round covers the later transfer.
+  /// Record its guard if a skipped loop can leave a nonzero transfer length.
+  bool writesAll(const llvm::Loop *L, int64_t bytes, llvm::Value *length,
+                 const llvm::Instruction &I, ByteRange &range) {
+    using namespace llvm;
+    auto &SE = *gutils->OrigSE;
+    auto count = SE.getBackedgeTakenCount(L);
+    if (!length || isa<SCEVCouldNotCompute>(count))
+      return false;
+    count = withoutExtensions(count);
+    count =
+        withoutExtensions(SE.getAddExpr(count, SE.getOne(count->getType())));
+    auto S = SE.getSCEV(length);
+    auto T = S->getType();
+    if (SE.getTypeSizeInBits(count->getType()) < 32 ||
+        SE.getTypeSizeInBits(count->getType()) > SE.getTypeSizeInBits(T) ||
+        !sameValueAt(S, *L->getHeader()->getTerminator(), I))
+      return false;
+
+    // The number of rounds times `bytes`, in the ways to extend it.
+    auto product =
+        SE.getMulExpr(SE.getConstant(count->getType(), bytes), count);
+    auto unit = SE.getConstant(T, bytes);
+    bool extended =
+        S == SE.getMulExpr(unit, SE.getNoopOrSignExtend(count, T)) ||
+        S == SE.getNoopOrSignExtend(product, T);
+    bool same = extended ||
+                S == SE.getMulExpr(unit, SE.getNoopOrZeroExtend(count, T)) ||
+                S == SE.getNoopOrZeroExtend(product, T);
+    if (!same)
+      return false;
+    auto &DT = *gutils->OrigDT;
+    if (DT.dominates(L->getHeader(), I.getParent()))
+      return true;
+    // Between the branch and the loop, the loop has yet to run.
+    auto guard = loopGuard(L, count);
+    if (!guard.first || guard.first == I.getParent() ||
+        L->getLoopPreheader() == I.getParent() ||
+        !DT.dominates(guard.first, I.getParent()))
+      return false;
+    if (guard.second == SkippedIf::Zero)
+      return true;
+    if (guard.second != SkippedIf::NotPositive || !extended)
+      return false;
+    // A negative trip count skips all the stores, but multiplying it by
+    // the element size can wrap to a small positive transfer length.
+    auto branch = cast<BranchInst>(guard.first->getTerminator());
+    range.condition = branch->getCondition();
+    range.onTrue = branch->getSuccessor(0) == L->getLoopPreheader();
+    return true;
+  }
+
+  /// The bytes, of the `length` ones that `I` writes at `dst`, that `store`
+  /// certainly writes without a gap before `I` runs.
+  ByteRange storedBytes(llvm::StoreInst &store, llvm::Instruction &I,
+                        llvm::Value *dst, llvm::Value *length) {
+    using namespace llvm;
+    const ByteRange none{0, 0};
+    auto &SE = *gutils->OrigSE;
+    auto from = SE.getSCEV(dst), at = SE.getSCEV(store.getPointerOperand());
+    if (SE.getPointerBase(at) != SE.getPointerBase(from) ||
+        !sameValueAt(from, store, I))
+      return none;
+
+    // The loops that only the store is in, and how far each of their rounds
+    // goes.
+    SmallVector<std::pair<int64_t, const Loop *>, 2> loops;
+    auto block = store.getParent();
+    for (auto L = gutils->OrigLI->getLoopFor(block); L && !L->contains(&I);
+         L = L->getParentLoop()) {
+      loops.emplace_back(0, L);
+      block = L->getHeader();
+    }
+    at = SE.getMinusSCEV(at, from);
+    while (auto AR = dyn_cast<SCEVAddRecExpr>(at)) {
+      auto step = AR->isAffine() ? smallConstant(AR->getStepRecurrence(SE))
+                                 : std::nullopt;
+      auto found = llvm::find_if(loops, [&](const auto &walk) {
+        return walk.second == AR->getLoop();
+      });
+      if (!step || found == loops.end())
+        return none;
+      found->first = *step;
+      at = AR->getStart();
+    }
+    auto first = smallConstant(at);
+    if (!first)
+      return none;
+
+    auto &DL = store.getModule()->getDataLayout();
+    int64_t bytes =
+        DL.getTypeStoreSize(store.getValueOperand()->getType()).getFixedValue();
+    for (auto &[step, L] : loops)
+      if (certainRounds(store, L) == 0)
+        return none;
+    ByteRange all{0, INT64_MAX};
+    if (loops.size() == 1 && *first == 0 && loops[0].first == bytes &&
+        gutils->OrigDT->dominates(store.getParent(),
+                                  loops[0].second->getExitingBlock()) &&
+        writesAll(loops[0].second, bytes, length, I, all))
+      return all;
+    // In the same round of the loops that both are in: that starts in front of
+    // both.
+    if (!gutils->OrigDT->dominates(loops.empty() ? &store : &block->front(),
+                                   &I))
+      return none;
+
+    // The smallest steps first: a loop around such a walk goes on where that
+    // ends, or it leaves a gap.
+    llvm::sort(loops, [](const auto &a, const auto &b) {
+      return std::abs(a.first) < std::abs(b.first);
+    });
+    int64_t start = *first, end = start + bytes;
+    for (auto &[step, L] : loops)
+      if (std::abs(step) <= end - start)
+        (step < 0 ? start : end) += step * (certainRounds(store, L) - 1);
+    return {start, end};
+  }
+
+  /// A store for which `storesNumbers` holds, what its pointer is based on, and
+  /// how far behind that it writes how many bytes, if that is a constant.
+  struct NumberStore {
+    llvm::StoreInst *store;
+    const llvm::SCEV *base;
+    std::optional<int64_t> offset;
+    int64_t bytes;
+  };
+  std::optional<std::vector<NumberStore>> numberStores;
+
+  /// Those of the function, looked for once: there may be many copies.
+  const std::vector<NumberStore> &getNumberStores() {
+    using namespace llvm;
+    if (numberStores)
+      return *numberStores;
+    numberStores.emplace();
+    auto &SE = *gutils->OrigSE;
+    auto &DL = gutils->oldFunc->getParent()->getDataLayout();
+    for (auto &BB : *gutils->oldFunc)
+      for (auto &I : BB) {
+        auto store = dyn_cast<StoreInst>(&I);
+        if (!store || !storesNumbers(*store))
+          continue;
+        auto at = SE.getSCEV(store->getPointerOperand());
+        auto base = SE.getPointerBase(at);
+        numberStores->push_back(
+            {store, base, smallConstant(SE.getMinusSCEV(at, base)),
+             (int64_t)DL.getTypeStoreSize(store->getValueOperand()->getType())
+                 .getFixedValue()});
+      }
+    return *numberStores;
+  }
+
+  /// The second pass of split Forward clears the derivatives of the numbers
+  /// which `I` overwrites with constants, in `length` bytes at `dst`. If the
+  /// first pass filled the shadow, that already holds the pointers and integers
+  /// of the program's later stores, which the second pass does not store again.
+  /// What type analysis knows does not tell where those are: a function that
+  /// this one calls, or the one that calls it, may store them. So return only
+  /// the bytes where this function has stored a number whenever `I` runs. There
+  /// the second pass has written a derivative over them anyway. `length` is a
+  /// value of the original function.
+  llvm::SmallVector<ByteRange, 4>
+  certainNumbers(llvm::Instruction &I, llvm::Value *dst, llvm::Value *length) {
+    using namespace llvm;
+    // clearNumbers checks activity separately for each direction.
+    if (!gutils->OrigSE)
+      return {};
+    auto &SE = *gutils->OrigSE;
+    auto from = SE.getSCEV(dst);
+    auto base = SE.getPointerBase(from);
+    auto offset = smallConstant(SE.getMinusSCEV(from, base));
+    auto known = dyn_cast_or_null<ConstantInt>(length);
+    int64_t size = known ? known->getLimitedValue(INT64_MAX) : INT64_MAX;
+    SmallVector<ByteRange, 4> numbers;
+    for (auto &number : getNumberStores()) {
+      if (number.base != base)
+        continue;
+      if (offset && number.offset) {
+        // Most stores are elsewhere in the same memory.
+        int64_t start = *number.offset - *offset;
+        if (start >= size || start + number.bytes <= 0)
+          continue;
+      }
+      auto range = storedBytes(*number.store, I, dst, length);
+      range.start = std::max<int64_t>(range.start, 0);
+      if (range.start < range.end)
+        numbers.push_back(range);
+    }
+
+    llvm::sort(numbers, [](const ByteRange &a, const ByteRange &b) {
+      return a.start < b.start;
+    });
+    SmallVector<ByteRange, 4> merged;
+    for (auto &range : numbers)
+      if (!merged.empty() && range.start <= merged.back().end &&
+          range.condition == merged.back().condition &&
+          range.onTrue == merged.back().onTrue)
+        merged.back().end = std::max(merged.back().end, range.end);
+      else
+        merged.push_back(range);
+    return merged;
+  }
+
+  /// Clear the derivatives of `numbers` in the second pass of split Forward,
+  /// bytes which `I` overwrites with constants. It writes `size` bytes at
+  /// `dst`, which is aligned to `dstAlign`.
+  void clearNumbers(llvm::CallInst &I, llvm::Value *dst, llvm::Value *size,
+                    llvm::MaybeAlign dstAlign,
+                    llvm::ArrayRef<ByteRange> numbers, llvm::IRBuilder<> &B) {
+    using namespace llvm;
+    if (numbers.empty())
+      return;
+    auto &DL = gutils->newFunc->getParent()->getDataLayout();
+    auto T = cast<IntegerType>(size->getType());
+    auto known = dyn_cast<ConstantInt>(size);
+    Value *shadow = gutils->invertPointerM(dst, B);
+    for (auto range : numbers) {
+      Value *length = size;
+      if (known) {
+        int64_t end =
+            std::min<uint64_t>(known->getLimitedValue(INT64_MAX), range.end);
+        if (end <= range.start)
+          continue;
+        length = ConstantInt::get(T, end - range.start);
+      } else {
+        if (range.end != INT64_MAX)
+          length = B.CreateBinaryIntrinsic(Intrinsic::umin, length,
+                                           ConstantInt::get(T, range.end));
+        if (range.start != 0)
+          length = B.CreateBinaryIntrinsic(Intrinsic::usub_sat, length,
+                                           ConstantInt::get(T, range.start));
+      }
+      if (range.condition) {
+        Value *test = gutils->getNewFromOriginal(range.condition);
+        auto zero = ConstantInt::get(T, 0);
+        length = range.onTrue ? B.CreateSelect(test, length, zero)
+                              : B.CreateSelect(test, zero, length);
+      }
+      auto align = commonAlignment(dstAlign.valueOrOne(), range.start);
+      auto rule = [&](Value *ptr) {
+        // An inactive destination is its own shadow. Clearing a number in
+        // that shadow would erase the value copied by the first pass.
+        Value *bytes = length;
+        if (gutils->runtimeActivity) {
+          Value *inactive =
+              B.CreateICmpEQ(ptr, gutils->getNewFromOriginal(dst));
+          bytes = B.CreateSelect(inactive, ConstantInt::get(T, 0), length);
+        }
+        if (ptr->getType()->isIntegerTy())
+          ptr = B.CreateIntToPtr(ptr, getInt8PtrTy(B.getContext()));
+        if (range.start != 0)
+          ptr = B.CreateInBoundsGEP(
+              B.getInt8Ty(), ptr,
+              ConstantInt::get(DL.getIndexType(ptr->getType()), range.start));
+        auto clear = B.CreateMemSet(ptr, B.getInt8(0), bytes, align);
+        clear->setDebugLoc(gutils->getNewFromOriginal(I.getDebugLoc()));
+        if (auto m = hasMetadata(&I, "enzyme_truetype"))
+          if (auto CI = dyn_cast<ConstantInt>(bytes))
+            if (auto sliced =
+                    sliceTrueType(m, range.start, CI->getLimitedValue()))
+              clear->setMetadata("enzyme_truetype", sliced);
+      };
+      applyChainRule(B, rule, shadow);
+    }
+  }
+
+  /// The numbers among the parts of a memset or a copy. The last part reaches
+  /// as far as the memset or the copy does.
+  static llvm::SmallVector<ByteRange, 4>
+  numberParts(llvm::ArrayRef<std::tuple<llvm::Type *, size_t, size_t>> parts) {
+    llvm::SmallVector<ByteRange, 4> numbers;
+    for (auto &[floatTy, start, bytes] : parts)
+      if (floatTy)
+        numbers.push_back({(int64_t)start, start == std::get<1>(parts.back())
+                                               ? INT64_MAX
+                                               : (int64_t)(start + bytes)});
+    return numbers;
+  }
 
   void visitMemSetCommon(llvm::CallInst &MS) {
     using namespace llvm;
@@ -5131,6 +5691,29 @@ public:
       }
     }
 
+    if (Mode == DerivativeMode::ForwardModeSplit) {
+      // The derivatives of numbers are in the shadow only from this pass on,
+      // which writes them in the order of the program.
+      auto dst = MS.getArgOperand(0);
+      auto orig_size = MS.getArgOperand(2);
+      auto &DL = gutils->newFunc->getParent()->getDataLayout();
+      // This one counts patterns, not bytes.
+      bool patterns =
+          startsWith(getFuncNameFromCall(&MS), "llvm.experimental.memset");
+      auto numbers =
+          backwardsShadow
+              ? numberParts(toIterate)
+              : certainNumbers(MS, dst, patterns ? nullptr : orig_size);
+      Value *bytes = gutils->getNewFromOriginal(orig_size);
+      if (patterns)
+        bytes = BuilderZ.CreateMul(
+            bytes,
+            ConstantInt::get(
+                bytes->getType(),
+                DL.getTypeAllocSize(orig_op1->getType()).getFixedValue()));
+      clearNumbers(MS, dst, bytes, MS.getParamAlign(0), numbers, BuilderZ);
+    }
+
     Value *op1 = gutils->getNewFromOriginal(MS.getArgOperand(1));
     Value *new_size = gutils->getNewFromOriginal(MS.getArgOperand(2));
     Value *op3 = nullptr;
@@ -5415,6 +5998,13 @@ public:
           baseTT = typeFromIndexedArray(orig_src, size).PurgeAnything();
         if (baseTT.isKnownPastPointer())
           vd = std::move(baseTT);
+      } else if (isa<ConstantInt>(new_size) && !vd[{-1}].isKnown() &&
+                 vd.offsetLimit() >= 0 &&
+                 size - 1 <= (size_t)vd.offsetLimit() &&
+                 !hasMetadata(&MTI, "enzyme_truetype")) {
+        auto dst = typeFromIndexedArray(orig_dst, size);
+        auto src = typeFromIndexedArray(orig_src, size).PurgeAnything();
+        completeIndexedCopy(vd, dst, src, orig_dst, orig_src, size, DL);
       }
 
       if (!vd.isKnownPastPointer()) {
@@ -5658,6 +6248,15 @@ public:
 
     bool forwardsShadow, backwardsShadow;
     shadowStoreSchedule(MTI, orig_dst, forwardsShadow, backwardsShadow);
+
+    if (Mode == DerivativeMode::ForwardModeSplit &&
+        gutils->isConstantValue(orig_src)) {
+      // SubTransferHelper does nothing for constant numbers in this mode.
+      auto numbers = backwardsShadow
+                         ? numberParts(toIterate)
+                         : certainNumbers(MTI, orig_dst, MTI.getArgOperand(2));
+      clearNumbers(MTI, orig_dst, new_size, dstAlign, numbers, BuilderZ);
+    }
 
     for (auto &&[floatTy_ref, seg_start_ref, seg_size_ref] : toIterate) {
       auto floatTy = floatTy_ref;

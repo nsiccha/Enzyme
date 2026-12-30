@@ -5041,6 +5041,12 @@ void clearFunctionAttributes(Function *f) {
   Attribute::AttrKind fnattrs[] = {
 #if LLVM_VERSION_MAJOR >= 16
     Attribute::Memory,
+#else
+    // A derivative in several directions takes its shadows in an array, which
+    // is not an argument that points to them.
+    Attribute::ArgMemOnly,
+    Attribute::InaccessibleMemOnly,
+    Attribute::InaccessibleMemOrArgMemOnly,
 #endif
     Attribute::ReadOnly,
     Attribute::ReadNone,
@@ -10283,6 +10289,23 @@ Function *EnzymeLogic::CreateForwardDiff(
                                  guaranteedUnreachable);
   }
 
+  // The second pass of split Forward frees the shadow of an allocation where
+  // the program frees the allocation. If the block with that call comes before
+  // the one with the allocation, the call is handled, and erased, after it.
+  SmallVector<CallInst *, 1> earlyFrees;
+  SmallPtrSet<const BasicBlock *, 8> done;
+  auto comesEarly = [&](Instruction &I) {
+    auto CI = dyn_cast<CallInst>(&I);
+    if (!CI || mode != DerivativeMode::ForwardModeSplit)
+      return false;
+    for (const auto &pair : gutils->allocationsWithGuaranteedFree)
+      if (pair.first != CI && pair.second.count(CI) &&
+          pair.first->getParent() != CI->getParent() &&
+          !done.count(pair.first->getParent()))
+        return true;
+    return false;
+  };
+
   for (BasicBlock &oBB : *gutils->oldFunc) {
     // Don't create derivatives for code that results in termination
     if (guaranteedUnreachable.find(&oBB) != guaranteedUnreachable.end()) {
@@ -10304,11 +10327,17 @@ Function *EnzymeLogic::CreateForwardDiff(
     auto first = oBB.begin();
     auto last = oBB.empty() ? oBB.end() : std::prev(oBB.end());
     for (auto it = first; it != last; ++it) {
-      maker->visit(&*it);
+      if (comesEarly(*it))
+        earlyFrees.push_back(cast<CallInst>(&*it));
+      else
+        maker->visit(&*it);
     }
+    done.insert(&oBB);
 
     createTerminator(gutils, &oBB, retType, returnUsed, retActive);
   }
+  for (auto CI : earlyFrees)
+    maker->visit(CI);
 
   if (mode == DerivativeMode::ForwardModeSplit && augmenteddata)
     restoreCache(gutils, augmenteddata->tapeIndices, guaranteedUnreachable);

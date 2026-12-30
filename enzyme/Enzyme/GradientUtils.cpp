@@ -6993,10 +6993,12 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
         overwritten_args, nowrite_shadows,
         /*forceAnonymousTape*/ true, runtimeActivity, strongZero, width,
         AtomicAdd);
+    // The recursive derivative consumes the anonymous tape returned by
+    // the augmented function, even while its table is being built.
     Constant *newf = Logic.CreateForwardDiff(
         context, fn, retType, types, TA, false, mode, /*freeMemory*/ true,
-        runtimeActivity, strongZero, width, nullptr, type_args,
-        subsequent_calls_may_write, overwritten_args,
+        runtimeActivity, strongZero, width, getInt8PtrTy(fn->getContext()),
+        type_args, subsequent_calls_may_write, overwritten_args,
         /*augmented*/ &augdata);
 
     assert(newf);
@@ -13338,8 +13340,12 @@ void GradientUtils::computeForwardingProperties(
     }
   exitL:;
     if (shadowpromotable) {
+      // The reverse of a loop makes the shadow of an allocation in it again.
+      // The second pass of split Forward has no such loop: it makes the shadow
+      // where the program makes the allocation, and stores into it there.
       backwardsOnlyShadows[V] = ShadowRematerializer(
-          stores, frees, primalInitializationOfShadow, outer);
+          stores, frees, primalInitializationOfShadow,
+          mode == DerivativeMode::ForwardModeSplit ? nullptr : outer);
       // The tape has the shadow of every iteration if the primal initializes
       // it and each iteration allocates one.
       if (!primalInitializationOfShadow || !AllocationLoop)
