@@ -52,7 +52,7 @@ define void @test(ptr %x, ptr %dx, ptr %y, ptr %dy, ptr %lengths, i64 %n) {
 ; One offset table for the nest, and one growth per event for both caches.
 ; CHECK-LABEL: define internal void @differagged2(
 ; CHECK: event.preheader:
-; CHECK: %[[TABLE:.+]] = tail call noalias nonnull ptr @malloc(i64 %mallocsize)
+; CHECK: %[[TABLE:.+]] = tail call noalias nonnull ptr @malloc(i64 %mallocsize), !enzyme_cache_alloc ![[ID:[0-9]+]]
 ; CHECK-NEXT: store ptr null, ptr %[[TABLE]], align 8
 ; CHECK-NEXT: br label %event
 ; CHECK: row.preheader:
@@ -77,7 +77,7 @@ define void @test(ptr %x, ptr %dx, ptr %y, ptr %dy, ptr %lengths, i64 %n) {
 ; Free the current buffer directly, then the table, once each.
 ; CHECK: invertevent.preheader:
 ; CHECK-NEXT: tail call void @free(ptr %{{.+}})
-; CHECK-NEXT: tail call void @free(ptr nonnull %[[TABLE]])
+; CHECK-NEXT: tail call void @free(ptr nonnull %{{.+}}), !enzyme_cache_free ![[ID]]
 ; CHECK-NEXT: br label %invertentry
 
 ; Without grouping, each cache has its own table and its own growth.
