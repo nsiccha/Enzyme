@@ -294,7 +294,10 @@ uint8_t ReturnedAddresses::Flow::through(Instruction &I,
   if (auto Load = dyn_cast<LoadInst>(&I)) {
     // An optimization copies a pointer in memory as an integer. That is one
     // only if nothing is computed from it.
-    uint8_t Result = of(Load->getPointerOperand()) & ~Copied;
+    auto *Ptr = Load->getPointerOperand();
+    uint8_t Result = of(Ptr) & ~Copied;
+    if ((Result & FromArgument) && !isa<AllocaInst>(getUnderlyingObject(Ptr)))
+      Result |= FromField;
     if (Integer)
       Result |= I.getType()->isAggregateType() ? Address : Copied;
     return Result;
@@ -370,8 +373,10 @@ ReturnedAddresses::Summary ReturnedAddresses::summarize(Function &F) {
         Result.ReturnsGlobal |= From.of(V) & Flow::FromGlobal;
       }
     } else if (auto Load = dyn_cast<LoadInst>(&I)) {
-      Result.Loads |= isAddress(Load) &&
-                      (From.of(Load->getPointerOperand()) & Flow::FromArgument);
+      // Loading an address to return it or call a method does not read
+      // any data through that address. Check the subsequent access.
+      Result.Loads |= (From.of(Load->getPointerOperand()) & Flow::FromField) &&
+                      (!hasPointer(Load->getType()) || hasNumber(Load->getType()));
     } else if (auto Store = dyn_cast<StoreInst>(&I)) {
       Result.Stores |= !isSlot(Store->getPointerOperand()) &&
                        isAddress(Store->getValueOperand());
@@ -383,7 +388,14 @@ ReturnedAddresses::Summary ReturnedAddresses::summarize(Function &F) {
                        isAddress(Swap->getNewValOperand());
     } else if (auto Copy = dyn_cast<MemTransferInst>(&I)) {
       Result.Stores |= copiesAddress(*Copy);
+      Result.Loads |= (From.of(Copy->getRawSource()) & Flow::FromField) != 0;
     } else if (auto Call = dyn_cast<CallBase>(&I)) {
+      // A loaded pointer passed as data may be read in the callee.
+      // Call->args() excludes the function pointer itself.
+      if (Call->mayReadFromMemory())
+        Result.Loads |= any_of(Call->args(), [&](Use &Arg) {
+          return hasPointer(Arg->getType()) && (From.of(Arg) & Flow::FromField);
+        });
       if (isa<IntrinsicInst>(Call))
         continue;
       bool Pointer;

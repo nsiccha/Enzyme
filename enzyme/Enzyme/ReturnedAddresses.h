@@ -48,8 +48,8 @@ public:
   /// derivative of a derivative can call them.
   void addTargets(llvm::Constant *C);
 
-  /// Whether a pointer argument can lead to another address that the
-  /// function or one of its callees reads from memory.
+  /// Whether the function or a callee can read data through an address
+  /// loaded from memory behind an argument.
   bool loadsAddress(llvm::Function &F);
 
   void clear();
@@ -91,7 +91,9 @@ private:
       /// An integer that is computed from an address.
       Address = 4,
       /// An integer as it was in memory, which can be a pointer.
-      Copied = 8
+      Copied = 8,
+      /// A value read from memory behind an argument, rather than a spill.
+      FromField = 16
     };
 
     Flow(llvm::Function &F, ReturnedAddresses &Known);
