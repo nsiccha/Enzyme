@@ -5795,6 +5795,16 @@ public:
               copyOffset);
           segmentLength = BuilderZ.CreateSelect(backwards, mlength, length);
         }
+        // With runtime activity, memory that is inactive when the program runs
+        // is its own shadow. MTI moves its data after this, and may still read
+        // what would be zeroed or moved here.
+        if (gutils->runtimeActivity && (floatTy || ID == Intrinsic::memmove)) {
+          Value *isOwnShadow =
+              BuilderZ.CreateICmpEQ(ddst, gutils->getNewFromOriginal(orig_dst));
+          segmentLength = BuilderZ.CreateSelect(
+              isOwnShadow, Constant::getNullValue(length->getType()),
+              segmentLength);
+        }
         MaybeAlign dalign;
         if (subdstalign)
           dalign = MaybeAlign(subdstalign);

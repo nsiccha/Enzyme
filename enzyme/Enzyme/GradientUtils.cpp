@@ -12770,6 +12770,16 @@ void SubTransferHelper(GradientUtils *gutils, DerivativeMode mode,
         srco = BuilderZ.CreateConstInBoundsGEP1_64(
             Type::getInt8Ty(srco->getContext()), srco, offset);
       }
+      // With runtime activity, memory that is inactive when the program runs is
+      // its own shadow. If its ranges overlap, a second move changes its data.
+      // (A shadow that is copied in the reverse pass is always an own one.)
+      if (gutils->runtimeActivity && primal_dst &&
+          intrinsic == Intrinsic::memmove &&
+          (mode == DerivativeMode::ReverseModePrimal ||
+           mode == DerivativeMode::ReverseModeCombined))
+        length = BuilderZ.CreateSelect(
+            BuilderZ.CreateICmpEQ(shadow_dst, primal_dst),
+            Constant::getNullValue(length->getType()), length);
       Value *args[] = {dsto, srco, length, isVolatile};
 
       Type *tys[] = {args[0]->getType(), args[1]->getType(),
