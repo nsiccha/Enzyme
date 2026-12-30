@@ -5432,6 +5432,18 @@ void GradientUtils::forceContexts() {
   }
 }
 
+// Pointer shadows from either kind of load refer to the contents at load
+// time. A later store may replace them before a split reverse pass starts.
+static const Instruction *asLoadOrMaskedLoad(const Value *V) {
+  auto *I = dyn_cast_or_null<Instruction>(V);
+  if (!I)
+    return nullptr;
+  if (isa<LoadInst>(I))
+    return I;
+  auto *II = dyn_cast<IntrinsicInst>(I);
+  return II && II->getIntrinsicID() == Intrinsic::masked_load ? II : nullptr;
+}
+
 bool GradientUtils::legalRecompute(const Value *val,
                                    const ValueToValueMapTy &available,
                                    IRBuilder<> *BuilderM, bool reverse,
@@ -5572,10 +5584,7 @@ bool GradientUtils::legalRecompute(const Value *val,
 
   if (auto li = dyn_cast<Instruction>(val)) {
 
-    const IntrinsicInst *II;
-    if (isa<LoadInst>(li) || isNVLoad(li) ||
-        ((II = dyn_cast<IntrinsicInst>(li)) &&
-         (II->getIntrinsicID() == Intrinsic::masked_load))) {
+    if (asLoadOrMaskedLoad(li) || isNVLoad(li)) {
       // If this is an already unwrapped value, legal to recompute again.
       if (unwrappedLoads.find(li) != unwrappedLoads.end())
         return legalRecompute(unwrappedLoads.find(li)->second, available,
@@ -5690,7 +5699,7 @@ bool GradientUtils::legalRecompute(const Value *val,
         }
         return false;
       } else {
-        if (auto dli = dyn_cast_or_null<LoadInst>(hasUninverted(li))) {
+        if (auto dli = asLoadOrMaskedLoad(hasUninverted(li))) {
           return legalRecompute(dli, available, BuilderM, reverse);
         }
 
@@ -5887,8 +5896,7 @@ bool GradientUtils::shouldRecompute(const Value *val,
 
         // If a placeholder phi for inversion (and we know from above not
         // recomputable)
-        if (!isa<PHINode>(op) &&
-            dyn_cast_or_null<LoadInst>(hasUninverted(op))) {
+        if (!isa<PHINode>(op) && asLoadOrMaskedLoad(hasUninverted(op))) {
           goto forceCache;
         }
 
@@ -10852,7 +10860,7 @@ Value *GradientUtils::lookupM(Value *val, IRBuilder<> &BuilderM,
   if (scopeI == inst->getParent() && scopeMap.find(inst) == scopeMap.end()) {
     const Instruction *origForScope = isOriginal(inst);
     if (!origForScope)
-      origForScope = dyn_cast_or_null<LoadInst>(hasUninverted(inst));
+      origForScope = asLoadOrMaskedLoad(hasUninverted(inst));
     if (origForScope)
       if (auto hoisted = iterationInvariantCacheScope(origForScope))
         scopeI = hoisted;
@@ -12483,7 +12491,7 @@ void GradientUtils::forceAugmentedReturns() {
       if (!TR.anyPointer(inst))
         continue;
 
-      if (isa<LoadInst>(inst)) {
+      if (asLoadOrMaskedLoad(inst)) {
         if (isConstantValue(inst))
           continue;
         IRBuilder<> BuilderZ(inst);
