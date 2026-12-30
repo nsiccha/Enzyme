@@ -9812,17 +9812,21 @@ TypeResults::numbersIn(Value *val, size_t start, size_t end) const {
   const TypeTree &q = MetadataType ? *MetadataType : query(val);
   auto &DL = getFunction()->getParent()->getDataLayout();
   SmallVector<std::pair<size_t, Type *>, 2> numbers;
-  const bool everywhere = q[{-1}].isFloat();
   // No number is larger than 16 bytes, so none lies across a multiple of 16.
   for (size_t i = start / 16 * 16; i < end;) {
     size_t next = i + 1;
     if (auto FT = q[{(int)i}].isFloat()) {
       next = i + (DL.getTypeSizeInBits(FT) + 7) / 8;
       // Where another number starts before this one ends, only the first bytes
-      // of this one are here. A type at -1 holds for each offset.
-      size_t inner = everywhere ? next : i + 1;
-      while (inner < next && !q[{(int)inner}].isFloat())
-        ++inner;
+      // of this one are here. The type of a number may also be known for each
+      // of its bytes. Those are no other numbers.
+      size_t inner = i + 1;
+      for (Type *before = FT; inner < next; ++inner) {
+        Type *here = q[{(int)inner}].isFloat();
+        if (here && here != before)
+          break;
+        before = here;
+      }
       if (inner == next && next > start)
         numbers.emplace_back(i, FT);
       next = inner;
