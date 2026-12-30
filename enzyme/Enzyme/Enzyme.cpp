@@ -559,6 +559,7 @@ public:
     bool subsequent_calls_may_write;
     // The pool given with enzyme_pool, or null.
     Value *pool;
+    std::map<unsigned, Type *> numberLanes = {};
   };
 
 #if LLVM_VERSION_MAJOR > 16
@@ -1188,7 +1189,7 @@ public:
   }
 
   static FnTypeInfo populate_type_args(TypeAnalysis &TA, llvm::Function *fn,
-                                       DerivativeMode mode) {
+                                       const Options &options) {
     FnTypeInfo type_args(fn);
     for (auto &a : type_args.Function->args()) {
       TypeTree dt;
@@ -1213,7 +1214,10 @@ public:
 #endif
         dt.insert({}, BaseType::Pointer);
       } else if (a.getType()->isIntOrIntVectorTy()) {
-        dt = ConcreteType(BaseType::Integer);
+        auto found = options.numberLanes.find(a.getArgNo());
+        dt = found == options.numberLanes.end()
+                 ? ConcreteType(BaseType::Integer)
+                 : ConcreteType(found->second);
       }
       type_args.Arguments.insert(std::pair<Argument *, TypeTree>(
           &a, parsed ? dt : dt.Only(-1, nullptr)));
@@ -1575,7 +1579,7 @@ public:
     {
       IRBuilder<> Builder(CI);
       TypeAnalysis TA(Logic);
-      FnTypeInfo type_args = populate_type_args(TA, fn, mode);
+      FnTypeInfo type_args = populate_type_args(TA, fn, options);
       CreateUnsplitDerivative(RequestContext(CI, &Builder), fn, mode, constants,
                               TA, type_args, options);
     }
@@ -1849,7 +1853,7 @@ public:
     bool AtomicAdd = isGPUArch(TT);
 
     TypeAnalysis TA(Logic);
-    FnTypeInfo type_args = populate_type_args(TA, fn, mode);
+    FnTypeInfo type_args = populate_type_args(TA, fn, options);
 
     std::vector<bool> nowrite_shadows(fn->arg_size(), false);
 
@@ -2204,6 +2208,29 @@ public:
 
     if (!options) {
       return false;
+    }
+
+    // An explicit enzyme_out can name the integer register in which the ABI
+    // passes floating-point data. Use the same reads as for splitting calls,
+    // before fixing the argument's type to Integer for activity analysis.
+    for (auto &Arg : fn->args()) {
+      unsigned i = Arg.getArgNo();
+      if (!Arg.getType()->isIntegerTy() || i >= constants.size() ||
+          constants[i] != DIFFE_TYPE::OUT_DIFF ||
+          fn->getAttributes().hasParamAttr(i, "enzyme_type"))
+        continue;
+      Type *Lane = nullptr;
+      auto &TLI = Logic.PPC.FAM.getResult<TargetLibraryAnalysis>(*fn);
+      if (!integerArgumentLanes(Arg, TLI, Lane)) {
+        auto Name = fn->getName();
+        EmitFailure("IncompatibleNumberLanes", CI->getDebugLoc(), CI,
+                    "Cannot add derivatives of incompatible floating-point "
+                    "fields in integer argument ", i, " of ", Name,
+                    ". Pass the fields as separate floating-point arguments");
+        return false;
+      }
+      if (Lane)
+        options->numberLanes[i] = Lane;
     }
 
     if (mode == DerivativeMode::ReverseModeCombined && !sizeOnly)

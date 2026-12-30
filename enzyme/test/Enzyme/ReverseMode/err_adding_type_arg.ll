@@ -1,6 +1,8 @@
 ; RUN: if [ %llvmver -lt 16 ]; then not %opt < %s %OPloadEnzyme -enzyme-preopt=false -enzyme -S 2>&1 | FileCheck %s; fi
 ; RUN: not %opt < %s %OPnewLoadEnzyme -enzyme-preopt=false -passes="enzyme" -S 2>&1 | FileCheck %s
 
+; Force a conflicting annotation. Without it Enzyme infers a double from
+; the bitcast in inner (see integer_arg_numbers.ll).
 ; An active integer argument is passed on to a call. The derivative coming back
 ; from the call has to be added to that of the argument, but there is no
 ; floating point type to add it as. The argument is not an instruction, which
@@ -15,7 +17,7 @@ entry:
   ret double %r
 }
 
-define double @mid(i64 %n, double %x) noinline {
+define double @mid(i64 "enzyme_type"="{[-1]:Integer}" %n, double %x) noinline {
 entry:
   %r = call double @inner(i64 %n, double %x)
   ret double %r
@@ -31,7 +33,7 @@ declare { i64, double } @__enzyme_autodiff(...)
 
 ; CHECK: error: {{.*}}in function preprocess_mid double (i64, double): Enzyme: Cannot deduce adding type of: i64 %n
 ; CHECK: fn: {{.*}}
-; CHECK: define double @preprocess_mid(i64 %n, double %x)
+; CHECK: define double @preprocess_mid(i64 "enzyme_type"="{[-1]:Integer}" %n, double %x)
 ; CHECK: <analysis>
 ; CHECK: i64 %n: {[-1]:Integer}, intvals: {}
 ; CHECK: </analysis>

@@ -6986,6 +6986,23 @@ public:
   MixedCallSplitter(const DataLayout &DL, TargetLibraryInfo &TLI)
       : DL(DL), TLI(TLI) {}
 
+  /// The adjoint of an integer argument can be added as lanes of one
+  /// floating-point type. A read spanning two lanes would need a different
+  /// representation for the adjoint.
+  bool argumentLanes(Argument &Arg, Type *&Lane) const {
+    uint64_t bits = widthOf(Arg.getType());
+    SmallVector<Number, 2> taken;
+    numbersTaken(&Arg, {}, bits, taken);
+    Lane = nullptr;
+    for (auto N : taken) {
+      auto size = DL.getTypeSizeInBits(N.type).getFixedValue();
+      if ((Lane && Lane != N.type) || N.at % size || bits % size)
+        return false;
+      Lane = N.type;
+    }
+    return true;
+  }
+
   /// Change the calls in `F`. Returns whether there were any to change.
   bool run(Function &F, std::map<Function *, Function *> &CloneOrigin) {
     SmallVector<CallInst *, 8> calls;
@@ -7021,6 +7038,12 @@ public:
   }
 };
 } // namespace
+
+bool integerArgumentLanes(Argument &Arg, TargetLibraryInfo &TLI, Type *&Lane) {
+  MixedCallSplitter splitter(Arg.getParent()->getParent()->getDataLayout(),
+                             TLI);
+  return splitter.argumentLanes(Arg, Lane);
+}
 
 Function *PreProcessCache::preprocessForClone(Function *F,
                                               DerivativeMode mode) {

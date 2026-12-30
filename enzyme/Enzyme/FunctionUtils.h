@@ -76,6 +76,11 @@ extern llvm::cl::opt<bool> EnzymeAlwaysInlineDiff;
 // an error, or write to inaccesible memory.
 bool DetectReadonlyOrThrow(llvm::Module &M);
 
+/// The type of numbers read from the bits of an integer argument, or null
+/// if there are none. False if a single lane type cannot describe the reads.
+bool integerArgumentLanes(llvm::Argument &Arg, llvm::TargetLibraryInfo &TLI,
+                          llvm::Type *&Lane);
+
 /// Whether a value of type \p T has room for an address of \p Bits bits. An
 /// address is not expected in floating point numbers or in narrower integers.
 bool mayHoldAddress(llvm::Type *T, unsigned Bits);
