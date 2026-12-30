@@ -339,6 +339,16 @@ bool DifferentialUseAnalysis::is_use_directly_needed_in_reverse(
         }
         return res;
       }
+      // With runtime activity the reverse pass compares the memory with its
+      // shadow.
+      if (gutils->runtimeActivity && MS->getArgOperand(0) == val &&
+          !gutils->isConstantValue(MS->getArgOperand(0))) {
+        if (EnzymePrintDiffUse)
+          llvm::errs() << " Need direct primal of " << *val
+                       << " in reverse from runtime active memset " << *user
+                       << "\n";
+        return true;
+      }
     } else {
 
       if (MS->getArgOperand(0) != val)

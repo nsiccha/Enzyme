@@ -9290,6 +9290,23 @@ llvm::Value *EmitNoShadowError(const std::string &message, llvm::Value &val,
   }
 }
 
+llvm::AttributeList attributesAtOffset(const llvm::CallInst &call, unsigned arg,
+                                       uint64_t offset) {
+  auto attrs = call.getAttributes();
+  if (offset == 0)
+    return attrs;
+  auto &C = call.getContext();
+  auto align = attrs.getParamAlignment(arg);
+  for (auto kind : {Attribute::Alignment, Attribute::Dereferenceable,
+                    Attribute::DereferenceableOrNull})
+    attrs = attrs.removeParamAttribute(C, arg, kind);
+  if (!align)
+    return attrs;
+  return attrs.addAttributeAtIndex(
+      C, AttributeList::FirstArgIndex + arg,
+      Attribute::getWithAlignment(C, commonAlignment(*align, offset)));
+}
+
 llvm::MDNode *sliceTrueType(const llvm::MDNode *md, size_t start,
                             size_t length) {
   // Each (type, offset) entry describes the bytes from its offset up to the

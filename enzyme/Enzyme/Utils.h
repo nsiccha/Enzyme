@@ -1049,6 +1049,11 @@ std::optional<BlasInfo> extractBLAS(llvm::StringRef in);
 llvm::Optional<BlasInfo> extractBLAS(llvm::StringRef in);
 #endif
 
+/// The attributes of `call`, which writes to the address in its argument `arg`,
+/// for a call that writes to the address `offset` bytes behind it.
+llvm::AttributeList attributesAtOffset(const llvm::CallInst &call, unsigned arg,
+                                       uint64_t offset);
+
 /// Restrict an `enzyme_truetype` annotation describing a memory region to the
 /// byte range [start, start + length), rebasing its offsets to that range.
 /// Returns nullptr if no type information covers the range.

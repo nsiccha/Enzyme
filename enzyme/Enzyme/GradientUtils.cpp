@@ -12597,9 +12597,22 @@ void SubTransferHelper(GradientUtils *gutils, DerivativeMode mode,
               gutils->lookupM(length, Builder2),
               ConstantInt::getFalse(MTI->getContext())};
 
+          // The shadow of memory that turns out to be inactive when the program
+          // runs is that memory itself, which must keep its data.
+          if (gutils->runtimeActivity && primal_dst)
+            args[2] = Builder2.CreateSelect(
+                Builder2.CreateICmpEQ(
+                    args[0], shadowsLookedUp
+                                 ? primal_dst
+                                 : gutils->lookupM(primal_dst, Builder2)),
+                Constant::getNullValue(args[2]->getType()), args[2]);
+
           if (args[0]->getType()->isIntegerTy())
             args[0] = Builder2.CreateIntToPtr(args[0],
                                               getInt8PtrTy(MTI->getContext()));
+          if (offset != 0)
+            args[0] = Builder2.CreateConstInBoundsGEP1_64(
+                Type::getInt8Ty(args[0]->getContext()), args[0], offset);
 
           Type *tys[] = {args[0]->getType(), args[2]->getType()};
           auto memsetIntr = getIntrinsicDeclaration(
@@ -12765,7 +12778,12 @@ void SubTransferHelper(GradientUtils *gutils, DerivativeMode mode,
       auto memtransIntr =
           getIntrinsicDeclaration(gutils->newFunc->getParent(), intrinsic, tys);
       auto cal = BuilderZ.CreateCall(memtransIntr, args);
+      // The caller says how the part that is copied here is aligned.
       cal->setAttributes(MTI->getAttributes());
+      for (unsigned i : {0, 1})
+        for (auto kind : {Attribute::Alignment, Attribute::Dereferenceable,
+                          Attribute::DereferenceableOrNull})
+          cal->removeParamAttr(i, kind);
       cal->setCallingConv(memtransIntr->getCallingConv());
       cal->setTailCallKind(MTI->getTailCallKind());
 

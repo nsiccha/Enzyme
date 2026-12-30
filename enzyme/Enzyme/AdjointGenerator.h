@@ -5129,11 +5129,6 @@ public:
       }
     }
 
-#if 0
-    unsigned dstalign = dstAlign.valueOrOne().value();
-    unsigned srcalign = srcAlign.valueOrOne().value();
-#endif
-
     Value *op1 = gutils->getNewFromOriginal(MS.getArgOperand(1));
     Value *new_size = gutils->getNewFromOriginal(MS.getArgOperand(2));
     Value *op3 = nullptr;
@@ -5153,23 +5148,6 @@ public:
       if (seg_start != 0)
         length = BuilderZ.CreateSub(
             length, ConstantInt::get(new_size->getType(), seg_start));
-
-#if 0
-      unsigned subdstalign = dstalign;
-      // todo make better alignment calculation
-      if (dstalign != 0) {
-        if (start % dstalign != 0) {
-          dstalign = 1;
-        }
-      }
-      unsigned subsrcalign = srcalign;
-      // todo make better alignment calculation
-      if (srcalign != 0) {
-        if (start % srcalign != 0) {
-          srcalign = 1;
-        }
-      }
-#endif
 
       Value *shadow_dst = gutils->invertPointerM(MS.getOperand(0), BuilderZ);
 
@@ -5203,7 +5181,7 @@ public:
             if (auto sliced = sliceTrueType(m, seg_start, seg_size))
               cal->setMetadata("enzyme_truetype", sliced);
           cal->copyMetadata(MS, ToCopy2);
-          cal->setAttributes(MS.getAttributes());
+          cal->setAttributes(attributesAtOffset(MS, 0, seg_start));
           cal->setCallingConv(MS.getCallingConv());
           cal->setTailCallKind(MS.getTailCallKind());
           cal->setDebugLoc(gutils->getNewFromOriginal(MS.getDebugLoc()));
@@ -5224,14 +5202,25 @@ public:
         if (op3l)
           op3l = gutils->lookupM(op3l, BuilderZ);
         length = gutils->lookupM(length, Builder2);
+        Value *primal = nullptr;
+        if (gutils->runtimeActivity)
+          primal = gutils->lookupM(gutils->getNewFromOriginal(MS.getOperand(0)),
+                                   Builder2);
         auto rule = [&](Value *op0) {
+          // The shadow of memory that turns out to be inactive when the program
+          // runs is that memory itself, which must keep its data.
+          Value *shadowLength = length;
+          if (primal)
+            shadowLength = Builder2.CreateSelect(
+                Builder2.CreateICmpEQ(op0, primal),
+                Constant::getNullValue(length->getType()), length);
           if (seg_start != 0) {
             Value *idxs[] = {ConstantInt::get(
                 Type::getInt32Ty(op0->getContext()), seg_start)};
             op0 = Builder2.CreateInBoundsGEP(Type::getInt8Ty(op0->getContext()),
                                              op0, idxs);
           }
-          SmallVector<Value *, 4> args = {op0, op1l, length};
+          SmallVector<Value *, 4> args = {op0, op1l, shadowLength};
           if (op3l)
             args.push_back(op3l);
           CallInst *cal;
@@ -5239,7 +5228,8 @@ public:
           if (startsWith(funcName, "memset_pattern") ||
               startsWith(funcName, "llvm.experimental.memset"))
             cal = Builder2.CreateMemSet(
-                op0, ConstantInt::get(Builder2.getInt8Ty(), 0), length, {});
+                op0, ConstantInt::get(Builder2.getInt8Ty(), 0), shadowLength,
+                {});
           else
             cal = Builder2.CreateCall(MS.getCalledFunction(), args, Defs);
           llvm::SmallVector<unsigned int, 9> ToCopy2(MD_ToCopy);
@@ -5257,12 +5247,13 @@ public:
             for (auto idx :
                  {AttributeList::ReturnIndex, AttributeList::FunctionIndex,
                   AttributeList::FirstArgIndex})
-              for (auto attr : MS.getAttributes().getAttributes(idx))
+              for (auto attr :
+                   attributesAtOffset(MS, 0, seg_start).getAttributes(idx))
                 NewAttrs =
                     NewAttrs.addAttributeAtIndex(MS.getContext(), idx, attr);
             cal->setAttributes(NewAttrs);
           } else
-            cal->setAttributes(MS.getAttributes());
+            cal->setAttributes(attributesAtOffset(MS, 0, seg_start));
           cal->setCallingConv(MS.getCallingConv());
           cal->setDebugLoc(gutils->getNewFromOriginal(MS.getDebugLoc()));
         };
@@ -5663,9 +5654,6 @@ public:
     // llvm::errs() << "MIT: " << MTI << "|size: " << size << " vd: " <<
     // vd.str() << "\n";
 
-    unsigned dstalign = dstAlign.valueOrOne().value();
-    unsigned srcalign = srcAlign.valueOrOne().value();
-
     bool forwardsShadow, backwardsShadow;
     shadowStoreSchedule(MTI, orig_dst, forwardsShadow, backwardsShadow);
 
@@ -5682,20 +5670,10 @@ public:
         length = BuilderZ.CreateSub(
             length, ConstantInt::get(new_size->getType(), seg_start));
 
-      unsigned subdstalign = dstalign;
-      // todo make better alignment calculation
-      if (dstalign != 0) {
-        if (seg_start % dstalign != 0) {
-          dstalign = 1;
-        }
-      }
-      unsigned subsrcalign = srcalign;
-      // todo make better alignment calculation
-      if (srcalign != 0) {
-        if (seg_start % srcalign != 0) {
-          srcalign = 1;
-        }
-      }
+      unsigned subdstalign =
+          commonAlignment(dstAlign.valueOrOne(), seg_start).value();
+      unsigned subsrcalign =
+          commonAlignment(srcAlign.valueOrOne(), seg_start).value();
       // The segment this call does instead when the calls go back to front,
       // its start, and its length.
       size_t k = segment++;
@@ -5705,14 +5683,12 @@ public:
       if (m != k)
         mlength = ConstantInt::get(new_size->getType(), seglength[m]);
       if (m != k) {
-        for (auto start : {seg_start, std::get<1>(toIterate[m])}) {
-          subdstalign = std::min<unsigned>(
-              subdstalign,
-              commonAlignment(dstAlign.valueOrOne(), start).value());
-          subsrcalign = std::min<unsigned>(
-              subsrcalign,
-              commonAlignment(srcAlign.valueOrOne(), start).value());
-        }
+        subdstalign = std::min<unsigned>(
+            subdstalign,
+            commonAlignment(dstAlign.valueOrOne(), mirrorStart).value());
+        subsrcalign = std::min<unsigned>(
+            subsrcalign,
+            commonAlignment(srcAlign.valueOrOne(), mirrorStart).value());
       }
       IRBuilder<> BuilderZ(gutils->getNewFromOriginal(&MTI));
       Value *shadow_dst = gutils->isConstantValue(orig_dst)
