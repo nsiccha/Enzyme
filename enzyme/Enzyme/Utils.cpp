@@ -7502,6 +7502,34 @@ static bool isJuliaGCPreserve(const llvm::Instruction *I) {
          name == "llvm.julia.gc_preserve_end";
 }
 
+/// Alias analysis compares two pointers at one moment: two phis of a block edge
+/// by edge, and two selects with one condition arm by arm. In different rounds
+/// of a loop each may be any of its objects, as when a loop swaps two buffers.
+/// Return whether \p I may modify (or read, if \p mod is false) one of the
+/// objects \p loc has in some round.
+static bool mayAccessInOtherRound(llvm::AAResults &AA,
+                                  const llvm::Instruction *I,
+                                  const llvm::MemoryLocation &loc, bool mod) {
+  using namespace llvm;
+  if (!I || !loc.Ptr)
+    return false;
+  auto root = dyn_cast<Instruction>(getUnderlyingObject(loc.Ptr, 0));
+  if (!root || !isa<PHINode, SelectInst>(root))
+    return false;
+  const BasicBlock *block = root->getParent();
+  if (none_of(successors(block), [&](const BasicBlock *successor) {
+        return isPotentiallyReachable(successor, block);
+      }))
+    return false;
+  SmallVector<const Value *, 4> objects;
+  getUnderlyingObjects(loc.Ptr, objects, /*LI*/ nullptr, /*MaxLookup*/ 0);
+  return any_of(objects, [&](const Value *object) {
+    auto info = AA.getModRefInfo(
+        I, MemoryLocation::getBeforeOrAfter(object, loc.AATags));
+    return mod ? isModSet(info) : isRefSet(info);
+  });
+}
+
 static bool writesToMemoryReadBy(const TypeResults *TR, llvm::AAResults &AA,
                                  llvm::TargetLibraryInfo &TLI,
                                  const llvm::MemoryLocation *maybeReaderLoc,
@@ -7559,7 +7587,8 @@ static bool writesToMemoryReadBy(const TypeResults *TR, llvm::AAResults &AA,
           continue;
         auto loc = MemoryLocation::getForArgument(call, i, TLI);
         if (isRefSet(getModRefInfo(AA, maybeReader, maybeReaderLoc, loc.Ptr,
-                                   loc.Size))) {
+                                   loc.Size)) ||
+            mayAccessInOtherRound(AA, maybeReader, loc, false)) {
           mayWrite = true;
           break;
         }
@@ -7805,35 +7834,41 @@ static bool writesToMemoryReadBy(const TypeResults *TR, llvm::AAResults &AA,
         }
       }
     }
-    if (!isModSet(getModRefInfo(
-            AA, maybeWriter,
-            widenLocationIfLoopVarying(MemoryLocation::get(li), maybeWriter))))
+    if (!isModSet(getModRefInfo(AA, maybeWriter,
+                                widenLocationIfLoopVarying(
+                                    MemoryLocation::get(li), maybeWriter))) &&
+        !mayAccessInOtherRound(AA, maybeWriter, MemoryLocation::get(li), true))
       return false;
   }
   if (auto rmw = dyn_cast_or_null<AtomicRMWInst>(maybeReader)) {
-    if (!isModSet(getModRefInfo(
-            AA, maybeWriter,
-            widenLocationIfLoopVarying(MemoryLocation::get(rmw), maybeWriter))))
+    if (!isModSet(getModRefInfo(AA, maybeWriter,
+                                widenLocationIfLoopVarying(
+                                    MemoryLocation::get(rmw), maybeWriter))) &&
+        !mayAccessInOtherRound(AA, maybeWriter, MemoryLocation::get(rmw), true))
       return false;
   }
   if (auto xch = dyn_cast_or_null<AtomicCmpXchgInst>(maybeReader)) {
-    if (!isModSet(getModRefInfo(
-            AA, maybeWriter,
-            widenLocationIfLoopVarying(MemoryLocation::get(xch), maybeWriter))))
+    if (!isModSet(getModRefInfo(AA, maybeWriter,
+                                widenLocationIfLoopVarying(
+                                    MemoryLocation::get(xch), maybeWriter))) &&
+        !mayAccessInOtherRound(AA, maybeWriter, MemoryLocation::get(xch), true))
       return false;
   }
   if (auto mti = dyn_cast_or_null<MemTransferInst>(maybeReader)) {
-    if (!isModSet(
-            getModRefInfo(AA, maybeWriter,
-                          widenLocationIfLoopVarying(
-                              MemoryLocation::getForSource(mti), maybeWriter))))
+    if (!isModSet(getModRefInfo(
+            AA, maybeWriter,
+            widenLocationIfLoopVarying(MemoryLocation::getForSource(mti),
+                                       maybeWriter))) &&
+        !mayAccessInOtherRound(AA, maybeWriter,
+                               MemoryLocation::getForSource(mti), true))
       return false;
   }
 
   if (auto loc = getWriteLocation(maybeWriter)) {
     auto wide = widenLocationIfLoopVarying(*loc, maybeReader);
-    return isRefSet(
-        getModRefInfo(AA, maybeReader, maybeReaderLoc, wide.Ptr, wide.Size));
+    return isRefSet(getModRefInfo(AA, maybeReader, maybeReaderLoc, wide.Ptr,
+                                  wide.Size)) ||
+           mayAccessInOtherRound(AA, maybeReader, *loc, false);
   }
 
   if (!maybeReader ||
