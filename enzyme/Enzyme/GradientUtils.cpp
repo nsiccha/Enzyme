@@ -6953,6 +6953,10 @@ Constant *GradientUtils::GetOrCreateShadowFunction(
     else
       maybeConstant = true;
   }
+  // Another method can store a constant address in an active object.
+  // Comparing the object and its shadow at the call cannot detect that.
+  if (!CustomErrorHandler && maybeConstant && !runtimeActivity)
+    constantInStruct |= Logic.Addresses.loadsAddress(*fn);
 
   switch (mode) {
   case DerivativeMode::ForwardModeError:

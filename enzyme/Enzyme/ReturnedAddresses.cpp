@@ -229,6 +229,7 @@ ReturnedAddresses::Summary ReturnedAddresses::summaryOf(CallBase &Call) {
     Result.Returns |= S.Returns && !Call.getType()->isVoidTy();
     Result.ReturnsGlobal |= S.ReturnsGlobal;
     Result.Stores |= S.Stores;
+    Result.Loads |= S.Loads;
     Result.GetsArgument |= S.GetsArgument;
     Result.GetsGlobal |= S.GetsGlobal;
     Result.PointerArities |= S.PointerArities;
@@ -368,6 +369,9 @@ ReturnedAddresses::Summary ReturnedAddresses::summarize(Function &F) {
         Result.Returns = true;
         Result.ReturnsGlobal |= From.of(V) & Flow::FromGlobal;
       }
+    } else if (auto Load = dyn_cast<LoadInst>(&I)) {
+      Result.Loads |= isAddress(Load) &&
+                      (From.of(Load->getPointerOperand()) & Flow::FromArgument);
     } else if (auto Store = dyn_cast<StoreInst>(&I)) {
       Result.Stores |= !isSlot(Store->getPointerOperand()) &&
                        isAddress(Store->getValueOperand());
@@ -386,6 +390,7 @@ ReturnedAddresses::Summary ReturnedAddresses::summarize(Function &F) {
       calledFunction(*Call, Pointer);
       auto S = summaryOf(*Call);
       Result.PointerArities |= S.PointerArities;
+      Result.Loads |= S.Loads;
       Result.Stores |= S.Stores && any_of(Call->args(), [&](Use &Arg) {
                          return hasPointer(Arg->getType()) && !isSlot(Arg);
                        });
@@ -405,13 +410,21 @@ ReturnedAddresses::Summary ReturnedAddresses::summarize(Function &F) {
   return Result;
 }
 
-void ReturnedAddresses::learn(CallBase &Call) {
+bool ReturnedAddresses::loadsAddress(Function &F) {
+  learn(F);
+  return Known->lookup(&F).Loads;
+}
+
+void ReturnedAddresses::learn(Value &Root) {
   SetVector<Function *> Fresh;
   auto add = [&](Function &F) {
     if (!Known->count(&F))
       Fresh.insert(&F);
   };
-  forEachTarget(Call, add);
+  if (auto F = dyn_cast<Function>(&Root))
+    add(*F);
+  else
+    forEachTarget(cast<CallBase>(Root), add);
   for (size_t i = 0; i < Fresh.size(); i++)
     for (Instruction &I : instructions(*Fresh[i]))
       if (auto CB = dyn_cast<CallBase>(&I))

@@ -48,6 +48,10 @@ public:
   /// derivative of a derivative can call them.
   void addTargets(llvm::Constant *C);
 
+  /// Whether a pointer argument can lead to another address that the
+  /// function or one of its callees reads from memory.
+  bool loadsAddress(llvm::Function &F);
+
   void clear();
 
 private:
@@ -56,6 +60,7 @@ private:
     bool Returns = false;
     /// Stores an address where its caller can find it.
     bool Stores = false;
+    bool Loads = false;
     /// Returns the address of a global variable.
     bool ReturnsGlobal = false;
     /// Gets an address back from a call through a pointer that can be one of
@@ -69,7 +74,7 @@ private:
 
     bool operator!=(const Summary &O) const {
       return Returns != O.Returns || Stores != O.Stores ||
-             ReturnsGlobal != O.ReturnsGlobal ||
+             Loads != O.Loads || ReturnsGlobal != O.ReturnsGlobal ||
              GetsArgument != O.GetsArgument || GetsGlobal != O.GetsGlobal ||
              PointerArities != O.PointerArities;
     }
@@ -111,8 +116,8 @@ private:
   /// Call \p Use with each function that \p Call can lead to.
   void forEachTarget(llvm::CallBase &Call,
                      llvm::function_ref<void(llvm::Function &)> Use);
-  /// Fill in what is not known yet of the functions that \p Call leads to.
-  void learn(llvm::CallBase &Call);
+  /// Fill in the summaries of a function or the targets of a call.
+  void learn(llvm::Value &Root);
   /// What the functions together do that \p Call can lead to.
   Summary summaryOf(llvm::CallBase &Call);
   Summary summarize(llvm::Function &F);
