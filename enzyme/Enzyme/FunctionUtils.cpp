@@ -111,6 +111,7 @@
 #include "llvm/Transforms/Utils/CodeExtractor.h"
 
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/SSAUpdater.h"
 #if LLVM_VERSION_MAJOR >= 20
 #include "llvm/Transforms/Utils/ControlFlowUtils.h"
 #endif
@@ -5735,6 +5736,103 @@ static BasicBlock *joinGCPreserveBranches(CallInst *Begin,
 #endif
 }
 
+/// If every returning path crosses exactly one end but the destinations
+/// also have predecessors outside the region, route just these paths through
+/// a common end. Each path then continues where its own end used to be.
+static bool joinGCPreserveExits(CallInst *Begin, ArrayRef<CallInst *> Ends,
+                                DominatorTree &DT, AbortIgnoringPostDom &PDT) {
+  auto *Start = Begin->getParent();
+  if (PDT.inCycle(Start))
+    return false;
+  SmallVector<CallInst *, 4> Live;
+  SmallPtrSet<BasicBlock *, 8> Exits;
+  for (auto *End : Ends) {
+    auto *BB = End->getParent();
+    if (PDT.isAbort(BB))
+      continue;
+    if (PDT.inCycle(BB) || !Exits.insert(BB).second)
+      return false;
+    Live.push_back(End);
+  }
+  if (Live.size() < 2)
+    return false;
+
+  // Require a single entry, no return before an end and no re-entry from
+  // an end. In particular a loop backedge cannot close the region twice.
+  SetVector<BasicBlock *> Region;
+  Region.insert(Start);
+  for (unsigned I = 0; I < Region.size(); ++I) {
+    auto *BB = Region[I];
+    if (Exits.count(BB))
+      continue;
+    // An invoke result is available only on its normal edge. SSAUpdater
+    // below needs each definition to be available on every outgoing edge.
+    if (!BB->getTerminator()->getType()->isVoidTy() || succ_empty(BB))
+      return false;
+    for (auto *Succ : successors(BB))
+      if (!PDT.isAbort(Succ))
+        Region.insert(Succ);
+  }
+  for (auto *Exit : Exits)
+    if (!Region.count(Exit))
+      return false;
+  for (auto *BB : Region) {
+    if (BB == Start)
+      continue;
+    for (auto *Pred : predecessors(BB))
+      if (!Region.count(Pred) || Exits.count(Pred))
+        return false;
+    // A token cannot be carried through a PHI at the join.
+    for (auto &I : *BB)
+      if (I.getType()->isTokenTy())
+        return false;
+  }
+
+  SetVector<BasicBlock *> Incoming, Outgoing;
+  for (auto *End : Live) {
+    auto *BB = End->getParent();
+    Incoming.insert(BB);
+    Outgoing.insert(SplitBlock(BB, End, &DT));
+  }
+  DomTreeUpdater DTU(DT, DomTreeUpdater::UpdateStrategy::Eager);
+  SmallVector<BasicBlock *, 1> Guards;
+#if LLVM_VERSION_MAJOR >= 20
+  ControlFlowHub Hub;
+  for (auto *BB : Incoming)
+    Hub.addBranch(BB, BB->getSingleSuccessor(), nullptr);
+  Hub.finalize(&DTU, Guards, "gcpreserve");
+  auto *Join = Guards.front();
+#else
+  auto *Join =
+      CreateControlFlowHub(&DTU, Guards, Incoming, Outgoing, "gcpreserve");
+#endif
+
+  // A value computed on one arm no longer dominates its continuation.
+  // The hub selects that continuation only when the value is available.
+  for (auto *BB : Region) {
+    if (BB == Start)
+      continue;
+    for (auto &I : *BB) {
+      SmallVector<Use *, 4> Fix;
+      for (auto &U : I.uses())
+        if (!DT.dominates(&I, U))
+          Fix.push_back(&U);
+      if (Fix.empty())
+        continue;
+      SSAUpdater SSA;
+      SSA.Initialize(I.getType(), I.getName());
+      SSA.AddAvailableValue(BB, &I);
+      for (auto *U : Fix)
+        SSA.RewriteUse(*U);
+    }
+  }
+
+  Live.front()->moveBefore(Join->getTerminator());
+  for (auto *End : ArrayRef<CallInst *>(Live).drop_front())
+    End->eraseFromParent();
+  return true;
+}
+
 /// Give `Begin` a single returning `llvm.julia.gc_preserve_end` that
 /// post-dominates it, replacing the several ends it currently has.  Ends on
 /// abort-only paths are left as they are: those paths never return, and the
@@ -5947,6 +6045,15 @@ static bool CanonicalizeGCPreserveEnds(Function &F,
           Begin->moveBefore(Next);
         else
           changed = true;
+      }
+    }
+    if (Result == MergeResult::Failed || Result == MergeResult::NoMergePoint) {
+      if (!PDT)
+        PDT = std::make_unique<AbortIgnoringPostDom>(F, Unreachable);
+      if (joinGCPreserveExits(Begin, Ends, *DT, *PDT)) {
+        Result = MergeResult::Merged;
+        CFGChanged = true;
+        PDT.reset();
       }
     }
     if (Result == MergeResult::Failed || Result == MergeResult::NoMergePoint) {
