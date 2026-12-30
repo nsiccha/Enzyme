@@ -47,6 +47,7 @@
 #include "TraceInterface.h"
 
 // #include "llvm/ADT/Triple.h"
+#include "llvm/ADT/SCCIterator.h"
 #include "llvm/Analysis/CallGraph.h"
 #include "llvm/Analysis/GlobalsModRef.h"
 #include "llvm/IR/DIBuilder.h"
@@ -1395,6 +1396,20 @@ static bool runAttributorOnFunctions(InformationCache &InfoCache,
     // function and the information cache with IR information.
     A.identifyDefaultAbstractAttributes(*F);
   }
+
+#if LLVM_VERSION_MAJOR == 15 || LLVM_VERSION_MAJOR == 16
+  // On these versions AAReturnedValues can treat a recursive call as if it
+  // returned the same argument of its caller, even if the arguments were
+  // permuted. Keep the other analyses and all nonrecursive return facts.
+  CallGraph CG(*Functions.front()->getParent());
+  for (auto SCC = scc_begin(&CG); !SCC.isAtEnd(); ++SCC)
+    if (SCC.hasCycle())
+      for (auto *Node : *SCC)
+        if (auto *F = Node->getFunction())
+          if (auto *Ret = A.lookupAAFor<AAReturnedValues>(
+                  IRPosition::function(*F)))
+            Ret->getState().indicatePessimisticFixpoint();
+#endif
 
   ChangeStatus Changed = A.run();
 
