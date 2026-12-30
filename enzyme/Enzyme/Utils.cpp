@@ -7517,6 +7517,48 @@ objectsInOtherRounds(const llvm::Value *ptr) {
   return objects;
 }
 
+/// When a function with noalias arguments is inlined, its accesses are marked
+/// with scopes (alias.scope and noalias). They only hold for one execution of
+/// the llvm.experimental.noalias.scope.decl that declares the scope, not for
+/// different rounds of a loop around it. Return whether one of the scopes in
+/// \p tags is declared in a cycle.
+static bool hasScopeOfOneRound(const llvm::AAMDNodes &tags) {
+  using namespace llvm;
+  for (const MDNode *list : {tags.Scope, tags.NoAlias}) {
+    if (!list)
+      continue;
+    auto &context = list->getContext();
+    for (const MDOperand &scope : list->operands()) {
+      auto single = MDNode::getIfExists(context, {scope.get()});
+      auto value =
+          single ? MetadataAsValue::getIfExists(context, single) : nullptr;
+      if (!value)
+        continue;
+      for (const User *user : value->users()) {
+        auto decl = dyn_cast<IntrinsicInst>(user);
+        if (!decl || decl->getIntrinsicID() !=
+                         Intrinsic::experimental_noalias_scope_decl)
+          continue;
+        const BasicBlock *block = decl->getParent();
+        if (any_of(successors(block), [&](const BasicBlock *successor) {
+              return isPotentiallyReachable(successor, block);
+            }))
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
+/// Return \p loc without its scopes if one only holds for one round.
+static llvm::MemoryLocation
+withoutScopesOfOneRound(const llvm::MemoryLocation &loc) {
+  auto result = loc;
+  if (hasScopeOfOneRound(loc.AATags))
+    result.AATags.Scope = result.AATags.NoAlias = nullptr;
+  return result;
+}
+
 /// Return whether \p I may modify (or read, if \p mod is false) one of the
 /// objects \p loc has in some round (see objectsInOtherRounds).
 static bool mayAccessInOtherRound(llvm::AAResults &AA,
@@ -7525,9 +7567,10 @@ static bool mayAccessInOtherRound(llvm::AAResults &AA,
   using namespace llvm;
   if (!I || !loc.Ptr)
     return false;
+  auto tags = withoutScopesOfOneRound(loc).AATags;
   return any_of(objectsInOtherRounds(loc.Ptr), [&](const Value *object) {
-    auto info = AA.getModRefInfo(
-        I, MemoryLocation::getBeforeOrAfter(object, loc.AATags));
+    auto info =
+        AA.getModRefInfo(I, MemoryLocation::getBeforeOrAfter(object, tags));
     return mod ? isModSet(info) : isRefSet(info);
   });
 }
@@ -7822,7 +7865,8 @@ static bool writesToMemoryReadBy(const TypeResults *TR, llvm::AAResults &AA,
   }
   assert(maybeWriter->mayWriteToMemory());
   if (maybeReaderLoc) {
-    if (!isModSet(getModRefInfo(AA, maybeWriter, *maybeReaderLoc)) &&
+    if (!isModSet(getModRefInfo(AA, maybeWriter,
+                                withoutScopesOfOneRound(*maybeReaderLoc))) &&
         !mayAccessInOtherRound(AA, maybeWriter, *maybeReaderLoc, true))
       return false;
   } else {
@@ -7850,31 +7894,38 @@ static bool writesToMemoryReadBy(const TypeResults *TR, llvm::AAResults &AA,
         }
       }
     }
-    if (!isModSet(getModRefInfo(AA, maybeWriter,
-                                widenLocationIfLoopVarying(
-                                    MemoryLocation::get(li), maybeWriter))) &&
+    if (!isModSet(
+            getModRefInfo(AA, maybeWriter,
+                          widenLocationIfLoopVarying(
+                              withoutScopesOfOneRound(MemoryLocation::get(li)),
+                              maybeWriter))) &&
         !mayAccessInOtherRound(AA, maybeWriter, MemoryLocation::get(li), true))
       return false;
   }
   if (auto rmw = dyn_cast_or_null<AtomicRMWInst>(maybeReader)) {
-    if (!isModSet(getModRefInfo(AA, maybeWriter,
-                                widenLocationIfLoopVarying(
-                                    MemoryLocation::get(rmw), maybeWriter))) &&
+    if (!isModSet(
+            getModRefInfo(AA, maybeWriter,
+                          widenLocationIfLoopVarying(
+                              withoutScopesOfOneRound(MemoryLocation::get(rmw)),
+                              maybeWriter))) &&
         !mayAccessInOtherRound(AA, maybeWriter, MemoryLocation::get(rmw), true))
       return false;
   }
   if (auto xch = dyn_cast_or_null<AtomicCmpXchgInst>(maybeReader)) {
-    if (!isModSet(getModRefInfo(AA, maybeWriter,
-                                widenLocationIfLoopVarying(
-                                    MemoryLocation::get(xch), maybeWriter))) &&
+    if (!isModSet(
+            getModRefInfo(AA, maybeWriter,
+                          widenLocationIfLoopVarying(
+                              withoutScopesOfOneRound(MemoryLocation::get(xch)),
+                              maybeWriter))) &&
         !mayAccessInOtherRound(AA, maybeWriter, MemoryLocation::get(xch), true))
       return false;
   }
   if (auto mti = dyn_cast_or_null<MemTransferInst>(maybeReader)) {
     if (!isModSet(getModRefInfo(
             AA, maybeWriter,
-            widenLocationIfLoopVarying(MemoryLocation::getForSource(mti),
-                                       maybeWriter))) &&
+            widenLocationIfLoopVarying(
+                withoutScopesOfOneRound(MemoryLocation::getForSource(mti)),
+                maybeWriter))) &&
         !mayAccessInOtherRound(AA, maybeWriter,
                                MemoryLocation::getForSource(mti), true))
       return false;
@@ -7893,11 +7944,11 @@ static bool writesToMemoryReadBy(const TypeResults *TR, llvm::AAResults &AA,
     return true;
 
   if (auto cb = dyn_cast<CallInst>(maybeReader)) {
-    return calledInOtherRound ||
+    return calledInOtherRound || hasScopeOfOneRound(cb->getAAMetadata()) ||
            isModOrRefSet(AA.getModRefInfo(maybeWriter, cb));
   }
   if (auto cb = dyn_cast<InvokeInst>(maybeReader)) {
-    return calledInOtherRound ||
+    return calledInOtherRound || hasScopeOfOneRound(cb->getAAMetadata()) ||
            isModOrRefSet(AA.getModRefInfo(maybeWriter, cb));
   }
   llvm::errs() << " maybeReader: " << *maybeReader
