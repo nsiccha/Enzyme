@@ -3322,6 +3322,13 @@ void TypeAnalyzer::visitGEPOperator(GEPOperator &gep) {
     bool legal = true;
     auto keepMinus = pointerAnalysis.KeepMinusOne(legal);
     if (!legal) {
+      // An integer PHI hypothesis can reach the pointer increment before
+      // the load that refutes it. Reject the trial, as in updateAnalysis,
+      // without reporting a conflict in the enclosing analysis.
+      if (PHIRecur) {
+        Invalid = true;
+        return;
+      }
       if (CustomErrorHandler) {
         if (deferConflict())
           return;
