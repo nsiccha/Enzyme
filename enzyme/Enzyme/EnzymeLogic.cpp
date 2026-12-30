@@ -373,6 +373,10 @@ enum : uint8_t {
   SubsequentWritesDifferentiablePointers = 16,
 };
 
+bool CallOverwriteInfo::mayOverwriteAnyMemory() const {
+  return subsequentWrites & SubsequentWriteAny;
+}
+
 // The kind of subsequent write that I is, before asking whether it writes
 // only differentiable data.
 static uint8_t subsequentWriteKind(Instruction *I) {
@@ -3439,7 +3443,9 @@ void calculateUnusedValuesInFunction(
 
     bool primalNeededInReverse =
         DifferentialUseAnalysis::is_value_needed_in_reverse<QueryType::Primal>(
-            gutils, pair.first, minCutMode, CacheResults, oldUnreachable);
+            gutils, pair.first, minCutMode, CacheResults, oldUnreachable) ||
+        DifferentialUseAnalysis::isReadThroughCachedPointer(
+            gutils, pair.first, minCutMode, oldUnreachable);
 
     // If rematerializing a split or loop-level allocation, the primal
     // allocation is not needed in the reverse.

@@ -820,6 +820,15 @@ bool callShouldNotUseDerivative(const GradientUtils *gutils,
                                 llvm::CallBase &orig, QueryType qtype,
                                 const llvm::Value *val);
 
+//! Whether the reverse pass may read the memory of `alloc` through a cached
+//! pointer. Once a pointer is cached, no use of `alloc` itself is left in the
+//! reverse pass, and is_value_needed_in_reverse says that it is not needed. But
+//! the cached pointer still leads to its memory, which must not be freed yet.
+bool isReadThroughCachedPointer(
+    const GradientUtils *gutils, const llvm::CallInst *alloc,
+    DerivativeMode mode,
+    const llvm::SmallPtrSetImpl<llvm::BasicBlock *> &oldUnreachable);
+
 //! Whether `call` is an inactive instruction whose reverse, if it is called at
 //! all, may use the shadows of the arguments. It does not if the callee only
 //! loads pointers and stores nothing.

@@ -153,6 +153,10 @@ struct CallOverwriteInfo {
   // inline roots of a tuple that holds a constant struct beside an active
   // array this way. Empty when no operand has such a field.
   std::vector<uint64_t> constantOriginFields;
+
+  // Whether the callee has to expect that any memory that is not its own is
+  // overwritten later, also memory that it reaches through a loaded pointer.
+  bool mayOverwriteAnyMemory() const;
 };
 
 using CallOverwriteMap = std::map<llvm::CallInst *, CallOverwriteInfo>;

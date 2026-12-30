@@ -4168,6 +4168,13 @@ bool AdjointGenerator::handleKnownCallDerivatives(
         primalNeededInReverse = true;
       }
     }
+    // calculateUnusedValuesInFunction asks the same for the free of the
+    // program.
+    if (!primalNeededInReverse &&
+        gutils->allocationsWithGuaranteedFree.count(&call))
+      primalNeededInReverse =
+          DifferentialUseAnalysis::isReadThroughCachedPointer(
+              gutils, &call, minCutMode, oldUnreachable);
     bool cacheWholeAllocation = gutils->needsCacheWholeAllocation(&call);
     if (cacheWholeAllocation) {
       primalNeededInReverse = true;

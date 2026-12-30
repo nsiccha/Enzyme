@@ -1634,6 +1634,152 @@ static bool hasRuleInstead(const CallBase &call, const TargetLibraryInfo &TLI) {
   return (!F || F->empty()) && mayHaveRuleByName(name, TLI);
 }
 
+bool DifferentialUseAnalysis::isReadThroughCachedPointer(
+    const GradientUtils *gutils, const CallInst *alloc, DerivativeMode mode,
+    const SmallPtrSetImpl<BasicBlock *> &oldUnreachable) {
+  auto &TR = gutils->TR;
+  auto &AA = *gutils->OrigAA;
+  auto &TLI = gutils->TLI;
+  auto isDeallocationCall = [&](Instruction *I) {
+    auto CB = dyn_cast<CallBase>(I);
+    return CB && isDeallocationFunction(getFuncNameFromCall(CB), TLI);
+  };
+  auto isCached = [&](const Value *V) {
+    auto found = gutils->knownRecomputeHeuristic.find(V);
+    return found != gutils->knownRecomputeHeuristic.end() && !found->second;
+  };
+
+  // Whether the reverse pass repeats `I` to restore an allocation.
+  auto isReplayed = [&](Instruction *I) {
+    for (const auto &pair : gutils->rematerializableAllocations)
+      if (pair.second.stores.count(I))
+        return true;
+    return false;
+  };
+
+  // Whether the derivative of `CI` may read the memory again that `CI` gets as
+  // `arg`, or through an address in memory if `arg` is null.
+  auto isRepeatedByCall = [&](CallInst *CI, const Use *arg) {
+    auto F = CI->getCalledFunction();
+    if (hasCustomRuleMetadata(CI) || (F && hasCustomRuleMetadata(F)) ||
+        customCallHandlers.count(getFuncNameFromCall(CI)) ||
+        CI->hasFnAttr("enzyme_shouldrecompute") ||
+        (F && F->hasFnAttribute("enzyme_shouldrecompute")))
+      return true;
+    // An inactive call has a derivative only if Enzyme makes one for the
+    // shadow of its result.
+    if (F && gutils->isConstantInstruction(CI) &&
+        (F->empty() || !inactiveCallMayUseShadowsInReverse(gutils, *CI)))
+      return false;
+    if (!F || F->empty())
+      return true;
+    // Enzyme makes the derivative, which keeps the values that `CI` read from
+    // memory that is overwritten later.
+    auto found = gutils->overwritten_args_map_ptr->find(CI);
+    if (found == gutils->overwritten_args_map_ptr->end())
+      return true;
+    if (!arg)
+      return !found->second.mayOverwriteAnyMemory();
+    return !CI->isArgOperand(arg) ||
+           !found->second.overwrittenArgs[CI->getArgOperandNo(arg)];
+  };
+
+  // Whether the reverse pass repeats the read of `I` through operand `use`.
+  // It reads no memory again that is overwritten: it keeps the value instead.
+  SettledUses Seen(*gutils);
+  auto isRepeated = [&](const Use *use) {
+    auto I = cast<Instruction>(use->getUser());
+    if (isReplayed(I))
+      return true;
+    if (isa<MemTransferInst>(I))
+      return false;
+    if (auto LI = dyn_cast<LoadInst>(I)) {
+      if (isCached(LI))
+        return false;
+      auto found = gutils->can_modref_map->find(LI);
+      if (found != gutils->can_modref_map->end() && found->second) {
+        // As in legalRecompute, only a later write in this function counts if
+        // the reverse pass is in the same function.
+        bool overwritten = mode != DerivativeMode::ReverseModeCombined;
+        if (!overwritten)
+          allFollowersOf(LI, [&](Instruction *W) {
+            overwritten = W->mayWriteToMemory() &&
+                          writesToMemoryReadBy(&TR, AA, TLI, LI, W);
+            return overwritten;
+          });
+        if (overwritten)
+          return false;
+      }
+      return is_value_needed_in_reverse<QueryType::Primal>(
+          gutils, LI, mode, Seen, oldUnreachable);
+    }
+    if (auto CI = dyn_cast<CallInst>(I))
+      return isRepeatedByCall(CI, use);
+    return true;
+  };
+
+  // Follow the address through the function, and through memory: `writers`
+  // store it, or may do so because they get or read it.
+  bool cached = false;
+  SmallVector<const Use *, 4> reads;
+  SmallVector<Value *, 4> pointers = {const_cast<CallInst *>(alloc)};
+  SmallPtrSet<Value *, 4> seen = {pointers.front()};
+  SetVector<Instruction *> writers;
+  auto follow = [&](Instruction *I) {
+    if (!TR.anyPointer(I) || !seen.insert(I).second)
+      return;
+    cached |= isCached(I);
+    pointers.push_back(I);
+  };
+  for (size_t next = 0; !pointers.empty() || next < writers.size();) {
+    if (pointers.empty()) {
+      auto writer = writers[next++];
+      for (auto &I : instructions(gutils->oldFunc)) {
+        if (!I.mayReadFromMemory() ||
+            !writesToMemoryReadBy(&TR, AA, TLI, &I, writer))
+          continue;
+        if (isDeallocationCall(&I))
+          continue;
+        if (!isa<LoadInst, MemTransferInst>(I)) {
+          auto CI = dyn_cast<CallInst>(&I);
+          if (!CI || isReplayed(CI) || isRepeatedByCall(CI, /*arg*/ nullptr))
+            return true;
+        }
+        if (I.mayWriteToMemory())
+          writers.insert(&I);
+        // is_value_needed_in_reverse does not follow memory.
+        cached |= TR.anyPointer(&I);
+        follow(&I);
+      }
+      continue;
+    }
+    for (auto &use : pointers.pop_back_val()->uses()) {
+      auto user = cast<Instruction>(use.getUser());
+      auto CB = dyn_cast<CallBase>(user);
+      if (isDeallocationCall(user))
+        continue;
+      if (user->mayReadFromMemory() &&
+          !(CB && CB->isArgOperand(&use) &&
+            isWriteOnly(CB, CB->getArgOperandNo(&use))))
+        reads.push_back(&use);
+      if (CB) {
+        if (CB->isArgOperand(&use) &&
+            isNoCapture(CB, CB->getArgOperandNo(&use)))
+          continue;
+        if (user->mayWriteToMemory())
+          writers.insert(user);
+        follow(user);
+      } else if (user->mayWriteToMemory()) {
+        auto SI = dyn_cast<StoreInst>(user);
+        if (!SI || SI->getValueOperand() == use.get())
+          writers.insert(user);
+      } else if (!user->mayReadFromMemory())
+        follow(user);
+    }
+  }
+  return cached && any_of(reads, isRepeated);
+}
+
 bool DifferentialUseAnalysis::inactiveCallMayUseShadowsInReverse(
     const GradientUtils *gutils, CallBase &call) {
   if (!gutils->isConstantInstruction(&call) ||
