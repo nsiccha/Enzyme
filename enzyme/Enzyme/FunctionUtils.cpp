@@ -6060,13 +6060,19 @@ class MixedCallSplitter {
 
   /// The numbers that a function takes out of the `bits` bits at `path` of its
   /// argument, or of the result of a call, `arg`.
-  void numbersTaken(Value *arg, ArrayRef<unsigned> path, uint64_t bits,
-                    SmallVectorImpl<Number> &numbers) const {
+  bool numbersTaken(Value *arg, ArrayRef<unsigned> path, uint64_t bits,
+                    SmallVectorImpl<Number> &numbers,
+                    bool explicitArgument = false) const {
+    bool complete = true;
     std::set<Place> seen;
     SmallVector<Place, 8> todo;
     auto add = [&](Value *V, ArrayRef<unsigned> at, int64_t down) {
       Place place(V, SmallVector<unsigned, 2>(at.begin(), at.end()), down);
-      if (seen.size() < MaxPlaces && seen.insert(place).second)
+      if (seen.size() == MaxPlaces) {
+        complete &= seen.count(place) != 0;
+        return;
+      }
+      if (seen.insert(place).second)
         todo.push_back(place);
     };
     add(arg, path, 0);
@@ -6092,8 +6098,22 @@ class MixedCallSplitter {
             add(IV, at, down);
           }
         } else if (auto BC = dyn_cast<BitCastInst>(I)) {
-          if (widthOf(cur->getType()))
+          if (widthOf(cur->getType()) ||
+              (explicitArgument && cur->getType()->isIntOrIntVectorTy())) {
             addNumbers(BC->getType(), down, bits, numbers);
+            if (explicitArgument && BC->getType()->isIntOrIntVectorTy())
+              add(BC, at, down);
+          }
+        } else if (auto *EE = dyn_cast<ExtractElementInst>(I)) {
+          if (explicitArgument && U.getOperandNo() == 0) {
+            auto *idx = dyn_cast<ConstantInt>(EE->getIndexOperand());
+            auto size = widthOf(EE->getType());
+            if (!size || !idx || DL.isBigEndian() ||
+                !idx->getValue().ult(bits / size))
+              complete = false;
+            else
+              add(EE, at, down + idx->getZExtValue() * size);
+          }
         } else if (isa<TruncInst>(I) || isa<ZExtInst>(I) || isa<SExtInst>(I) ||
                    isa<PHINode>(I) || isa<FreezeInst>(I)) {
           if (!I->getType()->isVectorTy())
@@ -6127,20 +6147,30 @@ class MixedCallSplitter {
           }
         } else if (auto SI = dyn_cast<StoreInst>(I)) {
           if (U.getOperandNo() == 0)
-            numbersReadBack(SI, at, down, bits, numbers);
+            numbersReadBack(SI, at, down, bits, numbers, [&](LoadInst *LI,
+                                                             int64_t offset) {
+              if (explicitArgument && offset >= 0 && uint64_t(offset) < bits)
+                add(LI, {}, offset);
+            });
         } else if (auto CI = dyn_cast<CallInst>(I)) {
           auto called = CI->getCalledFunction();
-          if (called && CI->isArgOperand(&U) && mayTakePieces(*CI, *called))
+          if (called && CI->isArgOperand(&U) &&
+              (mayTakePieces(*CI, *called) ||
+               (explicitArgument && !called->isDeclaration() &&
+                CI->getArgOperandNo(&U) < called->arg_size())))
             add(called->getArg(CI->getArgOperandNo(&U)), at, down);
         }
       }
     }
+    return complete;
   }
 
   /// The numbers read out of the stack slot that `SI` stores to. A function
   /// that is not optimized keeps its arguments there.
-  void numbersReadBack(StoreInst *SI, ArrayRef<unsigned> path, int64_t down,
-                       uint64_t bits, SmallVectorImpl<Number> &numbers) const {
+  void numbersReadBack(
+      StoreInst *SI, ArrayRef<unsigned> path, int64_t down, uint64_t bits,
+      SmallVectorImpl<Number> &numbers,
+      function_ref<void(LoadInst *, int64_t)> reload) const {
     if (DL.isBigEndian())
       return;
     APInt off(DL.getIndexTypeSizeInBits(SI->getPointerOperandType()), 0);
@@ -6156,7 +6186,10 @@ class MixedCallSplitter {
       auto [cur, at] = todo.pop_back_val();
       for (auto U : cur->users()) {
         if (auto LI = dyn_cast<LoadInst>(U)) {
-          addNumbers(LI->getType(), (at - start) * 8 + down, bits, numbers);
+          auto offset = (at - start) * 8 + down;
+          addNumbers(LI->getType(), offset, bits, numbers);
+          if (LI->getType()->isIntOrIntVectorTy())
+            reload(LI, offset);
         } else if (isa<BitCastInst>(U) || isa<AddrSpaceCastInst>(U)) {
           todo.emplace_back(U, at);
         } else if (auto GEP = dyn_cast<GetElementPtrInst>(U)) {
@@ -6992,7 +7025,8 @@ public:
   bool argumentLanes(Argument &Arg, Type *&Lane) const {
     uint64_t bits = widthOf(Arg.getType());
     SmallVector<Number, 2> taken;
-    numbersTaken(&Arg, {}, bits, taken);
+    if (!numbersTaken(&Arg, {}, bits, taken, /*explicitArgument*/ true))
+      return false;
     Lane = nullptr;
     for (auto N : taken) {
       auto size = DL.getTypeSizeInBits(N.type).getFixedValue();
