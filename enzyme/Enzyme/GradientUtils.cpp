@@ -4871,28 +4871,32 @@ BasicBlock *GradientUtils::prepRematerializedLoopEntry(LoopContext &lc) {
             // TODO shadow memtransfer
           } else if (auto MS = dyn_cast<MemSetInst>(&I)) {
             if (!isConstantValue(MS->getArgOperand(0))) {
-              Value *args[4] = {
-                  lookupM(invertPointerM(MS->getArgOperand(0), NB), NB,
-                          available),
-                  lookupM(getNewFromOriginal(MS->getArgOperand(1)), NB,
-                          available),
-                  lookupM(getNewFromOriginal(MS->getArgOperand(2)), NB,
-                          available),
-                  lookupM(getNewFromOriginal(MS->getArgOperand(3)), NB,
-                          available)};
+              Value *shadow = lookupM(invertPointerM(MS->getArgOperand(0), NB),
+                                      NB, available);
+              Value *value = lookupM(getNewFromOriginal(MS->getArgOperand(1)),
+                                     NB, available);
+              Value *length = lookupM(getNewFromOriginal(MS->getArgOperand(2)),
+                                      NB, available);
+              Value *isVolatile = lookupM(
+                  getNewFromOriginal(MS->getArgOperand(3)), NB, available);
 
               ValueType BundleTypes[4] = {ValueType::Shadow, ValueType::Primal,
                                           ValueType::Primal, ValueType::Primal};
               auto Defs = getInvertedBundles(MS, BundleTypes, NB,
                                              /*lookup*/ true, available);
-              auto cal = NB.CreateCall(MS->getCalledFunction(), args, Defs);
-              llvm::SmallVector<unsigned int, 9> ToCopy2(MD_ToCopy);
-              ToCopy2.push_back(LLVMContext::MD_noalias);
-              ToCopy2.push_back(LLVMContext::MD_alias_scope);
-              cal->copyMetadata(*MS, ToCopy2);
-              cal->setAttributes(MS->getAttributes());
-              cal->setCallingConv(MS->getCallingConv());
-              cal->setDebugLoc(getNewFromOriginal(I.getDebugLoc()));
+              auto rule = [&](Value *dst) {
+                auto cal =
+                    NB.CreateCall(MS->getCalledFunction(),
+                                  {dst, value, length, isVolatile}, Defs);
+                llvm::SmallVector<unsigned int, 9> ToCopy2(MD_ToCopy);
+                ToCopy2.push_back(LLVMContext::MD_noalias);
+                ToCopy2.push_back(LLVMContext::MD_alias_scope);
+                cal->copyMetadata(*MS, ToCopy2);
+                cal->setAttributes(MS->getAttributes());
+                cal->setCallingConv(MS->getCallingConv());
+                cal->setDebugLoc(getNewFromOriginal(I.getDebugLoc()));
+              };
+              applyChainRule(NB, rule, shadow);
             }
           } else if (auto CI = dyn_cast<CallInst>(&I)) {
             StringRef funcName = getFuncNameFromCall(CI);
