@@ -1054,6 +1054,12 @@ llvm::Optional<BlasInfo> extractBLAS(llvm::StringRef in);
 llvm::AttributeList attributesAtOffset(const llvm::CallInst &call, unsigned arg,
                                        uint64_t offset);
 
+/// The attributes of the memcpy or memmove `call` for a call that copies only a
+/// part of its bytes, from and to addresses with these alignments.
+llvm::AttributeList attributesOfPart(const llvm::CallInst &call,
+                                     llvm::MaybeAlign dst,
+                                     llvm::MaybeAlign src);
+
 /// Restrict an `enzyme_truetype` annotation describing a memory region to the
 /// byte range [start, start + length), rebasing its offsets to that range.
 /// Returns nullptr if no type information covers the range.

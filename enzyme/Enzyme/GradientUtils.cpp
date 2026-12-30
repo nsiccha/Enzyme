@@ -12779,22 +12779,10 @@ void SubTransferHelper(GradientUtils *gutils, DerivativeMode mode,
           getIntrinsicDeclaration(gutils->newFunc->getParent(), intrinsic, tys);
       auto cal = BuilderZ.CreateCall(memtransIntr, args);
       // The caller says how the part that is copied here is aligned.
-      cal->setAttributes(MTI->getAttributes());
-      for (unsigned i : {0, 1})
-        for (auto kind : {Attribute::Alignment, Attribute::Dereferenceable,
-                          Attribute::DereferenceableOrNull})
-          cal->removeParamAttr(i, kind);
+      cal->setAttributes(
+          attributesOfPart(*MTI, MaybeAlign(dstalign), MaybeAlign(srcalign)));
       cal->setCallingConv(memtransIntr->getCallingConv());
       cal->setTailCallKind(MTI->getTailCallKind());
-
-      if (dstalign != 0) {
-        cal->addParamAttr(
-            0, Attribute::getWithAlignment(MTI->getContext(), Align(dstalign)));
-      }
-      if (srcalign != 0) {
-        cal->addParamAttr(
-            1, Attribute::getWithAlignment(MTI->getContext(), Align(srcalign)));
-      }
     }
   }
 }

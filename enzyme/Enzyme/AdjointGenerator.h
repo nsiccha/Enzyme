@@ -5834,7 +5834,9 @@ public:
             call =
                 BuilderZ.CreateMemCpy(ddst, dalign, dsrc, salign, copyLength);
           }
-          call->setAttributes(MTI.getAttributes());
+          call->setAttributes(
+              attributesOfPart(MTI, dstAlign ? dalign : MaybeAlign(),
+                               srcAlign ? salign : MaybeAlign()));
 
           if (zeroLength)
             BuilderZ.CreateMemSet(

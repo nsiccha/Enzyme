@@ -9307,6 +9307,22 @@ llvm::AttributeList attributesAtOffset(const llvm::CallInst &call, unsigned arg,
       Attribute::getWithAlignment(C, commonAlignment(*align, offset)));
 }
 
+llvm::AttributeList attributesOfPart(const llvm::CallInst &call,
+                                     llvm::MaybeAlign dst,
+                                     llvm::MaybeAlign src) {
+  auto attrs = call.getAttributes();
+  auto &C = call.getContext();
+  for (unsigned arg : {0, 1}) {
+    for (auto kind : {Attribute::Alignment, Attribute::Dereferenceable,
+                      Attribute::DereferenceableOrNull})
+      attrs = attrs.removeParamAttribute(C, arg, kind);
+    if (auto align = arg == 0 ? dst : src)
+      attrs = attrs.addAttributeAtIndex(C, AttributeList::FirstArgIndex + arg,
+                                        Attribute::getWithAlignment(C, *align));
+  }
+  return attrs;
+}
+
 llvm::MDNode *sliceTrueType(const llvm::MDNode *md, size_t start,
                             size_t length) {
   // Each (type, offset) entry describes the bytes from its offset up to the
