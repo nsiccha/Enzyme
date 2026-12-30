@@ -1624,22 +1624,56 @@ void DiffeGradientUtils::addToInvertedPtrDiffe(
         nextStart = i;
         break;
       }
-      dt = tmp;
-      if (Type *flt = next.isFloat())
-        i += DL.getTypeSizeInBits(flt) / 8;
-      else if (next == BaseType::Pointer)
+      if (Type *flt = next.isFloat()) {
+        size_t bytes = DL.getTypeSizeInBits(flt) / 8;
+        // Bytes of unknown type before a number are taken for numbers like it.
+        // Those that are no whole number are a part of their own. Otherwise
+        // the number would be added at another place than its own.
+        if (!dt.isKnown() && (i - start) % bytes != 0) {
+          nextStart = start + (i - start) % bytes;
+          break;
+        }
+        i += bytes;
+      } else if (next == BaseType::Pointer)
         i += DL.getPointerSizeInBits() / 8;
       else
         ++i;
+      dt = tmp;
     }
-    if (!dt.isKnown()) {
+    Type *isfloat = dt.isFloat();
+    // The same for those behind the last whole number. A struct may have
+    // padding there.
+    if (isfloat && origVal && origVal->getType()->isIntOrIntVectorTy()) {
+      unsigned bytes = DL.getTypeSizeInBits(isfloat) / 8;
+      if (nextStart - start > bytes)
+        nextStart -= (nextStart - start) % bytes;
+    }
+    if (!dt.isKnown() && nextStart - start != size) {
+      if (premask) {
+        std::string s;
+        llvm::raw_string_ostream ss(s);
+        ss << "Cannot deduce type of a part of " << *orig;
+        EmitNoTypeError(ss.str(), *orig, orig->getDebugLoc(), this, Builder2);
+        break;
+      }
+      // One byte cannot hold a number.
+      if (nextStart - start > 1) {
+        isfloat = (nextStart - start) % 4 == 0
+                      ? Type::getFloatTy(orig->getContext())
+                      : Type::getHalfTy(orig->getContext());
+        EmitWarningAlways("CannotDeduceType", *orig,
+                          "Cannot deduce type of the bytes from ", start,
+                          " to ", nextStart - 1, " of ", *orig, ", assumed ",
+                          *isfloat);
+      }
+    } else if (!dt.isKnown()) {
       TR.dump();
       llvm::errs() << " vd:" << vd.str() << " start:" << start
                    << " size: " << size << " dt:" << dt.str() << "\n";
+      assert(dt.isKnown());
     }
-    assert(dt.isKnown());
 
-    if (Type *isfloat = dt.isFloat()) {
+    if (isfloat) {
 
       if (origVal) {
         if (start == 0 && nextStart == LoadSize) {

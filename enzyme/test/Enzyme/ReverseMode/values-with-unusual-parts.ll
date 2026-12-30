@@ -3,7 +3,8 @@
 ; Values whose numbers have several types, or do not lie where the type of the
 ; value has them. Each derivative is printed for one direction and then for two.
 ; The derivative was wrong without an error, or the process ended with a failed
-; assertion. In @floats_in_doubles all adjoints are kept in doubles.
+; assertion. In @floats_in_doubles all adjoints are kept in doubles. The shadows
+; of the packed structs start at 1, to which the derivative is added.
 
 ; CHECK: floats_in_doubles: 8 12 | 8 12 | 8 12
 ; CHECK-NEXT: array_in_struct: 3 5 7 | 3 5 7 | 3 5 7
@@ -14,6 +15,8 @@
 ; CHECK-NEXT: moved_double: 8 | 8 | 8
 ; CHECK-NEXT: part_and_float: 8 0 0 | 8 0 0 | 8 0 0
 ; CHECK-NEXT: part_and_double: 8 0 | 8 0 | 8 0
+; CHECK-NEXT: packed_in_integer: 9 | 9 | 9
+; CHECK-NEXT: packed_struct: 4 6 | 4 6 | 4 6
 
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
@@ -472,6 +475,91 @@ define void @part_and_double.test() {
   ret void
 }
 
+@packed_in_integer.name = private constant [19 x i8] c"packed_in_integer:\00"
+@packed_in_integer.x = global <{ i32, double }> <{ i32 1, double 2.0 }>, align 16
+@packed_in_integer.a = global <{ i32, double }> <{ i32 0, double 1.0 }>, align 16
+@packed_in_integer.b = global <{ i32, double }> <{ i32 0, double 1.0 }>, align 16
+@packed_in_integer.c = global <{ i32, double }> <{ i32 0, double 1.0 }>, align 16
+
+define double @packed_in_integer(ptr noalias %x) {
+  %m = alloca [16 x i8], align 16
+  %n = alloca [16 x i8], align 16
+  %v = load i96, ptr %x, align 1
+  store i96 %v, ptr %m, align 16
+  store i96 %v, ptr %n, align 16
+  %p = getelementptr i8, ptr %m, i64 4
+  %q = getelementptr i8, ptr %n, i64 4
+  %a = load double, ptr %p, align 1
+  %b = load double, ptr %q, align 1
+  %c = fmul double %a, 3.0
+  %d = fmul double %b, 5.0
+  %r = fadd double %c, %d
+  ret double %r
+}
+
+define void @packed_in_integer.show(ptr %d) {
+  %p0 = getelementptr i8, ptr %d, i64 4
+  %n0 = load double, ptr %p0, align 1
+  call i32 (ptr, ...) @printf(ptr @number, double %n0)
+  ret void
+}
+
+define void @packed_in_integer.test() {
+  call void (...) @__enzyme_autodiff(ptr @packed_in_integer, metadata !"enzyme_dup", ptr @packed_in_integer.x, ptr @packed_in_integer.a)
+  call void (...) @__enzyme_autodiff(ptr @packed_in_integer, metadata !"enzyme_width", i64 2, metadata !"enzyme_dup", ptr @packed_in_integer.x, ptr @packed_in_integer.b, ptr @packed_in_integer.c)
+  call i32 (ptr, ...) @printf(ptr @packed_in_integer.name)
+  call void @packed_in_integer.show(ptr @packed_in_integer.a)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @packed_in_integer.show(ptr @packed_in_integer.b)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @packed_in_integer.show(ptr @packed_in_integer.c)
+  call i32 (ptr, ...) @printf(ptr @line)
+  ret void
+}
+
+@packed_struct.name = private constant [15 x i8] c"packed_struct:\00"
+@packed_struct.x = global <{ i16, float, half }> <{ i16 1, float 2.0, half 2.0 }>, align 16
+@packed_struct.a = global <{ i16, float, half }> <{ i16 0, float 1.0, half 1.0 }>, align 16
+@packed_struct.b = global <{ i16, float, half }> <{ i16 0, float 1.0, half 1.0 }>, align 16
+@packed_struct.c = global <{ i16, float, half }> <{ i16 0, float 1.0, half 1.0 }>, align 16
+
+define double @packed_struct(ptr noalias %x) {
+  %v = load <{ i16, float, half }>, ptr %x, align 1
+  %a = extractvalue <{ i16, float, half }> %v, 1
+  %b = extractvalue <{ i16, float, half }> %v, 2
+  %c = fpext float %a to double
+  %d = fpext half %b to double
+  %e = fmul double %c, 3.0
+  %f = fmul double %d, 5.0
+  %r = fadd double %e, %f
+  ret double %r
+}
+
+define void @packed_struct.show(ptr %d) {
+  %p0 = getelementptr i8, ptr %d, i64 2
+  %n0 = load float, ptr %p0, align 1
+  %d0 = fpext float %n0 to double
+  call i32 (ptr, ...) @printf(ptr @number, double %d0)
+  %p1 = getelementptr i8, ptr %d, i64 6
+  %n1 = load half, ptr %p1, align 1
+  %d1 = fpext half %n1 to double
+  call i32 (ptr, ...) @printf(ptr @number, double %d1)
+  ret void
+}
+
+define void @packed_struct.test() {
+  call void (...) @__enzyme_autodiff(ptr @packed_struct, metadata !"enzyme_dup", ptr @packed_struct.x, ptr @packed_struct.a)
+  call void (...) @__enzyme_autodiff(ptr @packed_struct, metadata !"enzyme_width", i64 2, metadata !"enzyme_dup", ptr @packed_struct.x, ptr @packed_struct.b, ptr @packed_struct.c)
+  call i32 (ptr, ...) @printf(ptr @packed_struct.name)
+  call void @packed_struct.show(ptr @packed_struct.a)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @packed_struct.show(ptr @packed_struct.b)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @packed_struct.show(ptr @packed_struct.c)
+  call i32 (ptr, ...) @printf(ptr @line)
+  ret void
+}
+
 define i32 @main() {
   call void @floats_in_doubles.test()
   call void @array_in_struct.test()
@@ -482,6 +570,8 @@ define i32 @main() {
   call void @moved_double.test()
   call void @part_and_float.test()
   call void @part_and_double.test()
+  call void @packed_in_integer.test()
+  call void @packed_struct.test()
   ret i32 0
 }
 
