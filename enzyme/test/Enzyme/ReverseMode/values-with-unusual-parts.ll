@@ -5,6 +5,9 @@
 ; The derivative was wrong without an error, or the process ended with a failed
 ; assertion. In @floats_in_doubles all adjoints are kept in doubles. The shadows
 ; of the packed structs start at 1, to which the derivative is added.
+; @halves_of_a_double moves the halves apart. The lower one of the derivative
+; 1 + 2^-21 has the bits of the float -0.0, which 0.0 + -0.0 would lose. The
+; shadow starts at -1 to show it.
 
 ; CHECK: floats_in_doubles: 8 12 | 8 12 | 8 12
 ; CHECK-NEXT: array_in_struct: 3 5 7 | 3 5 7 | 3 5 7
@@ -17,6 +20,7 @@
 ; CHECK-NEXT: part_and_double: 8 0 | 8 0 | 8 0
 ; CHECK-NEXT: packed_in_integer: 9 | 9 | 9
 ; CHECK-NEXT: packed_struct: 4 6 | 4 6 | 4 6
+; CHECK-NEXT: halves_of_a_double: 8 7 4.76837e-07 | 8 7 4.76837e-07 | 8 7 4.76837e-07
 
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
@@ -560,6 +564,64 @@ define void @packed_struct.test() {
   ret void
 }
 
+@halves_of_a_double.name = private constant [20 x i8] c"halves_of_a_double:\00"
+@halves_of_a_double.x = global { float, half, half, double } { float 2.0, half 2.0, half 2.0, double 2.0 }, align 16
+@halves_of_a_double.a = global { float, half, half, double } { float 0.0, half 0.0, half 0.0, double -1.0 }, align 16
+@halves_of_a_double.b = global { float, half, half, double } { float 0.0, half 0.0, half 0.0, double -1.0 }, align 16
+@halves_of_a_double.c = global { float, half, half, double } { float 0.0, half 0.0, half 0.0, double -1.0 }, align 16
+
+define double @halves_of_a_double(ptr noalias %x) {
+  %v = load <8 x i16>, ptr %x, align 16, !enzyme_type !4
+  %s = shufflevector <8 x i16> %v, <8 x i16> poison, <8 x i32> <i32 4, i32 5, i32 0, i32 1, i32 2, i32 3, i32 6, i32 7>
+  %i = shufflevector <8 x i16> %s, <8 x i16> poison, <2 x i32> <i32 2, i32 3>
+  %j = shufflevector <8 x i16> %s, <8 x i16> poison, <2 x i32> <i32 2, i32 3>
+  %k = extractelement <8 x i16> %s, i64 4
+  %l = shufflevector <8 x i16> %s, <8 x i16> poison, <4 x i32> <i32 0, i32 1, i32 6, i32 7>
+  %a = bitcast <2 x i16> %i to float
+  %b = bitcast <2 x i16> %j to float
+  %c = bitcast i16 %k to half
+  %d = bitcast <4 x i16> %l to double
+  %ad = fpext float %a to double
+  %bd = fpext float %b to double
+  %cd = fpext half %c to double
+  %ap = fmul double %ad, 3.0
+  %bp = fmul double %bd, 5.0
+  %cp = fmul double %cd, 7.0
+  %dp = fmul double %d, 0x3FF0000080000000
+  %e = fadd double %ap, %bp
+  %f = fadd double %e, %cp
+  %r = fadd double %f, %dp
+  ret double %r
+}
+
+define void @halves_of_a_double.show(ptr %d) {
+  %p0 = getelementptr i8, ptr %d, i64 0
+  %n0 = load float, ptr %p0, align 1
+  %d0 = fpext float %n0 to double
+  call i32 (ptr, ...) @printf(ptr @number, double %d0)
+  %p1 = getelementptr i8, ptr %d, i64 4
+  %n1 = load half, ptr %p1, align 1
+  %d1 = fpext half %n1 to double
+  call i32 (ptr, ...) @printf(ptr @number, double %d1)
+  %p2 = getelementptr i8, ptr %d, i64 8
+  %n2 = load double, ptr %p2, align 1
+  call i32 (ptr, ...) @printf(ptr @number, double %n2)
+  ret void
+}
+
+define void @halves_of_a_double.test() {
+  call void (...) @__enzyme_autodiff(ptr @halves_of_a_double, metadata !"enzyme_dup", ptr @halves_of_a_double.x, ptr @halves_of_a_double.a)
+  call void (...) @__enzyme_autodiff(ptr @halves_of_a_double, metadata !"enzyme_width", i64 2, metadata !"enzyme_dup", ptr @halves_of_a_double.x, ptr @halves_of_a_double.b, ptr @halves_of_a_double.c)
+  call i32 (ptr, ...) @printf(ptr @halves_of_a_double.name)
+  call void @halves_of_a_double.show(ptr @halves_of_a_double.a)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @halves_of_a_double.show(ptr @halves_of_a_double.b)
+  call i32 (ptr, ...) @printf(ptr @bar)
+  call void @halves_of_a_double.show(ptr @halves_of_a_double.c)
+  call i32 (ptr, ...) @printf(ptr @line)
+  ret void
+}
+
 define i32 @main() {
   call void @floats_in_doubles.test()
   call void @array_in_struct.test()
@@ -572,6 +634,7 @@ define i32 @main() {
   call void @part_and_double.test()
   call void @packed_in_integer.test()
   call void @packed_struct.test()
+  call void @halves_of_a_double.test()
   ret i32 0
 }
 
@@ -579,3 +642,5 @@ define i32 @main() {
 !1 = !{!"Float@float"}
 !2 = !{!"Float@double"}
 !3 = !{!"Unknown", i32 0, !2, i32 8, !2}
+!4 = !{!"Unknown", i32 0, !1, i32 4, !5, i32 6, !5, i32 8, !2}
+!5 = !{!"Float@half"}
