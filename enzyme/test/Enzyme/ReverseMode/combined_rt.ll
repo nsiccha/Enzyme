@@ -788,7 +788,10 @@ attributes #21 = { willreturn }
 
 ; CHECK:invertbb13:                                       ; preds = %invertbb60
 ; CHECK-NEXT:  %"i58'ipc_unwrap" = bitcast [2 x [1 x double]]* %"arg'" to i8*
-; CHECK-NEXT:  call void @llvm.memset.p0i8.i64(i8* align 8 %"i58'ipc_unwrap", i8 0, i64 16, i1 false)
+; CHECK-NEXT:  %i58_unwrap = bitcast [2 x [1 x double]]* %arg to i8*
+; CHECK-NEXT:  [[inactive:%.*]] = icmp eq i8* %"i58'ipc_unwrap", %i58_unwrap
+; CHECK-NEXT:  [[bytes:%.*]] = select i1 [[inactive]], i64 0, i64 16
+; CHECK-NEXT:  call void @llvm.memset.p0i8.i64(i8* align 8 %"i58'ipc_unwrap", i8 0, i64 [[bytes]], i1 false)
 ; CHECK-NEXT:  [[val_i56:%.*]] = load double, double* %"i56'de", align 8
 ; CHECK-NEXT:  store double 0.000000e+00, double* %"i56'de", align 8
 ; CHECK-NEXT:  [[val_arg1:%.*]] = load double, double* %"arg1'de", align 8
