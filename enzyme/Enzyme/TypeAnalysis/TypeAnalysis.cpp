@@ -9129,6 +9129,20 @@ void TypeAnalyzer::refineAggregateIntegerFields(Value *Agg, TypeTree &dt) {
   }
 }
 
+/// Whether no path through BB returns from its function, so that the type
+/// analysis of that function skips BB. BB may belong to a callee, whose
+/// arguments mustRemainInteger follows.
+bool TypeAnalyzer::cannotReturn(BasicBlock *BB) {
+  Function *F = BB->getParent();
+  if (F == fntypeinfo.Function)
+    return notForAnalysis.count(BB);
+  auto found = calleeNotForAnalysis.find(F);
+  if (found == calleeNotForAnalysis.end())
+    found =
+        calleeNotForAnalysis.emplace(F, getGuaranteedUnreachable(F)).first;
+  return found->second.count(BB);
+}
+
 /// Helper function that calculates whether a given value must only be
 /// an integer and cannot be cast/stored to be used as a ptr/integer.
 /// With offsetsIntoObjects, which the checks of a value that crosses a call
@@ -9146,6 +9160,12 @@ bool TypeAnalyzer::mustRemainInteger(Value *val, bool *returned,
   }
   seen[val] = std::make_pair(true, false);
   for (auto u : val->users()) {
+    // Match the type-analysis worklist. Passing an integer to an error
+    // handler on a path that cannot return does not make it escape on
+    // any path we analyze.
+    if (auto *I = dyn_cast<Instruction>(u))
+      if (cannotReturn(I->getParent()))
+        continue;
     if (auto SI = dyn_cast<StoreInst>(u)) {
       if (parseTBAA(*SI, DL, MST).Inner0().isIntegral())
         continue;

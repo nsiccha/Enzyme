@@ -368,6 +368,12 @@ private:
   std::map<llvm::Value *, std::pair<bool, bool>> mriseenOffsets;
   bool mustRemainInteger(llvm::Value *val, bool *returned = nullptr,
                          bool offsetsIntoObjects = false);
+
+  /// For each callee whose arguments mustRemainInteger followed, the blocks
+  /// that the callee's own type analysis skips (its notForAnalysis)
+  std::map<llvm::Function *, llvm::SmallPtrSet<llvm::BasicBlock *, 4>>
+      calleeNotForAnalysis;
+  bool cannotReturn(llvm::BasicBlock *BB);
   void refineAggregateIntegerFields(llvm::Value *Agg, TypeTree &dt);
 
 public:
