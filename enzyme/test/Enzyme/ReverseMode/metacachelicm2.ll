@@ -77,6 +77,7 @@ attributes #2 = { "correctly-rounded-divide-sqrt-fp-math"="false" "disable-tail-
 ; CHECK-NEXT:   br label %invertfor.cond.cleanup4
 
 ; CHECK: for.body5.preheader:
+; CHECK-NEXT:   %ld_buffer.0 = phi i8* [ null, %entry ], [ %[[V16:.+]], %for.cond.cleanup4 ]
 ; CHECK-NEXT:   %ld_capacity.0 = phi i64 [ 0, %entry ], [ %[[V10:.+]], %for.cond.cleanup4 ]
 ; CHECK-NEXT:   %ld_used.0 = phi i64 [ 0, %entry ], [ %[[V3:.+]], %for.cond.cleanup4 ]
 ; CHECK-NEXT:   %iv = phi i64 [ %iv.next, %for.cond.cleanup4 ], [ 0, %entry ]
@@ -85,7 +86,6 @@ attributes #2 = { "correctly-rounded-divide-sqrt-fp-math"="false" "disable-tail-
 ; CHECK-NEXT:   %len = load i64, i64* %arrayidx, align 8{{.*}}
 ; CHECK-NEXT:   %[[V0:.+]] = add i64 %iv, 1
 ; CHECK-NEXT:   %[[V1:.+]] = getelementptr inbounds double*, double** %ld_malloccache, i64 %[[V0]]
-; CHECK-NEXT:   %[[V2:.+]] = load double*, double** %ld_malloccache, align 8
 ; CHECK-NEXT:   %[[V3]] = add nuw i64 %ld_used.0, %len
 ; CHECK-NEXT:   %[[V4:.+]] = shl i64 %ld_capacity.0, 1
 ; CHECK-NEXT:   %[[V5:.+]] = icmp ule i64 %ld_capacity.0, 1152921504606846975
@@ -94,7 +94,6 @@ attributes #2 = { "correctly-rounded-divide-sqrt-fp-math"="false" "disable-tail-
 ; CHECK-NEXT:   %[[V8:.+]] = select i1 %[[V7]], i64 %[[V3]], i64 %[[V6]]
 ; CHECK-NEXT:   %[[V9:.+]] = icmp ugt i64 %[[V3]], %ld_capacity.0
 ; CHECK-NEXT:   %[[V10]] = select i1 %[[V9]], i64 %[[V8]], i64 %ld_capacity.0
-; CHECK-NEXT:   %[[V11:.+]] = bitcast double* %[[V2]] to i8*
 ; CHECK-NEXT:   %[[oldlarge:.+]] = icmp ugt i64 %ld_capacity.0, 1152921504606846975
 ; CHECK-NEXT:   br i1 %[[oldlarge]], label %failed.i, label %compare.i
 ; CHECK: compare.i:
@@ -115,8 +114,8 @@ attributes #2 = { "correctly-rounded-divide-sqrt-fp-math"="false" "disable-tail-
 ; CHECK-NEXT:   br i1 %[[null]], label %failed.i, label %allocated.i
 
 ; CHECK: allocated.i:
-; CHECK-NEXT:   call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 1 %[[V15]], i8* align 1 %[[V11]], i64 %[[V12]], i1 false)
-; CHECK-NEXT:   call void @free(i8* %[[V11]])
+; CHECK-NEXT:   call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 1 %[[V15]], i8* align 1 %ld_buffer.0, i64 %[[V12]], i1 false)
+; CHECK-NEXT:   call void @free(i8* %ld_buffer.0)
 ; CHECK-NEXT:   br label %__enzyme_grow_ragged_cache_double.exit
 
 ; CHECK: failed.i:
@@ -124,7 +123,7 @@ attributes #2 = { "correctly-rounded-divide-sqrt-fp-math"="false" "disable-tail-
 ; CHECK-NEXT:   unreachable
 
 ; CHECK: __enzyme_grow_ragged_cache_double.exit:
-; CHECK-NEXT:   %[[V16:.+]] = phi i8* [ %[[V11]], %compare.i ], [ %[[V15]], %allocated.i ]
+; CHECK-NEXT:   %[[V16]] = phi i8* [ %ld_buffer.0, %compare.i ], [ %[[V15]], %allocated.i ]
 ; CHECK-NEXT:   %[[V17:.+]] = bitcast i8* %[[V16]] to double*
 ; CHECK-NEXT:   store double* %[[V17]], double** %ld_malloccache, align 8
 ; CHECK-NEXT:   %[[V18:.+]] = inttoptr i64 %ld_used.0 to double*
@@ -155,9 +154,7 @@ attributes #2 = { "correctly-rounded-divide-sqrt-fp-math"="false" "disable-tail-
 ; CHECK-NEXT:   br i1 %exitcond, label %for.cond.cleanup4, label %for.body5
 
 ; CHECK: invertentry:
-; CHECK-NEXT:   %[[V28:.+]] = load double*, double** %ld_malloccache, align 8
-; CHECK-NEXT:   %[[V29:.+]] = bitcast double* %[[V28]] to i8*
-; CHECK-NEXT:   tail call void @free(i8* %[[V29]])
+; CHECK-NEXT:   tail call void @free(i8* %[[V16]])
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %malloccall)
 ; CHECK-NEXT:   ret void
 

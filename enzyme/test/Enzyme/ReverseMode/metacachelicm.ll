@@ -78,8 +78,9 @@ attributes #2 = { nounwind }
 ; CHECK-NEXT:   br label %invertfor.cond.cleanup4
 
 ; CHECK: for.body5.preheader:
-; CHECK-NEXT:   %i0_used.0 = phi i64 [ 0, %entry ], [ %[[V4:.+]], %for.cond.cleanup4 ]
 ; CHECK-NEXT:   %i0_capacity.0 = phi i64 [ 0, %entry ], [ %[[V11:.+]], %for.cond.cleanup4 ]
+; CHECK-NEXT:   %i0_used.0 = phi i64 [ 0, %entry ], [ %[[V4:.+]], %for.cond.cleanup4 ]
+; CHECK-NEXT:   %i0_buffer.0 = phi i8* [ null, %entry ], [ %[[V17:.+]], %for.cond.cleanup4 ]
 ; CHECK-NEXT:   %iv = phi i64 [ %iv.next, %for.cond.cleanup4 ], [ 0, %entry ]
 ; CHECK-NEXT:   %iv.next = add nuw nsw i64 %iv, 1
 ; CHECK-NEXT:   %call = tail call i64 @getSize()
@@ -87,7 +88,6 @@ attributes #2 = { nounwind }
 ; CHECK-NEXT:   store i64 %call, i64* %[[V0]], align 8
 ; CHECK-NEXT:   %[[V1:.+]] = add i64 %iv, 1
 ; CHECK-NEXT:   %[[V2:.+]] = getelementptr inbounds double*, double** %i0_malloccache, i64 %[[V1]]
-; CHECK-NEXT:   %[[V3:.+]] = load double*, double** %i0_malloccache, align 8
 ; CHECK-NEXT:   %[[V4]] = add nuw i64 %i0_used.0, %call
 ; CHECK-NEXT:   %[[V5:.+]] = shl i64 %i0_capacity.0, 1
 ; CHECK-NEXT:   %[[V6:.+]] = icmp ule i64 %i0_capacity.0, 1152921504606846975
@@ -96,7 +96,6 @@ attributes #2 = { nounwind }
 ; CHECK-NEXT:   %[[V9:.+]] = select i1 %[[V8]], i64 %[[V4]], i64 %[[V7]]
 ; CHECK-NEXT:   %[[V10:.+]] = icmp ugt i64 %[[V4]], %i0_capacity.0
 ; CHECK-NEXT:   %[[V11]] = select i1 %[[V10]], i64 %[[V9]], i64 %i0_capacity.0
-; CHECK-NEXT:   %[[V12:.+]] = bitcast double* %[[V3]] to i8*
 ; CHECK-NEXT:   %[[oldlarge:.+]] = icmp ugt i64 %i0_capacity.0, 1152921504606846975
 ; CHECK-NEXT:   br i1 %[[oldlarge]], label %failed.i, label %compare.i
 ; CHECK: compare.i:
@@ -117,8 +116,8 @@ attributes #2 = { nounwind }
 ; CHECK-NEXT:   br i1 %[[null]], label %failed.i, label %allocated.i
 
 ; CHECK: allocated.i:
-; CHECK-NEXT:   call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 1 %[[V16]], i8* align 1 %[[V12]], i64 %[[V13]], i1 false)
-; CHECK-NEXT:   call void @free(i8* %[[V12]])
+; CHECK-NEXT:   call void @llvm.memcpy.p0i8.p0i8.i64(i8* align 1 %[[V16]], i8* align 1 %i0_buffer.0, i64 %[[V13]], i1 false)
+; CHECK-NEXT:   call void @free(i8* %i0_buffer.0)
 ; CHECK-NEXT:   br label %__enzyme_grow_ragged_cache_double.exit
 
 ; CHECK: failed.i:
@@ -126,7 +125,7 @@ attributes #2 = { nounwind }
 ; CHECK-NEXT:   unreachable
 
 ; CHECK: __enzyme_grow_ragged_cache_double.exit:
-; CHECK-NEXT:   %[[V17:.+]] = phi i8* [ %[[V12]], %compare.i ], [ %[[V16]], %allocated.i ]
+; CHECK-NEXT:   %[[V17]] = phi i8* [ %i0_buffer.0, %compare.i ], [ %[[V16]], %allocated.i ]
 ; CHECK-NEXT:   %[[V18:.+]] = bitcast i8* %[[V17]] to double*
 ; CHECK-NEXT:   store double* %[[V18]], double** %i0_malloccache, align 8
 ; CHECK-NEXT:   %[[V19:.+]] = inttoptr i64 %i0_used.0 to double*
@@ -158,9 +157,7 @@ attributes #2 = { nounwind }
 
 ; CHECK: invertentry:
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %malloccall)
-; CHECK-NEXT:   %[[V29:.+]] = load double*, double** %i0_malloccache, align 8
-; CHECK-NEXT:   %[[V30:.+]] = bitcast double* %[[V29]] to i8*
-; CHECK-NEXT:   tail call void @free(i8* %[[V30]])
+; CHECK-NEXT:   tail call void @free(i8* %[[V17]])
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %malloccall10)
 ; CHECK-NEXT:   ret void
 

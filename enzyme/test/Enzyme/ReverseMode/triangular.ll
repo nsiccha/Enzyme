@@ -69,10 +69,10 @@ attributes #1 = { noinline nounwind uwtable }
 ; CHECK: for.cond3.preheader:
 ; CHECK-NEXT:   %call_groupused.0 = phi i64 [ 0, %entry ], [ %[[V4:.+]], %for.cond.cleanup6 ]
 ; CHECK-NEXT:   %call_groupcapacity.0 = phi i64 [ 0, %entry ], [ %[[V11:.+]], %for.cond.cleanup6 ]
+; CHECK-NEXT:   %call_groupbuffer.0 = phi i8* [ null, %entry ], [ %[[V17:.+]], %for.cond.cleanup6 ]
 ; CHECK-NEXT:   %iv = phi i64 [ %iv.next, %for.cond.cleanup6 ], [ 0, %entry ]
 ; CHECK-NEXT:   %iv.next = add{{( nsw)?}} i64 %iv, 1
 ; CHECK-NEXT:   %[[V2:.+]] = getelementptr inbounds double*, double** %call_groupmalloccache, i64 %iv.next
-; CHECK-NEXT:   %[[V3:.+]] = load double*, double** %call_groupmalloccache, align 8
 ; CHECK-NEXT:   %[[V4]] = add nuw i64 %call_groupused.0, %iv.next
 ; CHECK-NEXT:   %[[V5:.+]] = shl i64 %call_groupcapacity.0, 1
 ; CHECK-NEXT:   %[[V6:.+]] = icmp ule i64 %call_groupcapacity.0, 1152921504606846975
@@ -81,7 +81,6 @@ attributes #1 = { noinline nounwind uwtable }
 ; CHECK-NEXT:   %[[V9:.+]] = select i1 %[[V8]], i64 %[[V4]], i64 %[[V7]]
 ; CHECK-NEXT:   %[[V10:.+]] = icmp ugt i64 %[[V4]], %call_groupcapacity.0
 ; CHECK-NEXT:   %[[V11]] = select i1 %[[V10]], i64 %[[V9]], i64 %call_groupcapacity.0
-; CHECK-NEXT:   %[[V12:.+]] = bitcast double* %[[V3]] to i8*
 ; CHECK-NEXT:   %[[oldlarge:.+]] = icmp ugt i64 %call_groupcapacity.0, 1152921504606846975
 ; CHECK-NEXT:   br i1 %[[oldlarge]], label %failed.i, label %compare.i
 ; CHECK: compare.i:
@@ -102,8 +101,8 @@ attributes #1 = { noinline nounwind uwtable }
 ; CHECK-NEXT:   br i1 %[[null]], label %failed.i, label %allocated.i
 
 ; CHECK: allocated.i:
-; CHECK-NEXT:   call void @llvm.memcpy.p0i8.p0i8.i64(i8* nonnull align 1 %[[V16]], i8* align 1 %[[V12]], i64 %[[V13]], i1 false)
-; CHECK-NEXT:   call void @free(i8* %[[V12]])
+; CHECK-NEXT:   call void @llvm.memcpy.p0i8.p0i8.i64(i8* nonnull align 1 %[[V16]], i8* align 1 %call_groupbuffer.0, i64 %[[V13]], i1 false)
+; CHECK-NEXT:   call void @free(i8* %call_groupbuffer.0)
 ; CHECK-NEXT:   br label %__enzyme_grow_ragged_cache_double.exit
 
 ; CHECK: failed.i:
@@ -111,7 +110,7 @@ attributes #1 = { noinline nounwind uwtable }
 ; CHECK-NEXT:   unreachable
 
 ; CHECK: __enzyme_grow_ragged_cache_double.exit:
-; CHECK-NEXT:   %[[V17:.+]] = phi i8* [ %[[V12]], %compare.i ], [ %[[V16]], %allocated.i ]
+; CHECK-NEXT:   %[[V17]] = phi i8* [ %call_groupbuffer.0, %compare.i ], [ %[[V16]], %allocated.i ]
 ; CHECK-NEXT:   %[[V18:.+]] = bitcast i8* %[[V17]] to double*
 ; CHECK-NEXT:   store double* %[[V18]], double** %call_groupmalloccache, align 8
 ; CHECK-NEXT:   %[[V19:.+]] = inttoptr i64 %call_groupused.0 to double*
@@ -133,9 +132,7 @@ attributes #1 = { noinline nounwind uwtable }
 ; CHECK-NEXT:   br i1 %cmp1, label %invertfor.cond.cleanup6, label %for.cond3.preheader
 
 ; CHECK: invertentry:
-; CHECK-NEXT:   %[[V25:.+]] = load double*, double** %call_groupmalloccache, align 8
-; CHECK-NEXT:   %[[V26:.+]] = bitcast double* %[[V25]] to i8*
-; CHECK-NEXT:   tail call void @free(i8* %[[V26]])
+; CHECK-NEXT:   tail call void @free(i8* %[[V17]])
 ; CHECK-NEXT:   tail call void @free(i8* nonnull %malloccall)
 ; CHECK-NEXT:   ret void
 
