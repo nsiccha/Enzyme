@@ -22,7 +22,9 @@ declare float @__enzyme_autodiff(float (float, float)*, ...)
 ; CHECK: define internal { float, float } @diffetester(float %x, float %y, float %differeturn)
 ; CHECK-NEXT: entry:
 ; CHECK-NEXT:   %[[V0:.+]] = {{(fneg fast float|fsub fast float \-0\.000000e\+00,)}} %differeturn
-; CHECK-NEXT:   %[[V1:.+]] = fdiv fast float %x, %y
+; CHECK-NEXT:   %[[R:.+]] = call fast float @remainderf(float %x, float %y)
+; CHECK-NEXT:   %[[D:.+]] = fsub fast float %x, %[[R]]
+; CHECK-NEXT:   %[[V1:.+]] = fdiv fast float %[[D]], %y
 ; CHECK-NEXT:   %[[V2:.+]] = call fast float @llvm.round.f32(float %[[V1]])
 ; CHECK-NEXT:   %[[V3:.+]] = fmul fast float %[[V0]], %[[V2]]
 ; CHECK-NEXT:   %[[V4:.+]] = insertvalue { float, float } undef, float %differeturn, 0

@@ -2,7 +2,8 @@
 
 ; LLVM flang calls its runtime for MOD and MODULO of reals,
 ; _FortranAModReal8(a, p, sourceFile, sourceLine). d/da = 1,
-; d/dp = -trunc(a/p) for MOD and -floor(a/p) for MODULO.
+; d/dp = -trunc(a/p) for MOD and -floor(a/p) for MODULO, both computed from the
+; result r as -round((a - r)/p), because a/p can round up to a whole number.
 
 @file = private constant [6 x i8] c"m.f90\00"
 
@@ -31,8 +32,10 @@ declare { double, double } @__enzyme_autodiff(...)
 
 ; CHECK: define internal { double, double } @diffemod(double %a, double %p, double %differeturn)
 ; CHECK-NEXT: entry:
-; CHECK-NEXT:   %[[q:.+]] = fdiv fast double %a, %p
-; CHECK-NEXT:   %[[t:.+]] = call fast double @llvm.trunc.f64(double %[[q]])
+; CHECK-NEXT:   %[[r:.+]] = call fast double @_FortranAModReal8(double %a, double %p, ptr {{(nonnull )?}}@file, i32 3)
+; CHECK-NEXT:   %[[s:.+]] = fsub fast double %a, %[[r]]
+; CHECK-NEXT:   %[[q:.+]] = fdiv fast double %[[s]], %p
+; CHECK-NEXT:   %[[t:.+]] = call fast double @llvm.round.f64(double %[[q]])
 ; CHECK-NEXT:   %[[n:.+]] = fneg fast double %[[t]]
 ; CHECK-NEXT:   %[[dp:.+]] = fmul fast double %differeturn, %[[n]]
 ; CHECK-NEXT:   %[[r0:.+]] = insertvalue { double, double } undef, double %differeturn, 0
@@ -41,8 +44,10 @@ declare { double, double } @__enzyme_autodiff(...)
 
 ; CHECK: define internal { double, double } @diffemodulo(double %a, double %p, double %differeturn)
 ; CHECK-NEXT: entry:
-; CHECK-NEXT:   %[[q:.+]] = fdiv fast double %a, %p
-; CHECK-NEXT:   %[[f:.+]] = call fast double @llvm.floor.f64(double %[[q]])
+; CHECK-NEXT:   %[[r:.+]] = call fast double @_FortranAModuloReal8(double %a, double %p, ptr {{(nonnull )?}}@file, i32 7)
+; CHECK-NEXT:   %[[s:.+]] = fsub fast double %a, %[[r]]
+; CHECK-NEXT:   %[[q:.+]] = fdiv fast double %[[s]], %p
+; CHECK-NEXT:   %[[f:.+]] = call fast double @llvm.round.f64(double %[[q]])
 ; CHECK-NEXT:   %[[n:.+]] = fneg fast double %[[f]]
 ; CHECK-NEXT:   %[[dp:.+]] = fmul fast double %differeturn, %[[n]]
 ; CHECK-NEXT:   %[[r0:.+]] = insertvalue { double, double } undef, double %differeturn, 0

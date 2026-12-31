@@ -19,10 +19,10 @@ declare double @__enzyme_autodiff(double (double, double)*, ...)
 
 ; CHECK: define internal { double, double } @diffetester(double %x, double %y, double %differeturn) 
 ; CHECK-NEXT: entry:
-; CHECK-NEXT:   %[[i0:.+]] = fdiv fast double %x, %y
-; CHECK-NEXT:   %[[i1:.+]] = call fast double @llvm.fabs.f64(double %[[i0]])
-; CHECK-NEXT:   %[[i2:.+]] = call fast double @llvm.floor.f64(double %[[i1]])
-; CHECK-NEXT:   %[[i3:.+]] = call fast double @llvm.copysign.f64(double %[[i2]], double %[[i0]])
+; CHECK-NEXT:   %[[i0:.+]] = frem fast double %x, %y
+; CHECK-NEXT:   %[[i1:.+]] = fsub fast double %x, %[[i0]]
+; CHECK-NEXT:   %[[i2:.+]] = fdiv fast double %[[i1]], %y
+; CHECK-NEXT:   %[[i3:.+]] = call fast double @llvm.round.f64(double %[[i2]])
 ; CHECK-NEXT:   %[[i4:.+]] = {{(fsub fast double \-?0.000000e\+00,|fneg fast double)}} %[[i3]]
 ; CHECK-NEXT:   %[[i5:.+]] = fmul fast double %differeturn, %[[i4]]
 ; CHECK-NEXT:   %[[i6:.+]] = insertvalue { double, double } undef, double %differeturn, 0

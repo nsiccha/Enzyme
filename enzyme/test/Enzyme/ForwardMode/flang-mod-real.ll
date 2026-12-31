@@ -22,8 +22,10 @@ declare float @__enzyme_fwddiff(...)
 
 ; CHECK: define internal float @fwddiffemod(float %a, float %"a'", float %p, float %"p'")
 ; CHECK-NEXT: entry:
-; CHECK-NEXT:   %[[q:.+]] = fdiv fast float %a, %p
-; CHECK-NEXT:   %[[t:.+]] = call fast float @llvm.trunc.f32(float %[[q]])
+; CHECK-NEXT:   %[[r:.+]] = call fast float @_FortranAModReal4(float %a, float %p, ptr {{(nonnull )?}}@file, i32 3)
+; CHECK-NEXT:   %[[s:.+]] = fsub fast float %a, %[[r]]
+; CHECK-NEXT:   %[[q:.+]] = fdiv fast float %[[s]], %p
+; CHECK-NEXT:   %[[t:.+]] = call fast float @llvm.round.f32(float %[[q]])
 ; CHECK-NEXT:   %[[n:.+]] = fneg fast float %[[t]]
 ; CHECK-NEXT:   %[[dp:.+]] = fmul fast float %"p'", %[[n]]
 ; CHECK-NEXT:   %[[d:.+]] = fadd fast float %"a'", %[[dp]]

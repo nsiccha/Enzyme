@@ -94,6 +94,7 @@ def FAdd : Inst<"FAdd">;
 def FSub : Inst<"FSub">;
 def FMul : Inst<"FMul">;
 def FNeg : Inst<"FNeg">;
+def FRem : Inst<"FRem">;
 def Freeze : Inst<"Freeze">;
 def Select : Inst<"Select">;
 def ICmpEQ : Inst<"ICmpEQ">;
@@ -122,6 +123,14 @@ class SubRoutine<dag patternToMatch, dag insts_> : Operation</*primal*/1,/*shado
   dag PatternToMatch = patternToMatch;
   dag insts = insts_;
 }
+
+// The whole number n of r = x - n * y, for a floating-point remainder r of x
+// and y. The rounded quotient x / y can reach the next whole number when x is
+// just below a multiple of y: 1 / 0.1 is 10, but fmod(1, 0.1) is 1 - 9 * 0.1.
+// The remainder is exact, so (x - r) / y is within rounding error of n itself.
+def RemainderQuotient : SubRoutine<(Op $x, $y, $r),
+                  (Intrinsic<"round"> (FDiv (FSub $x, $r), $y))
+                  >;
 
 def FExp : Intrinsic<"exp">;
 def FCos : Intrinsic<"cos">;
@@ -543,7 +552,7 @@ def : CallPattern<(Op $x, $y),
                   ["remainder", "remainderf", "remainderl"],
                   [
                     (DiffeRet),
-                    (FMul (FNeg (DiffeRet)), (Intrinsic<"round"> (FDiv $x, $y)))
+                    (FMul (FNeg (DiffeRet)), (RemainderQuotient $x, $y, (Call<(SameFunc), [ReadNone,NoUnwind]> $x, $y)))
                   ],
                   (ForwardFromSummedReverse),
                   [ReadNone, NoUnwind]
@@ -613,7 +622,7 @@ def : CallPattern<(Op $x, $y),
                   ["fmod", "fmodf", "fmodl", "__nv_fmod", "__nv_fmodf", "__nv_fmodl"],
                   [
                   (DiffeRet),
-                  (CheckedMul (DiffeRet), (FNeg (Intrinsic<"copysign"> (Intrinsic<"floor"> (Intrinsic<"fabs"> (FDiv $x, $y):$div)), $div)))
+                  (CheckedMul (DiffeRet), (FNeg (RemainderQuotient $x, $y, (Call<(SameFunc), [ReadNone,NoUnwind]> $x, $y))))
                   ],
                   (ForwardFromSummedReverse),
                   [ReadNone, NoUnwind]
@@ -626,7 +635,7 @@ def : CallPattern<(Op $x, $y, $file, $line),
                   ["_FortranAModReal4", "_FortranAModReal8", "_FortranAModReal10"],
                   [
                   (DiffeRet),
-                  (CheckedMul (DiffeRet), (FNeg (Intrinsic<"trunc"> (FDiv $x, $y)))),
+                  (CheckedMul (DiffeRet), (FNeg (RemainderQuotient $x, $y, (Call<(SameFunc), [ReadOnly,NoUnwind]> $x, $y, $file, $line)))),
                   (InactiveArg),
                   (InactiveArg)
                   ],
@@ -638,7 +647,7 @@ def : CallPattern<(Op $x, $y, $file, $line),
                   ["_FortranAModuloReal4", "_FortranAModuloReal8", "_FortranAModuloReal10"],
                   [
                   (DiffeRet),
-                  (CheckedMul (DiffeRet), (FNeg (Intrinsic<"floor"> (FDiv $x, $y)))),
+                  (CheckedMul (DiffeRet), (FNeg (RemainderQuotient $x, $y, (Call<(SameFunc), [ReadOnly,NoUnwind]> $x, $y, $file, $line)))),
                   (InactiveArg),
                   (InactiveArg)
                   ],
@@ -1368,7 +1377,7 @@ def : BinopPattern<(Op $x, $y), "FDiv", 0, 0,
 def : BinopPattern<(Op $x, $y), "FRem", 0, 0,
                     [
                       (DiffeRet),
-                      (CheckedMul (DiffeRet), (FNeg (Intrinsic<"copysign"> (Intrinsic<"floor"> (Intrinsic<"fabs"> (FDiv $x, $y):$div)), $div)))
+                      (CheckedMul (DiffeRet), (FNeg (RemainderQuotient $x, $y, (FRem $x, $y))))
                     ],
                     (ForwardFromSummedReverse)
                   >;
