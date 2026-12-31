@@ -2063,26 +2063,6 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
           if (owner)
             scopeInstructions[owner].push_back(start);
         }
-        auto startFromHint = [&](AllocaInst *current) {
-          if (!sizeHint)
-            return;
-          auto before = previousInstruction(init);
-          auto count = loadPackedSizeHint(init, sizeHint->hint);
-          auto grown = init.CreateCall(
-              getRaggedCacheGrower(*newFunc->getParent(), rawPtr, element,
-                                   /*zero=*/false),
-              {Constant::getNullValue(rawPtr), init.getInt64(0), count,
-               elementBytes(init)},
-              name + (shared ? "_grouphintcache" : "_hintcache"));
-          group->allocations.push_back(grown);
-          init.CreateStore(
-              init.CreatePointerCast(grown, slotType),
-              init.CreateInBoundsGEP(slotType, table, init.getInt64(level)));
-          init.CreateStore(count, capacity);
-          if (current)
-            init.CreateStore(grown, current);
-          recordCacheInstructions(owner, init, before);
-        };
         // A later Forward pass can give the growing buffer a shadow even
         // when the table of offsets is inactive. Keep the final free on the
         // same pointer as growth, so it releases that shadow as well. A
@@ -2099,9 +2079,40 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
           if (shouldFree)
             localBuffers[level] = current;
         }
-        if (!dynamic)
-          startFromHint(current);
+        // A loop-carried integer buffer can need a shadow even when a
+        // separate allocation for its initial size is inactive. Start its
+        // pointer at null on both counted and dynamic loops. Use the hint
+        // as a lower bound on capacity, never on the number of entries used.
+        Value *reserveHint = nullptr;
+        if (sizeHint) {
+          before = previousInstruction(init);
+          auto count = loadPackedSizeHint(init, sizeHint->hint);
+          if (current && level == 0 && element->isIntOrIntVectorTy()) {
+            reserveHint = count;
+          } else {
+            auto grown = init.CreateCall(
+                getRaggedCacheGrower(*newFunc->getParent(), rawPtr, element,
+                                     /*zero=*/false),
+                {Constant::getNullValue(rawPtr), init.getInt64(0), count,
+                 elementBytes(init)},
+                name + (shared ? "_grouphintcache" : "_hintcache"));
+            group->allocations.push_back(grown);
+            init.CreateStore(
+                init.CreatePointerCast(grown, slotType),
+                init.CreateInBoundsGEP(slotType, table, init.getInt64(level)));
+            init.CreateStore(count, capacity);
+            if (current)
+              init.CreateStore(grown, current);
+          }
+          recordCacheInstructions(owner, init, before);
+        }
         IRBuilder<> B(chunkLoop.preheader->getTerminator());
+        auto reserveCount = [&](Value *required) -> Value * {
+          if (!reserveHint)
+            return required;
+          return B.CreateBinaryIntrinsic(Intrinsic::umax, required,
+                                         reserveHint);
+        };
         SmallVector<Value *, 4> indices;
         ValueToValueMapTy available;
         for (unsigned j = buffers; j > level; --j)
@@ -2140,25 +2151,6 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
           auto stride = elementBytes(B);
           auto headerSlot = B.CreatePointerCast(header, getPointerType(rawPtr));
           recordCacheInstructions(owner, B, before);
-          // A dynamic integer cache can have an inactive initial allocation
-          // but still need a shadow for the loop-carried buffer when taking
-          // another derivative. Start that phi at null, as on a cold call.
-          // Use the hint as a lower bound on reservations, never on the
-          // number of elements stored or the offsets used for replay.
-          Value *reserveHint = nullptr;
-          if (sizeHint && level == 0 && element->isIntegerTy()) {
-            before = previousInstruction(init);
-            reserveHint = loadPackedSizeHint(init, sizeHint->hint);
-            recordCacheInstructions(owner, init, before);
-          } else {
-            startFromHint(current);
-          }
-          auto reserveCount = [&](Value *required) -> Value * {
-            if (!reserveHint)
-              return required;
-            return B.CreateBinaryIntrinsic(Intrinsic::umax, required,
-                                           reserveHint);
-          };
           // Where the loop's exits with a computable bound limit its
           // iterations, reserve room for them where it is entered, so that it
           // does not grow the buffer while it runs. At most
@@ -2233,8 +2225,8 @@ void CacheUtility::createPackedCache(AllocaInst *alloc,
           doubled = B.CreateSelect(canDouble, doubled, required);
           auto larger = B.CreateSelect(B.CreateICmpUGT(required, doubled),
                                        required, doubled);
-          auto next =
-              B.CreateSelect(B.CreateICmpUGT(required, old), larger, old);
+          auto next = reserveCount(
+              B.CreateSelect(B.CreateICmpUGT(required, old), larger, old));
           auto ptr = B.CreatePointerCast(buffer, rawPtr);
           auto grown =
               B.CreateCall(getRaggedCacheGrower(*newFunc->getParent(), rawPtr,

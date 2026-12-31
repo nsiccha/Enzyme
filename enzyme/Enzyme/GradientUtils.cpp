@@ -4243,19 +4243,9 @@ Value *GradientUtils::cacheForReverse(IRBuilder<> &BuilderQ, Value *malloc,
                   0, ConstantInt::get(i64, tapeField->field));
             }
           }
-          // Remove allocations for scopealloc since it is already allocated
-          // by the augmented forward pass
-          // Remove stores into
-          SmallVector<Instruction *, 3> stores(
-              scopeInstructions[found->first].begin(),
-              scopeInstructions[found->first].end());
-          scopeInstructions.erase(found->first);
-          scopeAllocs.erase(found->first);
-          for (int i = stores.size() - 1; i >= 0; i--) {
-            erase(stores[i]);
-          }
-
-          // Remove frees
+          // A local packed buffer is loaded for its final free. Remove
+          // those uses before erasing the stack slots and stores that the
+          // augmented pass replaces with the cache on tape.
           SmallVector<CallInst *, 3> tofree(scopeFrees[found->first].begin(),
                                             scopeFrees[found->first].end());
           scopeFrees.erase(found->first);
@@ -4284,6 +4274,16 @@ Value *GradientUtils::cacheForReverse(IRBuilder<> &BuilderQ, Value *malloc,
                 erase(z);
               }
             }
+          }
+
+          // Discard the temporary allocation and its stores in reverse order.
+          SmallVector<Instruction *, 3> stores(
+              scopeInstructions[found->first].begin(),
+              scopeInstructions[found->first].end());
+          scopeInstructions.erase(found->first);
+          scopeAllocs.erase(found->first);
+          for (int i = stores.size() - 1; i >= 0; i--) {
+            erase(stores[i]);
           }
 
           // uses of the alloc
