@@ -162,9 +162,14 @@ public:
   /// A store into an allocation which is rematerialized in a loop is run again
   /// upon entering that loop in the reverse pass, which makes the store in the
   /// replay redundant, unless the replay itself loads from the allocation.
-  /// Return whether it does, namely whether a value loaded from the
-  /// rematerializable allocation `alloc` reaches, without being read from the
-  /// tape instead:
+  /// Likewise, an allocation within that loop is made again there, and has no
+  /// purpose in the replay unless the replay uses its address, such as to test
+  /// the type of a Julia object. That address must then be the one of an
+  /// initialized allocation, also where nothing in the replay loads from it:
+  /// the garbage collector reads the fields of any Julia object that is in use.
+  /// Return whether the replay does either, namely whether a value loaded from
+  /// the rematerializable allocation `alloc`, or computed from its address,
+  /// reaches, without being read from the tape instead:
   ///   * the condition of a branch or switch preserved in the replay,
   ///   * a phi preserved in the replay, which the reverse pass caches from
   ///     there if it cannot tell the predecessor it was entered from,
@@ -197,6 +202,31 @@ public:
       todo.push_back(LC.loadCall);
 
     bool res = false;
+
+    // The uses of the address, other than to access the memory it points to.
+    SmallVector<const Instruction *, 4> addresses;
+    SmallPtrSet<const Instruction *, 4> seenAddresses;
+    if (auto I = dyn_cast<Instruction>(alloc))
+      addresses.push_back(I);
+    while (!addresses.empty() && !res) {
+      auto cur = addresses.pop_back_val();
+      if (!seenAddresses.insert(cur).second)
+        continue;
+      for (auto U : cur->users()) {
+        auto I = dyn_cast<Instruction>(U);
+        if (!I || !computedInReplay(I))
+          continue;
+        if (isa<PHINode>(I)) {
+          res = true;
+          break;
+        }
+        if (isPointerArithmeticInst(I))
+          addresses.push_back(I);
+        else if (!I->mayReadOrWriteMemory())
+          todo.push_back(I);
+      }
+    }
+
     while (!todo.empty() && !res) {
       auto cur = todo.pop_back_val();
       if (!seen.insert(cur).second)
