@@ -2862,6 +2862,8 @@ bool AdjointGenerator::handleKnownCallDerivatives(
     }
 
     auto mod = call.getParent()->getParent()->getParent();
+    // The rules name a libm function f, not its alias __f_finite.
+    funcName = withoutFiniteAlias(funcName);
 #include "CallDerivatives.inc"
 
     if (funcName == "llvm.julia.gc_preserve_end") {

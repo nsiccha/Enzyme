@@ -61,6 +61,14 @@
 
 extern const llvm::StringMap<llvm::Intrinsic::ID> LIBM_FUNCTIONS;
 
+/// The name f of a libm function that glibc also exports as __f_finite, and any
+/// other name unchanged. A lookup of f's address can give either name.
+static inline llvm::StringRef withoutFiniteAlias(llvm::StringRef str) {
+  if (startsWith(str, "__") && endsWith(str, "_finite"))
+    return str.substr(2, str.size() - 2 - 7);
+  return str;
+}
+
 static inline bool isMemFreeLibMFunction(llvm::StringRef str,
                                          llvm::Intrinsic::ID *ID = nullptr) {
   llvm::StringRef ogstr = str;
@@ -74,9 +82,8 @@ static inline bool isMemFreeLibMFunction(llvm::StringRef str,
       return false;
     }
   }
-  if (startsWith(str, "__") && endsWith(str, "_finite")) {
-    str = str.substr(2, str.size() - 2 - 7);
-  } else if (startsWith(str, "__fd_") && endsWith(str, "_1")) {
+  str = withoutFiniteAlias(str);
+  if (startsWith(str, "__fd_") && endsWith(str, "_1")) {
     str = str.substr(5, str.size() - 5 - 2);
   } else if (startsWith(str, "__nv_")) {
     str = str.substr(5, str.size() - 5);
