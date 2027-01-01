@@ -2323,6 +2323,122 @@ void TypeAnalyzer::acceptHypothesis(PHINode *phi, const TypeTree &Result,
   }
 }
 
+static int countAddresses(const SCEV *S, TypeAnalyzer &TA);
+
+TypeTree TypeAnalyzer::carriedAddress(PHINode &phi) {
+  auto &DL = fntypeinfo.Function->getParent()->getDataLayout();
+
+  // Every value that reaches phi is either known to be a pointer, or a value
+  // on the way from one to phi that is a pointer if what it is computed from
+  // is. By induction over the iterations phi is then a pointer, too. Loops may
+  // be nested, so follow other PHIs as well.
+  SmallPtrSet<Value *, 8> seen;
+  seen.insert(&phi);
+  SmallVector<Value *, 8> todo(phi.incoming_values());
+  TypeTree Result;
+  bool found = false;
+  // Whether the address is still in the object that it started in. An integer
+  // may also be the distance to another object, which holds something else.
+  bool sameObject = true;
+  // An integer that holds an address with its sign reversed, as `offset - src`,
+  // makes a distance of an address.
+  auto isOffset = [&](Value *V) {
+    return isa<ConstantInt>(V) ||
+           (getAnalysis(V).Inner0() == BaseType::Integer &&
+            SE.isSCEVable(V->getType()) &&
+            countAddresses(SE.getSCEV(V), *this) == 0);
+  };
+  // As in visitBinaryOperation, a large constant may be an address itself.
+  auto isSmall = [](Value *V) {
+    auto *CI = dyn_cast<ConstantInt>(V);
+    return CI && (CI->isNegative() || CI->getLimitedValue() <= 4096);
+  };
+  while (!todo.empty()) {
+    Value *V = todo.pop_back_val();
+    if (!seen.insert(V).second)
+      continue;
+
+    const TypeTree &Known = getAnalysis(V);
+    if (Known.isKnown()) {
+      if (Known.Inner0() != BaseType::Pointer)
+        return TypeTree();
+      // The address moves, so keep only what holds at every offset from it.
+      bool Legal = true;
+      TypeTree Kept = Known.KeepMinusOne(Legal);
+      if (!Legal)
+        return TypeTree();
+      if (found)
+        Result &= Kept;
+      else
+        Result = std::move(Kept);
+      found = true;
+      continue;
+    }
+
+    if (auto *PN = dyn_cast<PHINode>(V)) {
+      todo.append(PN->op_begin(), PN->op_end());
+      continue;
+    }
+    if (auto *SI = dyn_cast<SelectInst>(V)) {
+      todo.push_back(SI->getTrueValue());
+      todo.push_back(SI->getFalseValue());
+      continue;
+    }
+    if (isa<FreezeInst>(V)) {
+      todo.push_back(cast<FreezeInst>(V)->getOperand(0));
+      continue;
+    }
+    if (isa<IntToPtrInst>(V) || isa<PtrToIntInst>(V) || isa<BitCastInst>(V)) {
+      auto *Cast = cast<CastInst>(V);
+      Type *From = Cast->getSrcTy();
+      Type *To = Cast->getDestTy();
+      if (From->isVectorTy() || To->isVectorTy() ||
+          DL.getTypeSizeInBits(From) != DL.getTypeSizeInBits(To))
+        return TypeTree();
+      todo.push_back(Cast->getOperand(0));
+      continue;
+    }
+    if (auto *gep = dyn_cast<GEPOperator>(V)) {
+      if (!gepKeepsPointer(*gep))
+        return TypeTree();
+      if (!gep->isInBounds() && !gep->hasAllConstantIndices()) {
+        for (Value *Idx : gep->indices())
+          if (!isOffset(Idx))
+            return TypeTree();
+        sameObject = false;
+      }
+      todo.push_back(gep->getPointerOperand());
+      continue;
+    }
+    if (auto *BO = dyn_cast<BinaryOperator>(V)) {
+      Value *LHS = BO->getOperand(0);
+      Value *RHS = BO->getOperand(1);
+      if ((BO->getOpcode() == BinaryOperator::Add ||
+           (BO->getOpcode() == BinaryOperator::Sub &&
+            (isSmall(RHS) || !isa<ConstantInt>(RHS)))) &&
+          isOffset(RHS)) {
+        sameObject &= isSmall(RHS);
+        todo.push_back(LHS);
+        continue;
+      }
+      if (BO->getOpcode() == BinaryOperator::Add && isOffset(LHS)) {
+        sameObject &= isSmall(LHS);
+        todo.push_back(RHS);
+        continue;
+      }
+    }
+    return TypeTree();
+  }
+  // Null alone, whose contents are `Anything`, says nothing: a loop may count
+  // up from it.
+  if (Result.Inner0() != BaseType::Pointer ||
+      Result[{-1, -1}] == BaseType::Anything)
+    return TypeTree();
+  if (!sameObject)
+    return TypeTree(BaseType::Pointer).Only(-1, &phi);
+  return Result;
+}
+
 void TypeAnalyzer::runPHIHypotheses() {
   if (PHIRecur)
     return;
@@ -2334,6 +2450,21 @@ void TypeAnalyzer::runPHIHypotheses() {
         if (interprocedural.retryPending)
           return;
         if (PHINode *phi = dyn_cast<PHINode>(&inst)) {
+          // An address carried as an integer that is only used by masked
+          // accesses: those do not say that it is a pointer, as an access
+          // whose mask is false accepts any address.
+          if (direction & DOWN && phi->getType()->isIntegerTy() &&
+              !getAnalysis(phi).isKnown()) {
+            TypeTree Address = carriedAddress(*phi);
+            if (Address.isKnown()) {
+              if (EnzymePrintType)
+                llvm::errs() << "carried address " << Address.str() << " types "
+                             << *phi << "\n";
+              updateAnalysis(phi, Address, phi);
+              Changed |= getAnalysis(phi).isKnown();
+            }
+          }
+
           if (direction & DOWN && phi->getType()->isIntOrIntVectorTy() &&
               !getAnalysis(phi).isKnown()) {
             // Assume that this is an integer, does that mean we can prove that
@@ -3101,6 +3232,20 @@ static int smallerSize(int a, int b) {
   return std::min(a, b);
 }
 
+bool TypeAnalyzer::gepKeepsPointer(GEPOperator &gep) {
+  // A pointer stays one if the GEP is in bounds, the pointer is a provably
+  // non-null allocated object, or all indices are integral/unknown
+  if (gep.isInBounds() ||
+      isProvablyNonNullObject(gep.getPointerOperand(), fntypeinfo.Function))
+    return true;
+  for (auto I = gep.idx_begin(), E = gep.idx_end(); I != E; I++) {
+    auto CT = getAnalysis(I->get()).Inner0();
+    if (CT != BaseType::Integer && CT != BaseType::Anything)
+      return false;
+  }
+  return true;
+}
+
 void TypeAnalyzer::visitGEPOperator(GEPOperator &gep) {
   auto inst = dyn_cast<Instruction>(&gep);
   if (isa<UndefValue>(gep.getPointerOperand())) {
@@ -3189,22 +3334,8 @@ void TypeAnalyzer::visitGEPOperator(GEPOperator &gep) {
     }
   }
 
-  // If one of these is known to be a pointer, propagate it if either in bounds,
-  // the pointer is a provably non-null allocated object, or all operands are
-  // integral/unknown
-  auto canPropagatePointer = [&](GEPOperator &G) {
-    if (G.isInBounds() ||
-        isProvablyNonNullObject(G.getPointerOperand(), fntypeinfo.Function))
-      return true;
-    for (auto I = G.idx_begin(), E = G.idx_end(); I != E; I++) {
-      auto CT = getAnalysis(I->get()).Inner0();
-      if (CT != BaseType::Integer && CT != BaseType::Anything)
-        return false;
-    }
-    return true;
-  };
-
-  if (!canPropagatePointer(gep))
+  // If one of these is known to be a pointer, propagate it
+  if (!gepKeepsPointer(gep))
     return;
 
   // Find the offsets first: they decide which part of the record is needed.
@@ -3234,7 +3365,7 @@ void TypeAnalyzer::visitGEPOperator(GEPOperator &gep) {
     if (auto prev = dyn_cast<GEPOperator>(base))
       if (prev->getNumIndices() != 0 &&
           prev->getPointerAddressSpace() == gep.getPointerAddressSpace() &&
-          canPropagatePointer(*prev) &&
+          gepKeepsPointer(*prev) &&
           collectOffset(prev, DL, BitWidth, VariableOffsets, constOffset)) {
         base = prev->getPointerOperand();
         rebased = true;

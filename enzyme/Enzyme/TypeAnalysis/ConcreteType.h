@@ -451,12 +451,20 @@ public:
       return Changed;
     }
 
-    // Pointer op Pointer => {Integer, Illegal}
+    // Pointer op Pointer => {Integer, Unknown, Illegal}
     if (SubTypeEnum == BaseType::Pointer &&
         RHS.SubTypeEnum == BaseType::Pointer) {
       switch (Op) {
       case BinaryOperator::Sub:
         SubTypeEnum = BaseType::Integer;
+        Changed = true;
+        break;
+      // Used to test the bits of several addresses at once, as in
+      // `(a | b) % 64` for their alignment. No type describes the result.
+      case BinaryOperator::And:
+      case BinaryOperator::Or:
+      case BinaryOperator::Xor:
+        SubTypeEnum = BaseType::Unknown;
         Changed = true;
         break;
       case BinaryOperator::Add:
@@ -465,9 +473,6 @@ public:
       case BinaryOperator::SDiv:
       case BinaryOperator::URem:
       case BinaryOperator::SRem:
-      case BinaryOperator::And:
-      case BinaryOperator::Or:
-      case BinaryOperator::Xor:
       case BinaryOperator::Shl:
       case BinaryOperator::AShr:
       case BinaryOperator::LShr:

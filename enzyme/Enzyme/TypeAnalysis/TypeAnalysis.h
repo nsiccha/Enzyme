@@ -376,6 +376,13 @@ private:
   bool cannotReturn(llvm::BasicBlock *BB);
   void refineAggregateIntegerFields(llvm::Value *Agg, TypeTree &dt);
 
+  /// Whether \p gep yields a pointer if its pointer operand is one
+  bool gepKeepsPointer(llvm::GEPOperator &gep);
+
+  /// The type of the address that \p phi carries around a loop, or an unknown
+  /// type if this does not prove that it carries one
+  TypeTree carriedAddress(llvm::PHINode &phi);
+
 public:
   /// Calling context
   const FnTypeInfo fntypeinfo;
