@@ -2676,6 +2676,19 @@ void TypeAnalyzer::visitCmpInst(CmpInst &cmp) {
   // No directionality check needed as always true
   updateAnalysis(&cmp, TypeTree(BaseType::Integer).Only(-1, &cmp), &cmp);
   if (direction & UP) {
+    // An address that is only used as an integer, such as a uintptr_t in a
+    // bounds check, can be compared with a value known to be an integer. That
+    // makes neither the address an integer nor the other value a pointer.
+    auto isIntegerOnlyAddress = [&](Value *Address, Value *Other) {
+      return Address->getType()->isIntOrIntVectorTy() &&
+             !isa<Constant>(Address) &&
+             getAnalysis(Address).Inner0() == BaseType::Pointer &&
+             getAnalysis(Other).Inner0() == BaseType::Integer &&
+             mustRemainInteger(Address);
+    };
+    if (isIntegerOnlyAddress(cmp.getOperand(0), cmp.getOperand(1)) ||
+        isIntegerOnlyAddress(cmp.getOperand(1), cmp.getOperand(0)))
+      return;
     // What the first byte of the other operand holds says nothing about an
     // integer that is known to hold a number beside other values.
     auto &dl = fntypeinfo.Function->getParent()->getDataLayout();
