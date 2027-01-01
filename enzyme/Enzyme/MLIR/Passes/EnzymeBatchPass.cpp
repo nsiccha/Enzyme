@@ -485,49 +485,72 @@ FunctionOpInterface batchOperationWithoutInsertingCallOp(
 } // namespace enzyme
 } // namespace mlir
 
+/// Collects all `enzyme.batch` ops nested inside `op` in post-order.
+static void collectBatchOps(Operation *op,
+                            SmallVectorImpl<enzyme::BatchOp> &out) {
+  for (Region &region : op->getRegions()) {
+    for (Block &block : region) {
+      for (Operation &nested : block) {
+        collectBatchOps(&nested, out);
+        if (auto batchOp = dyn_cast<enzyme::BatchOp>(&nested))
+          out.push_back(batchOp);
+      }
+    }
+  }
+}
+
 namespace {
 
 struct BatchPass : public enzyme::impl::BatchPassBase<BatchPass> {
   void runOnOperation() override;
 
-  void lowerEnzymeBatchCalls(
+  bool lowerEnzymeBatchCalls(
       SymbolTableCollection &symbolTable, Operation *op,
       std::map<enzyme::batchutils::BatchCacheKey, FunctionOpInterface>
-          &BatchedFunctionCache) {
-    {
-      SmallVector<Operation *> toLower;
-      op->walk([&](enzyme::BatchOp dop) { toLower.push_back(dop); });
+          &batchedFunctionCache) {
+    SmallVector<enzyme::BatchOp> toLower;
+    collectBatchOps(op, toLower);
+    if (toLower.empty())
+      return false;
 
-      OpBuilder builder(op);
-
-      for (auto T : toLower) {
-        if (auto F = dyn_cast<enzyme::BatchOp>(T)) {
-          auto res = enzyme::batchutils::batchOperation(symbolTable, builder, F,
-                                                        BatchedFunctionCache);
-          if (!res.succeeded()) {
-            signalPassFailure();
-            return;
-          }
-        } else {
-          llvm_unreachable("Illegal type");
-        }
+    OpBuilder builder(op);
+    for (enzyme::BatchOp batchOp : toLower) {
+      LogicalResult res = enzyme::batchutils::batchOperation(
+          symbolTable, builder, batchOp, batchedFunctionCache);
+      if (failed(res)) {
+        signalPassFailure();
+        return true;
       }
-    };
-  };
+    }
+    return true;
+  }
+
+  bool visitFunctions(Operation *op, SymbolTableCollection &symbolTable,
+                      std::map<enzyme::batchutils::BatchCacheKey,
+                               FunctionOpInterface> &batchedFunctionCache) {
+    // Batch calls live in function bodies and in the regions of custom reverse
+    // rules, whose augmented primal and reverse are function bodies too (a
+    // frontend traces them like any other function).
+    if (isa<FunctionOpInterface, enzyme::CustomReverseRuleOp>(op))
+      return lowerEnzymeBatchCalls(symbolTable, op, batchedFunctionCache);
+
+    bool changed = false;
+    for (Region &region : op->getRegions()) {
+      for (Block &block : region) {
+        for (Operation &nested : llvm::make_early_inc_range(block))
+          changed |= visitFunctions(&nested, symbolTable, batchedFunctionCache);
+      }
+    }
+    return changed;
+  }
 };
 
 } // end anonymous namespace
 
 void BatchPass::runOnOperation() {
   std::map<enzyme::batchutils::BatchCacheKey, FunctionOpInterface>
-      BatchedFunctionCache;
+      batchedFunctionCache;
   SymbolTableCollection symbolTable;
-  symbolTable.getSymbolTable(getOperation());
-  // Batch calls live in function bodies and in the regions of custom reverse
-  // rules, whose augmented primal and reverse are function bodies too (a
-  // frontend traces them like any other function).
-  getOperation()->walk([&](Operation *op) {
-    if (isa<FunctionOpInterface, enzyme::CustomReverseRuleOp>(op))
-      lowerEnzymeBatchCalls(symbolTable, op, BatchedFunctionCache);
-  });
+  if (!visitFunctions(getOperation(), symbolTable, batchedFunctionCache))
+    markAllAnalysesPreserved();
 }

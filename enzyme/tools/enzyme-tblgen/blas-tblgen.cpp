@@ -26,14 +26,28 @@
 #include "caching.h"
 #include "datastructures.h"
 
+#include <algorithm>
+#include <set>
+#include <string>
+#include <vector>
+
 using namespace llvm;
 
 // TODO: add this to .td file and generate it based on that
 std::string get_blas_ret_ty(StringRef dfnc_name) {
+  if (has_real_return(dfnc_name))
+    return "realFpType";
   if (has_active_return(dfnc_name))
     return "fpType";
-  else
-    return "Builder2.getVoidTy()";
+  return "Builder2.getVoidTy()";
+}
+
+static ArgType get_blas_ret_arg_ty(StringRef dfnc_name) {
+  if (has_real_return(dfnc_name))
+    return ArgType::real_fp;
+  if (has_active_return(dfnc_name))
+    return ArgType::fp;
+  return ArgType::len;
 }
 
 bool hasDiffeRet(const Init *resultTree) {
@@ -57,8 +71,8 @@ bool hasDiffeRet(const Init *resultTree) {
   return false;
 }
 
-bool hasAdjoint(const TGPattern &pattern, const Init *resultTree,
-                StringRef argName) {
+static bool hasAdjoint(const TGPattern &pattern, const Init *resultTree,
+                       StringRef argName) {
   if (auto resultRoot = dyn_cast<DagInit>(resultTree)) {
     auto opName = resultRoot->getOperator()->getAsString();
     auto Def = cast<DefInit>(resultRoot->getOperator())->getDef();
@@ -97,6 +111,29 @@ static bool hasActiveFwdRule(const TGPattern &pattern) {
 }
 
 // handleBLAS is called in the AdjointGenerator.h
+static bool dagUsesChar(const Init *I) {
+  if (auto *DI = dyn_cast<DefInit>(I))
+    return DI->getDef()->isSubClassOf("Char");
+  if (auto *Dag = dyn_cast<DagInit>(I)) {
+    if (auto *Op = dyn_cast<DefInit>(Dag->getOperator()))
+      if (Op->getDef()->isSubClassOf("Char"))
+        return true;
+    for (unsigned i = 0; i < Dag->getNumArgs(); ++i)
+      if (dagUsesChar(Dag->getArg(i)))
+        return true;
+  }
+  return false;
+}
+
+static bool patternUsesChar(const TGPattern &pattern) {
+  if (dagUsesChar(pattern.getDuals()))
+    return true;
+  for (const auto &rule : pattern.getRules())
+    if (dagUsesChar(rule.getRuleDag()))
+      return true;
+  return false;
+}
+
 void emit_handleBLAS(ArrayRef<TGPattern> blasPatterns, raw_ostream &os) {
   os << "bool handleBLAS(llvm::CallInst &call, llvm::Function *called,"
         "BlasInfo blas,const std::vector<bool> &overwritten_args) {         \n"
@@ -180,7 +217,9 @@ void emit_beginning(const TGPattern &pattern, raw_ostream &os) {
      << "  IRBuilder<> allocationBuilder(gutils->inversionAllocs);\n"
      << "  allocationBuilder.setFastMathFlags(getFast());\n"
      << "  // never cache in Fwd Mode\n"
-     << "  const bool cacheMode = (Mode != DerivativeMode::ForwardMode);\n";
+     << "  const bool cacheMode = (Mode != DerivativeMode::ForwardMode);\n"
+     << "  Type *realFpType = blas.fpType(call.getContext(), true);\n"
+     << "  (void)realFpType;\n";
 }
 
 void emit_free_and_ending(const TGPattern &pattern, raw_ostream &os) {
@@ -191,49 +230,30 @@ void emit_free_and_ending(const TGPattern &pattern, raw_ostream &os) {
 
   auto nameVec = pattern.getArgNames();
   auto typeMap = pattern.getArgTypeMap();
+  if (pattern.cacheAfterPrimal()) {
+    auto allInputs = get_all_input_mats(pattern);
+    for (size_t argIdx : pattern.getActiveArgs()) {
+      if (isVecLikeArg(typeMap.lookup(argIdx)) &&
+          allInputs.count(nameVec[argIdx])) {
+        auto name = nameVec[argIdx];
+        os << "      if (cache_input_" << name << ") {\n"
+           << "        FreeBlasTmp(Builder2, cublas, free_input_" << name
+           << ", nullptr, /*markCacheFree=*/true);\n"
+           << "      }\n";
+      }
+    }
+  }
+
   for (size_t i = 0; i < nameVec.size(); i++) {
     auto ty = typeMap.lookup(i);
     if (isVecLikeArg(ty)) {
       auto name = nameVec[i];
       os << "      if (cache_" << name << ") {\n"
-         << "        {\n"
-         << "          CallInst *freecall = CreateDealloc(Builder2, free_"
-         << name << ");\n"
-         << "          if (freecall) {\n"
-         << "            auto ident = "
-            "MDNode::getDistinct(freecall->getContext(), "
-            "{ConstantAsMetadata::get(ConstantInt::getFalse(freecall->"
-            "getContext()))});\n"
-         << "            freecall->setMetadata(\"enzyme_cache_free\", "
-            "MDNode::get(freecall->getContext(), {ident}));\n"
-         << "          }\n"
-         << "        }\n"
+         << "        FreeBlasTmp(Builder2, cublas, free_" << name
+         << ", nullptr, /*markCacheFree=*/true);\n"
          << "      }\n";
     }
   }
-
-  // next one is to handle input<name> usages.
-  // Disabled for now, since input<X> and arg_x
-  // overlap in the case that x will be cached.
-  // This is ok for now since we don't have any rule which
-  // would overwrite x internally. Figure out what to do
-  // once we hit more complex rules that make good tests.
-  // auto activeArgs = pattern.getActiveArgs();
-  // auto rules = pattern.getRules();
-  // std::string toCache = "";
-  // for (size_t a = 0; a < activeArgs.size(); a++) {
-  //  auto rule = rules[a];
-  //  auto i = activeArgs[a];
-  //  auto name = nameVec[i];
-  //  const DagInit *ruleDag = rule.getRuleDag();
-  //  std::string toCache = get_input_mat(ruleDag);
-  //  if (toCache != "") {
-  //    os << "      if (active_" << name << ") {\n"
-  //       << "        CreateDealloc(Builder2, free_input_" << toCache << ");\n"
-  //       << "      }\n";
-  //    break;
-  //  }
-  //}
 
   os << "    }\n"
      << "  }\n"
@@ -279,13 +299,18 @@ void emit_helper(const TGPattern &pattern, raw_ostream &os) {
 
   os << "  const bool byRef = blas.prefix == \"\" || blas.prefix == "
         "\"cublas_\";\n";
-  os << "const bool byRefFloat = byRef || blas.prefix == \"cublas\";\n";
+  os << "const bool byRefFloat = blas.byRefFloat();\n";
   os << "(void)byRefFloat;\n";
   os << "  const bool cblas = blas.prefix == \"cblas_\";\n";
+  os << "  const bool byRefRealFloat = byRef || blas.prefix == \"cublas\";\n";
+  os << "  (void)byRefRealFloat;\n";
   os << "  const bool cublas = blas.prefix == \"cublas_\" || blas.prefix == "
         "\"cublas\";\n";
-  os << "const bool cublasv2 = blas.prefix == "
-        "\"cublas\" && StringRef(blas.suffix).contains(\"v2\");\n";
+  os << "const bool cublasv2 = blas.cublasv2();\n";
+  if (has_active_return(pattern.getName())) {
+    os << "  if (byRef && !cublas && call.getType()->isVoidTy())\n"
+       << "    return false;\n";
+  }
   os << "  Value *cacheval = nullptr;\n\n";
   // lv 2 or 3 functions have an extra arg under the cblas_ abi
   os << "  const int offset = (";
@@ -295,6 +320,12 @@ void emit_helper(const TGPattern &pattern, raw_ostream &os) {
     os << "cublas";
   }
   os << " ? 1 : 0);\n";
+  size_t fixedArgs = lv23 ? nameVec.size() - 1 : nameVec.size();
+  os << "  const size_t minArgs = " << fixedArgs << " + offset"
+     << (has_active_return(pattern.getName()) ? " + (cublasv2 ? 1 : 0)" : "")
+     << ";\n"
+     << "  if (call.arg_size() < minArgs)\n"
+     << "    return false;\n";
 
   os << "// Next ones shall only be called in the cublas case,\n"
      << "// they have incorrect meaning otherwise\n"
@@ -366,6 +397,8 @@ void emit_helper(const TGPattern &pattern, raw_ostream &os) {
     os << "    if (";
     if (ty == ArgType::fp)
       os << "byRefFloat && ";
+    else if (ty == ArgType::real_fp)
+      os << "byRefRealFloat && ";
     os << "active_" << name << ") {\n"
        << "      auto shadow_" << name << " = gutils->invertPointerM(orig_"
        << name << ", BuilderZ);\n"
@@ -444,7 +477,8 @@ void emit_helper(const TGPattern &pattern, raw_ostream &os) {
 
   bool hasFP = false;
   for (auto name : enumerate(nameVec)) {
-    assert(argTypeMap.count(name.index()) == 1);
+    assert(argTypeMap.count(name.index()) == 1 &&
+           "missing argument type in BLAS pattern");
     auto ty = argTypeMap.lookup(name.index());
     if (ty == ArgType::fp) {
       os << "  Type* blasFPType = type_" << name.value() << ";\n";
@@ -457,9 +491,26 @@ void emit_helper(const TGPattern &pattern, raw_ostream &os) {
           "(Type*)getUnqual(fpType) "
           ": (Type*)fpType;\n";
 
+  bool hasRealFP = false;
+  for (auto name : enumerate(nameVec)) {
+    assert(argTypeMap.count(name.index()) == 1 &&
+           "missing argument type in BLAS pattern");
+    auto ty = argTypeMap.lookup(name.index());
+    if (ty == ArgType::real_fp) {
+      os << "  Type *blasRealFPType = type_" << name.value() << ";\n";
+      hasRealFP = true;
+      break;
+    }
+  }
+  if (!hasRealFP)
+    os << "  Type *blasRealFPType = byRefRealFloat ? "
+          "(Type *)getUnqual(realFpType) : (Type *)realFpType;\n";
+  os << "  (void)blasRealFPType;\n";
+
   bool hasChar = false;
   for (auto name : enumerate(nameVec)) {
-    assert(argTypeMap.count(name.index()) == 1);
+    assert(argTypeMap.count(name.index()) == 1 &&
+           "missing argument type in BLAS pattern");
     auto ty = argTypeMap.lookup(name.index());
     if (ty == ArgType::diag || ty == ArgType::side || ty == ArgType::uplo ||
         ty == ArgType::trans) {
@@ -471,21 +522,30 @@ void emit_helper(const TGPattern &pattern, raw_ostream &os) {
   if (!hasChar)
     os << "  Type* blasCharType = byRef ? "
           "(Type*) getInt8PtrTy(call.getContext()) : "
-          "(Type*) Type::getInt8Ty(call.getContext());\n";
+          "(Type*) (cblas ? Type::getInt32Ty(call.getContext()) : "
+          "Type::getInt8Ty(call.getContext()));\n";
 
+  bool hasCublasEnum = false;
   for (auto name : enumerate(nameVec)) {
-    assert(argTypeMap.count(name.index()) == 1);
+    assert(argTypeMap.count(name.index()) == 1 &&
+           "missing argument type in BLAS pattern");
     auto ty = argTypeMap.lookup(name.index());
     if (ty == ArgType::trans || ty == ArgType::side || ty == ArgType::uplo) {
       os << "  Type *cublasEnumType = nullptr;\n";
       os << "  if (cublas) cublasEnumType = type_" << name.value() << ";\n";
+      hasCublasEnum = true;
       break;
     }
+  }
+  if (!hasCublasEnum && patternUsesChar(pattern)) {
+    os << "  Type *cublasEnumType = cublas ? "
+          "(Type*)Type::getInt32Ty(call.getContext()) : nullptr;\n";
   }
 
   bool hasInt = false;
   for (auto name : enumerate(nameVec)) {
-    assert(argTypeMap.count(name.index()) == 1);
+    assert(argTypeMap.count(name.index()) == 1 &&
+           "missing argument type in BLAS pattern");
     auto ty = argTypeMap.lookup(name.index());
     if (ty == ArgType::len || ty == ArgType::vincInc || ty == ArgType::mldLD) {
       os << "  Type* blasIntType = type_" << name.value() << ";\n";
@@ -504,7 +564,8 @@ void emit_helper(const TGPattern &pattern, raw_ostream &os) {
      << "  }\n";
 
   for (auto name : enumerate(nameVec)) {
-    assert(argTypeMap.count(name.index()) == 1);
+    assert(argTypeMap.count(name.index()) == 1 &&
+           "missing argument type in BLAS pattern");
     auto ty = argTypeMap.lookup(name.index());
     if (isVecLikeArg(ty)) {
       os << "  const bool julia_decl = !type_" << name.value()
@@ -536,6 +597,10 @@ void emit_scalar_types(const TGPattern &pattern, raw_ostream &os) {
   assert(foundInt && "no int type found in blas call");
 
   os << "  // fpType already given by blas type (s, d, c, z) \n"
+     << "  if (!byRef && !cublas) {\n"
+     << "    if (auto *IT = dyn_cast<IntegerType>(blasIntType))\n"
+     << "      blas.is64 = IT->getBitWidth() == 64;\n"
+     << "  }\n"
      << "  IntegerType *intType = blas.intType(call.getContext());\n"
      << "  IntegerType *charType = IntegerType::get(intType->getContext(), "
         "8);\n\n";
@@ -544,9 +609,10 @@ void emit_scalar_types(const TGPattern &pattern, raw_ostream &os) {
      << "    julia_decl_type = intType;\n";
 
   auto argTypeMap = pattern.getArgTypeMap();
-  bool hasTrans = false;
+  bool hasTrans = patternUsesChar(pattern);
   for (auto name : enumerate(nameVec)) {
-    assert(argTypeMap.count(name.index()) == 1);
+    assert(argTypeMap.count(name.index()) == 1 &&
+           "missing argument type in BLAS pattern");
     auto ty = argTypeMap.lookup(name.index());
     if (ty == ArgType::trans || ty == ArgType::side || ty == ArgType::uplo) {
       hasTrans = true;
@@ -628,7 +694,6 @@ void extract_input_mat(StringRef name, const std::vector<StringRef> &actName,
      << "                  : Builder2.CreateExtractValue(cacheval, "
         "{cacheidx}, \"tape.ext."
      << name << "\");\n"
-     << "      free_input_" << name << " = input_" << name << ";\n"
      << "      if (type_" << name << "->isIntegerTy()) {\n"
      << "        input_" << name << " = Builder2.CreatePtrToInt(input_" << name
      << ", type_" << name << ");\n"
@@ -682,6 +747,35 @@ void emit_extract_calls(const TGPattern &pattern, raw_ostream &os) {
      << "    }\n"
      << "\n";
 
+  if (pattern.cacheAfterPrimal()) {
+    auto allInputs = get_all_input_mats(pattern);
+    for (size_t i : activeArgs) {
+      auto ty = typeMap.lookup(i);
+      if (!isVecLikeArg(ty))
+        continue;
+      auto name = nameVec[i];
+      if (!allInputs.count(name))
+        continue;
+      os << "    if (cache_input_" << name << ") {\n"
+         << "      input_" << name << " = (cacheTypes.size() == 1)\n"
+         << "                  ? cacheval\n"
+         << "                  : Builder2.CreateExtractValue(cacheval, "
+            "{cacheidx}, \"tape.ext.input."
+         << name << "\");\n"
+         << "      free_input_" << name << " = input_" << name << ";\n"
+         << "      if (type_" << name << "->isIntegerTy()) {\n"
+         << "        input_" << name << " = Builder2.CreatePtrToInt(input_"
+         << name << ", type_" << name << ");\n"
+         << "      } else if (input_" << name << "->getType() != type_" << name
+         << ") {\n"
+         << "        input_" << name << " = Builder2.CreatePointerCast(input_"
+         << name << ", type_" << name << ");\n"
+         << "      }\n"
+         << "      cacheidx++;\n"
+         << "    }\n";
+    }
+  }
+
   for (size_t i = 0; i < nameVec.size(); i++) {
     auto ty = typeMap.lookup(i);
     auto name = nameVec[i];
@@ -692,8 +786,12 @@ void emit_extract_calls(const TGPattern &pattern, raw_ostream &os) {
       extract_scalar(name, "intType", os);
       os << "    }\n";
     } else if (ty == ArgType::fp) {
-      os << "    if (byRef) {\n";
+      os << "    if (blas.hostRefFloat()) {\n";
       extract_scalar(name, "fpType", os);
+      os << "    }\n";
+    } else if (ty == ArgType::real_fp) {
+      os << "    if (byRef) {\n";
+      extract_scalar(name, "realFpType", os);
       os << "    }\n";
     } else if (ty == ArgType::trans || ty == ArgType::uplo ||
                ty == ArgType::diag || ty == ArgType::side) {
@@ -712,7 +810,7 @@ void emit_extract_calls(const TGPattern &pattern, raw_ostream &os) {
     if (ty != ArgType::mldData && ty != ArgType::ap && ty != ArgType::vincData)
       continue;
     auto name = nameVec[i];
-    {
+    if (!pattern.cacheAfterPrimal()) {
       // we not only use arg_<X>, but also input_<X>
       std::vector<StringRef> activeUsersOfInput;
       for (auto pair : llvm::enumerate(activeArgs)) {
@@ -747,57 +845,26 @@ SmallString<80> ValueType_helper(const TGPattern &pattern, ssize_t actPos,
   const auto typeMap = pattern.getArgTypeMap();
   SmallString<80> valueTypes{};
 
-  // start with 1 since layout is only used for cblas (!byRef)
-
-  for (size_t pos = 1; pos < nameVec.size();) {
+  // Skip layout (pos 0) for level 2/3 patterns, as it only exists for CBLAS.
+  const size_t startPos = pattern.isBLASLevel2or3() ? 1 : 0;
+  for (size_t pos = startPos; pos < nameVec.size(); pos++) {
     auto name = nameVec[pos];
     auto ty = typeMap.lookup(pos);
+    const bool isAct = actPos == -1 || (actPos >= 0 && pos == (size_t)actPos);
 
-    if (pos > 1) {
+    if (pos > startPos)
       valueTypes.append(", ");
-    }
 
-    if (ty == ArgType::len) {
+    if (ty == ArgType::len || ty == ArgType::vincInc || ty == ArgType::mldLD ||
+        is_char_arg(ty) || ty == ArgType::info) {
       valueTypes.append("ValueType::Primal");
-    } else if (ty == ArgType::fp) {
-      auto floatName = nameVec[pos];
-      if (pos == actPos || actPos == -1) {
-        valueTypes.append("ValueType::Both");
-      } else {
-        valueTypes.append((Twine("cache_") + floatName +
-                           " ? ValueType::Both : ValueType::Both")
-                              .str());
-      }
-    } else if (ty == ArgType::vincData) {
-      const auto nextName = nameVec[pos + 1];
-      // Check that the next should be an increment
-      assert(typeMap.lookup(pos + 1) == ArgType::vincInc);
-      auto shadowRes =
-          (!ruleDag || hasAdjoint(pattern, ruleDag, name) || actPos == pos)
-              ? "ValueType::Both"
-              : "ValueType::Primal";
-      const auto vecName = nameVec[pos];
-      if (pos == actPos || actPos == -1) {
-        valueTypes.append(shadowRes);
-        valueTypes.append(", ValueType::Primal");
-      } else {
-        valueTypes.append("cache_");
-        valueTypes.append(vecName);
-        valueTypes.append(" ? ");
-        valueTypes.append(shadowRes);
-        valueTypes.append(" : ");
-        valueTypes.append(shadowRes);
-      }
-      pos++; // extra inc, since vector cover two args (vincInc+vincData)
+    } else if (ty == ArgType::fp || ty == ArgType::real_fp) {
+      valueTypes.append("ValueType::Both");
+    } else if (!ruleDag || hasAdjoint(pattern, ruleDag, name) || isAct) {
+      valueTypes.append("ValueType::Both");
     } else {
-      // TODO
-      if (!ruleDag || hasAdjoint(pattern, ruleDag, name) || actPos == pos) {
-        valueTypes.append("ValueType::Both");
-      } else {
-        valueTypes.append("ValueType::Primal");
-      }
+      valueTypes.append("ValueType::Primal");
     }
-    pos++;
   }
   return valueTypes;
 }
@@ -882,6 +949,111 @@ void rev_call_args(bool forward, Twine argName, const TGPattern &pattern,
 // that the arg being differentiated is argAct.
 // The map offsetToBaseNames takes vinc, ld, and maps them to
 // the arg name of the original vector/matrix
+static void emit_primal_call_args(bool forward, Twine argName,
+                                  const TGPattern &pattern, ArgType retArgTy,
+                                  raw_ostream &os) {
+  const auto nameVec = pattern.getArgNames();
+  const auto typeMap = pattern.getArgTypeMap();
+  os << "        std::vector<Value *>" << argName << ";\n";
+  if (!nameVec.empty() && typeMap.lookup(0) == ArgType::cblas_layout)
+    os << "        if (cblas) " << argName << ".push_back(arg_layout);\n";
+  os << "        if (cublas) " << argName << ".push_back("
+     << (forward ? "arg_handle" : "lookup(arg_handle, Builder2)") << ");\n";
+  for (size_t pos = 0; pos < nameVec.size(); pos++) {
+    ArgType ty = typeMap.lookup(pos);
+    if (ty == ArgType::cblas_layout || ty == ArgType::vincInc)
+      continue;
+    if (ty == ArgType::mldData || ty == ArgType::mldLD)
+      PrintFatalError(pattern.getLoc(),
+                      "PrimalRet fallback does not support matrix arguments");
+    StringRef name = nameVec[pos];
+    os << "        " << argName << ".push_back(arg_" << name << ");\n";
+    if (ty == ArgType::vincData) {
+      StringRef incName = nameVec[pos + 1];
+      os << "        " << argName << ".push_back(cache_" << name
+         << " ? const_one : arg_" << incName << ");\n";
+    }
+  }
+  if (retArgTy == ArgType::fp) {
+    os << "           if (cublasv2) " << argName
+       << ".push_back(allocationBuilder.CreateAlloca(fpType));\n";
+  } else if (retArgTy == ArgType::real_fp) {
+    os << "           if (cublasv2) " << argName
+       << ".push_back(allocationBuilder.CreateAlloca(realFpType));\n";
+  }
+}
+
+static void emit_nested_blas_call(bool forward, const TGPattern &pattern,
+                                  const DagInit *callDag, StringRef dfnc_name,
+                                  const DagInit *bundleDag, raw_ostream &os,
+                                  const StringMap<Twine> &vars) {
+  ArgType retArgTy = get_blas_ret_arg_ty(dfnc_name);
+  assert((retArgTy == ArgType::fp || retArgTy == ArgType::real_fp) &&
+         "nested BlasCall argument must return a floating-point scalar");
+  const char *retTyStr = retArgTy == ArgType::real_fp ? "realFpType" : "fpType";
+  const char *retByRefStr =
+      retArgTy == ArgType::real_fp ? "byRefRealFloat" : "byRefFloat";
+  const char *retBlasTyStr =
+      retArgTy == ArgType::real_fp ? "blasRealFPType" : "blasFPType";
+  os << "({";
+  os << "      // BlasCall " << dfnc_name << " (Arg)\n";
+
+  if (callDag)
+    rev_call_args(forward, "marg", pattern, callDag, os, dfnc_name, retArgTy,
+                  vars);
+  else
+    emit_primal_call_args(forward, "marg", pattern, retArgTy, os);
+
+  os << "        const auto Defs = gutils->getInvertedBundles(&call, {"
+     << ValueType_helper(pattern, /*actArg*/ 10000, bundleDag)
+     << "}, Builder2, /* lookup */ " << (!forward) << ");\n";
+  os << "    SmallVector<Type*, 1> tys; for (auto arg : marg) "
+        "tys.push_back(arg->getType());\n";
+
+  std::string dfnc_ret_ty = get_blas_ret_ty(dfnc_name);
+  os << "    llvm::FunctionType *FT" << dfnc_name << " = FunctionType::get("
+     << "cublasv2 ? Type::getVoidTy(fpType->getContext()) : " << dfnc_ret_ty
+     << ", tys, false);\n";
+
+  os << "    auto str_" << dfnc_name << " = blas.funcName(\"" << dfnc_name
+     << "\");\n";
+
+  os << "    auto derivcall_" << dfnc_name
+     << " = gutils->oldFunc->getParent()->getOrInsertFunction(\n"
+     << "  getRenamedPerCallingConv(called->getName(), str_" << dfnc_name
+     << "), FT" << dfnc_name << ");\n";
+
+  os << "    if (auto F = dyn_cast<Function>(derivcall_" << dfnc_name
+     << ".getCallee()))\n"
+     << "    {\n"
+     << "      F->addFnAttr(\"enzyme_math\", str_" << dfnc_name << ");\n"
+     << "      auto newF = attribute_" << dfnc_name << "(blas, F);\n"
+     << "      derivcall_" << dfnc_name << " = FunctionCallee(derivcall_"
+     << dfnc_name << ".getFunctionType(), newF);\n"
+     << "    }\n\n";
+  if (forward) {
+    os << "    Value *cubcall = callIfBlasCond(Builder2, callCond, "
+          "derivcall_"
+       << dfnc_name << ", getRenamedPerCallingConv(called->getName(), str_"
+       << dfnc_name << "), marg, Defs);\n"
+       << "    Value *resval = cublasv2 ? CreateSelect(Builder2, callCond, "
+          "Builder2.CreateLoad("
+       << retTyStr << ", marg[marg.size()-1]), Constant::getNullValue("
+       << retTyStr << ")) : cubcall;\n";
+  } else {
+    os << "    auto cubcall = cast<CallInst>(Builder2.CreateCall(derivcall_"
+       << dfnc_name << ", marg, Defs));\n"
+       << "    Value *resval = cublasv2 ? (Value*)Builder2.CreateLoad("
+       << retTyStr << ", marg[marg.size()-1]) : (Value*)cubcall;\n";
+  }
+  os << "    SmallVector<Value*, 1> resvec(1, to_blas_fp_callconv("
+        "Builder2, resval, "
+     << retByRefStr << ", " << retBlasTyStr
+     << ", allocationBuilder, \"blascall\"));\n"
+     << "    resvec;\n";
+  os << " })\n";
+}
+
 void rev_call_arg(bool forward, const DagInit *ruleDag,
                   const TGPattern &pattern, size_t pos, raw_ostream &os,
                   const StringMap<Twine> &vars) {
@@ -945,10 +1117,20 @@ void rev_call_arg(bool forward, const DagInit *ruleDag,
         const auto dim1Name = Dag->getArgNameStr(3);
         const auto dim2Name = Dag->getArgNameStr(4);
         const auto matName = Dag->getArgNameStr(0);
-        os << "{get_cached_mat_width(Builder2, ";
+        const auto matIdx = nameMap.lookup(matName);
+        const auto relDims = pattern.getRelatedLengthArgs(matIdx);
+        bool isSideSquare =
+            relDims.size() == 3 && typeMap.lookup(relDims[0]) == ArgType::side;
+        bool hasLayout =
+            typeMap.count(0) && typeMap.lookup(0) == ArgType::cblas_layout;
+        os << "(cache_" << matName
+           << " ? SmallVector<Value *, 1>{get_cached_mat_width(Builder2, ";
         rev_call_arg(forward, Dag, pattern, 1, os, vars);
         os << ", arg_" << ldName << ", arg_" << dim1Name << ", arg_" << dim2Name
-           << ", cache_" << matName << ", byRef, cublas, intType, const_one)}";
+           << ", true, byRef, cublas, intType, const_one";
+        if (hasLayout && !isSideSquare)
+          os << ", cblas ? arg_layout : nullptr";
+        os << ")} : SmallVector<Value *, 1>{arg_" << ldName << "})";
         return;
       }
       if (Def->getName() == "MatLD") {
@@ -959,7 +1141,8 @@ void rev_call_arg(bool forward, const DagInit *ruleDag,
         const auto mName = Dag->getArgNameStr(1);
         const auto nName = Dag->getArgNameStr(2);
         os << "({ Value *res = arg_" << mName << ";\n"
-           << "if (cblas) {\n"
+           << "if (cblas && arg_" << mName << " != arg_" << nName
+           << " && !isa<UndefValue>(arg_" << layoutName << ")) {\n"
            << "  Value *isRM = Builder2.CreateICmpEQ(arg_" << layoutName
            << ", ConstantInt::get(type_" << layoutName << ", 101));\n"
            << "  res = CreateSelect(Builder2, isRM, arg_" << nName << ", arg_"
@@ -989,6 +1172,111 @@ void rev_call_arg(bool forward, const DagInit *ruleDag,
         os << "{to_blas_callconv(Builder2, is_left(Builder2, arg_" << sideName
            << ", byRef, cublas), byRef, cublas, julia_decl_type, "
               "allocationBuilder, \"isleft\")}";
+        return;
+      }
+      if (Def->getName() == "BlasConj") {
+        // (BlasConj $alpha), (BlasConj $alpha, $trans), which leaves alpha as
+        // it is if trans is 'T', or (BlasConj $alpha, $trans, $ifN), which
+        // also leaves it if ifN is not 'N'.
+        if (Dag->getNumArgs() < 1 || Dag->getNumArgs() > 3)
+          PrintFatalError(pattern.getLoc(),
+                          "BlasConj takes a scalar and up to two trans flags");
+        os << "({ SmallVector<Value *, 1> carg;\n"
+           << "for (auto tmp : ";
+        rev_call_arg(forward, Dag, pattern, 0, os, vars);
+        os << ") carg.push_back(tmp);\n"
+           << "assert(carg.size() == 1);\n"
+           << "Value *unless = nullptr;\n";
+        // Each test of a flag is bound to a local: as sibling arguments of one
+        // call, the compiler would choose the order they are emitted in.
+        if (Dag->getNumArgs() >= 2) {
+          os << "if (blas.isComplex()) {\n"
+             << "  unless = is_plain_trans(Builder2, arg_"
+             << Dag->getArgNameStr(1) << ", byRef, cublas);\n";
+          if (Dag->getNumArgs() == 3)
+            os << "  Value *notN = Builder2.CreateNot(is_normal(Builder2, arg_"
+               << Dag->getArgNameStr(2) << ", byRef, cublas));\n"
+               << "  unless = Builder2.CreateOr(unless, notN);\n";
+          os << "}\n";
+        }
+        os << "SmallVector<Value *, 1> res = {blas.isComplex() ? "
+              "emitBlasConjArg(Builder2, fpType, carg[0], allocationBuilder, "
+              "\"conj\", unless) : carg[0]};\n"
+           << "res; })";
+        return;
+      }
+      if (Def->getName() == "ToComplex") {
+        if (Dag->getNumArgs() != 1)
+          PrintFatalError(pattern.getLoc(), "only 1-arg ToComplex supported");
+        os << "({ SmallVector<Value *, 1> rarg;\n"
+           << "for (auto tmp : ";
+        rev_call_arg(forward, Dag, pattern, 0, os, vars);
+        os << ") rarg.push_back(tmp);\n"
+           << "assert(rarg.size() == 1);\n"
+           << "SmallVector<Value *, 1> res = {blas.isComplex() ? "
+              "emitBlasRealToComplexArg(Builder2, fpType, realFpType, rarg[0], "
+              "byRefFloat, blasFPType, allocationBuilder, \"to.complex\") : "
+              "rarg[0]};\n"
+           << "res; })";
+        return;
+      }
+      if (Def->getName() == "PrimalRet") {
+        if (Dag->getNumArgs() != 0)
+          PrintFatalError(pattern.getLoc(), "PrimalRet takes no arguments");
+        os << "({ SmallVector<Value *, 1> pret;\n"
+           << "if (primal_ret) {\n"
+           << "  Value *kept = "
+           << (forward ? "primal_ret" : "lookup(primal_ret, Builder2)") << ";\n"
+           << "  pret.push_back(to_blas_fp_callconv(Builder2, kept, "
+           << (has_real_return(pattern.getName())
+                   ? "byRefRealFloat, blasRealFPType"
+                   : "byRefFloat, blasFPType")
+           << ", allocationBuilder, \"primal.ret\"));\n"
+           << "} else {\n"
+           << "  for (auto tmp : ";
+        emit_nested_blas_call(forward, pattern, /*callDag=*/nullptr,
+                              pattern.getName(), Dag, os, vars);
+        os << ") pret.push_back(tmp);\n"
+           << "}\n"
+           << "pret; })";
+        return;
+      }
+      if (Def->getName() == "HermTrans") {
+        if (Dag->getNumArgs() != 1)
+          PrintFatalError(pattern.getLoc(), "HermTrans takes a trans argument");
+        const auto transName = Dag->getArgNameStr(0);
+        os << "{blas.isComplex() ? conj_trans_like(Builder2, arg_" << transName
+           << ", byRef, cublas, charType, allocationBuilder, \"" << transName
+           << "\") : arg_" << transName << '}';
+        return;
+      }
+      if (Def->getName() == "trans_to_side") {
+        if (Dag->getNumArgs() != 1)
+          PrintFatalError(pattern.getLoc(),
+                          "only 1-arg trans_to_side operands supported");
+        const auto transName = Dag->getArgNameStr(0);
+        os << "({ Value *normal = is_normal(Builder2, arg_" << transName
+           << ", byRef, cublas); Value *res;\n"
+           << "if (cublas && !byRef) {\n"
+           << "  res = CreateSelect(Builder2, normal, "
+              "ConstantInt::get(type_"
+           << transName << ", 0), ConstantInt::get(type_" << transName
+           << ", 1));\n"
+           << "} else if (!byRef && type_" << transName
+           << "->isIntegerTy(32)) {\n"
+           << "  res = CreateSelect(Builder2, normal, "
+              "ConstantInt::get(type_"
+           << transName << ", 141), ConstantInt::get(type_" << transName
+           << ", 142));\n"
+           << "} else {\n"
+           << "  res = CreateSelect(Builder2, normal, "
+              "ConstantInt::get(charType, 'L'), "
+              "ConstantInt::get(charType, 'R'));\n"
+           << "}\n"
+           << "SmallVector<Value *, 1> vs = {to_blas_callconv(Builder2, res, "
+              "byRef, cublas, julia_decl_type, allocationBuilder, "
+              "\"trans_to_side."
+           << transName << "\")}; vs; })";
         return;
       }
       if (Def->getName() == "side_to_trans") {
@@ -1050,12 +1338,14 @@ void rev_call_arg(bool forward, const DagInit *ruleDag,
         PrintFatalError(Def->getLoc(), "arg not in inverted nameMap!");
       }
       auto ty = pattern.getTypeOfArg(name);
-      auto incName = pattern.getArgNames()[argPosition + 1];
-      if (ty == ArgType::vincData || ty == ArgType::mldData)
+      if (ty == ArgType::vincData || ty == ArgType::mldData) {
+        auto incName = pattern.getArgNames()[argPosition + 1];
         os << ", arg_" << incName;
-      else
-        assert(ty == ArgType::fp || ty == ArgType::ap);
-      os << "}";
+      } else {
+        assert(ty == ArgType::fp || ty == ArgType::real_fp ||
+               ty == ArgType::fp_out || ty == ArgType::ap);
+      }
+      os << '}';
       return;
     }
     if (Def->getName() == "InactiveArgSpec" ||
@@ -1088,10 +1378,14 @@ void rev_call_arg(bool forward, const DagInit *ruleDag,
 
       const auto tys = Def->getValueAsListOfStrings("tys");
       for (size_t i = 0; i < Dag->getNumArgs(); i++) {
+        bool isFP = tys[i] == "fpType";
+        bool isRealFP = tys[i] == "realFpType";
+        const char *refFlag =
+            isFP ? "byRefFloat" : (isRealFP ? "byRefRealFloat" : "byRef");
         os << "  auto subarg_" << i << " = ";
         if (op != "Select" || i == 0)
           os << "load_if_ref(Builder2, " << tys[i] << ", marg_" << i << "[marg_"
-             << i << ".size() == 1 ? 0 : i], byRef)";
+             << i << ".size() == 1 ? 0 : i], " << refFlag << ')';
         else if (op == "Select" && i == 2)
           os << "Builder2.CreateBitCast(marg_2[marg_2.size() == 1 ? 0 : i], "
                 "marg_1[marg_1.size() == 1 ? 0 : i]->getType())";
@@ -1103,12 +1397,16 @@ void rev_call_arg(bool forward, const DagInit *ruleDag,
       if (op == "FDivOrZero") {
         if (Dag->getNumArgs() != 2)
           PrintFatalError(pattern.getLoc(), "FDivOrZero takes two operands");
+        bool resRealFP = tys[0] == "realFpType";
         os << "  Value *quot = createDivision(Builder2, subarg_0, subarg_1);\n";
-        os << "  vals.push_back(to_blas_callconv(Builder2, "
-              "CreateSelect(Builder2, Builder2.CreateFCmpOEQ(subarg_1, "
-              "ConstantFP::get(subarg_1->getType(), 0.0)), "
-              "ConstantFP::get(quot->getType(), 0.0), quot), byRef, cublas, "
-              "julia_decl_type, allocationBuilder, \"FDivOrZero\"));\n"
+        os << "  Value *isZero = Builder2.CreateFCmpOEQ(subarg_1, "
+              "ConstantFP::get(subarg_1->getType(), 0.0));\n";
+        os << "  Value *sel = CreateSelect(Builder2, isZero, "
+              "ConstantFP::get(quot->getType(), 0.0), quot);\n";
+        os << "  vals.push_back(to_blas_fp_callconv(Builder2, sel, "
+           << (resRealFP ? "byRefRealFloat, blasRealFPType"
+                         : "byRefFloat, blasFPType")
+           << ", allocationBuilder, \"FDivOrZero\"));\n"
               " }\n vals; })";
         return;
       }
@@ -1135,64 +1433,8 @@ void rev_call_arg(bool forward, const DagInit *ruleDag,
       return;
     }
     if (Def->isSubClassOf("BlasCall")) {
-      const auto dfnc_name = Def->getValueAsString("s");
-      assert(get_blas_ret_ty(dfnc_name) == "fpType");
-      os << "({";
-      os << "      // BlasCall " << dfnc_name << " (Arg)\n";
-
-      rev_call_args(forward, "marg", pattern, Dag, os, dfnc_name, ArgType::fp,
-                    vars);
-
-      os << "        const auto Defs = gutils->getInvertedBundles(&call, {"
-         << ValueType_helper(pattern, /*actArg*/ 10000, Dag)
-         << "}, Builder2, /* lookup */ " << (!forward) << ");\n";
-      os << "    SmallVector<Type*, 1> tys; for (auto arg : marg) "
-            "tys.push_back(arg->getType());\n";
-
-      std::string dfnc_ret_ty = get_blas_ret_ty(dfnc_name);
-      os << "    llvm::FunctionType *FT" << dfnc_name << " = FunctionType::get("
-         << "cublasv2 ? Type::getVoidTy(fpType->getContext()) : " << dfnc_ret_ty
-         << ", tys, false);\n";
-
-      os << "    auto str_" << dfnc_name
-         << " = blas.prefix + blas.floatType + \"" << dfnc_name;
-      if (dfnc_name == "copy")
-        os << "\" + cublasv2 ? \"\" : blas.suffix;\n";
-      else
-        os << "\" + blas.suffix;\n";
-
-      os << "    auto derivcall_" << dfnc_name
-         << " = gutils->oldFunc->getParent()->getOrInsertFunction(\n"
-         << "  getRenamedPerCallingConv(called->getName(), str_" << dfnc_name
-         << "), FT" << dfnc_name << ");\n";
-
-      os << "    if (auto F = dyn_cast<Function>(derivcall_" << dfnc_name
-         << ".getCallee()))\n"
-         << "    {\n"
-         << "      F->addFnAttr(\"enzyme_math\", str_" << dfnc_name << ");\n"
-         << "      auto newF = attribute_" << dfnc_name << "(blas, F);\n"
-         << "      derivcall_" << dfnc_name << " = FunctionCallee(derivcall_"
-         << dfnc_name << ".getFunctionType(), newF);\n"
-         << "    }\n\n";
-      if (forward) {
-        os << "    Value *cubcall = callIfBlasCond(Builder2, callCond, "
-              "derivcall_"
-           << dfnc_name << ", getRenamedPerCallingConv(called->getName(), str_"
-           << dfnc_name << "), marg, Defs);\n"
-           << "    Value *resval = cublasv2 ? CreateSelect(Builder2, callCond, "
-              "Builder2.CreateLoad(fpType, marg[marg.size()-1]), "
-              "Constant::getNullValue(fpType)) : cubcall;\n";
-      } else {
-        os << "    auto cubcall = cast<CallInst>(Builder2.CreateCall(derivcall_"
-           << dfnc_name << ", marg, Defs));\n"
-           << "    Value *resval = cublasv2 ? (Value*)Builder2.CreateLoad("
-              "fpType, marg[marg.size()-1]) : (Value*)cubcall;\n";
-      }
-      os << "    SmallVector<Value*, 1> resvec(1, to_blas_fp_callconv("
-            "Builder2, resval, byRefFloat, blasFPType, allocationBuilder, "
-            "\"blascall\"));\n"
-         << "    resvec;\n";
-      os << " })\n";
+      emit_nested_blas_call(forward, pattern, Dag, Def->getValueAsString("s"),
+                            Dag, os, vars);
       return;
     }
     if (Def->getName() == "FirstUse" || Def->isSubClassOf("FirstUse")) {
@@ -1308,7 +1550,8 @@ void rev_call_arg(bool forward, const DagInit *ruleDag,
       auto ty = pattern.getTypeOfArg(name);
       auto incName = pattern.getArgNames()[argPosition + 1];
       if (ty == ArgType::vincData)
-        os << ", (cache_" << name << " ? const_one : arg_" << incName << ")";
+        os << ", (" << (pattern.cacheAfterPrimal() ? "cache_input_" : "cache_")
+           << name << " ? const_one : arg_" << incName << ')';
       else
         assert(ty == ArgType::fp || ty == ArgType::ap ||
                ty == ArgType::mldData);
@@ -1320,6 +1563,12 @@ void rev_call_arg(bool forward, const DagInit *ruleDag,
       auto val = Def->getValueAsString("value");
       os << "{to_blas_fp_callconv(Builder2, getBlasFPConstant(fpType, " << val
          << "), byRefFloat, blasFPType, allocationBuilder, \"constant.fp."
+         << val << "\")}";
+    } else if (Def->isSubClassOf("RealConstant")) {
+      auto val = Def->getValueAsString("value");
+      os << "{to_blas_fp_callconv(Builder2, ConstantFP::get(realFpType, " << val
+         << "), byRefRealFloat, blasRealFPType, allocationBuilder, "
+            "\"constant.rfp."
          << val << "\")}";
     } else if (Def->isSubClassOf("Char")) {
       auto val = Def->getValueAsString("value");
@@ -1408,6 +1657,8 @@ void rev_call_arg(bool forward, const DagInit *ruleDag,
     case ArgType::cblas_layout:
     case ArgType::len:
     case ArgType::fp:
+    case ArgType::real_fp:
+    case ArgType::fp_out:
     case ArgType::ap:
     case ArgType::trans:
     case ArgType::diag:
@@ -1510,14 +1761,8 @@ void rev_call_args(bool forward, Twine argName, const TGPattern &pattern,
   if (n != 0) {
     os << "    auto tmpF_" << func
        << " = gutils->oldFunc->getParent()->getFunction(\n"
-       << "  getRenamedPerCallingConv(called->getName(), blas.prefix + "
-          "blas.floatType + \""
-       << func;
-
-    if (func == "copy")
-      os << "\" + (cublasv2 ? \"\" : blas.suffix)));\n";
-    else
-      os << "\" + blas.suffix));\n";
+       << "  getRenamedPerCallingConv(called->getName(), blas.funcName(\""
+       << func << "\")));\n";
 
     for (int i = 0; i < n; i++)
       os << "           " << argName << ".push_back(ConstantInt::get((tmpF_"
@@ -1529,7 +1774,10 @@ void rev_call_args(bool forward, Twine argName, const TGPattern &pattern,
   os << "        }\n";
   if (ty == ArgType::fp) {
     os << "           if (cublasv2) " << argName
-       << ".push_back(Builder2.CreateAlloca(fpType));\n";
+       << ".push_back(allocationBuilder.CreateAlloca(fpType));\n";
+  } else if (ty == ArgType::real_fp) {
+    os << "           if (cublasv2) " << argName
+       << ".push_back(allocationBuilder.CreateAlloca(realFpType));\n";
   }
 }
 
@@ -1540,15 +1788,8 @@ void emit_tmp_free(const Record *Def, raw_ostream &os, StringRef builder) {
     return;
   const auto matName = args[0];
   const std::string allocName = ("mat_" + matName).str();
-  os << "    {\n"
-     << "      CallInst *freecall = CreateDealloc(" << builder << ", true_"
-     << allocName << ");\n"
-     << "      if (freecall && ident_" << allocName << ") {\n"
-     << "        freecall->setMetadata(\"enzyme_cache_free\", "
-        "MDNode::get(freecall->getContext(), {ident_"
-     << allocName << "}));\n"
-     << "      }\n"
-     << "    }\n";
+  os << "    FreeBlasTmp(" << builder << ", cublas, true_" << allocName
+     << ", ident_" << allocName << ");\n";
 }
 
 void emit_tmp_creation(const Record *Def, raw_ostream &os, StringRef builder) {
@@ -1618,21 +1859,11 @@ void emit_tmp_creation(const Record *Def, raw_ostream &os, StringRef builder) {
   }
   const auto matName = args[0];
   const std::string allocName = ("mat_" + matName).str();
-  os << "    CallInst * malloccall_" << allocName << " = nullptr;\n";
-  os << "    Value * true_" << allocName << " = CreateAllocation(" << builder
-     << ", fpType, size_" << matName << ", \"" << allocName
-     << "\", &malloccall_" << allocName << ");\n";
+  // cuBLAS takes its vectors and matrices in device memory.
   os << "    MDNode *ident_" << allocName << " = nullptr;\n"
-     << "    if (malloccall_" << allocName << ") {\n"
-     << "      ident_" << allocName << " = MDNode::getDistinct(malloccall_"
-     << allocName
-     << "->getContext(), "
-        "{ConstantAsMetadata::get(ConstantInt::getTrue(malloccall_"
-     << allocName << "->getContext()))});\n"
-     << "      malloccall_" << allocName
-     << "->setMetadata(\"enzyme_cache_alloc\", MDNode::get(malloccall_"
-     << allocName << "->getContext(), {ident_" << allocName << "}));\n"
-     << "    }\n";
+     << "    Value * true_" << allocName << " = CreateBlasTmp(" << builder
+     << ", allocationBuilder, cublas, fpType, size_" << matName << ", \""
+     << allocName << "\", ident_" << allocName << ");\n";
   os << "    Value * " << allocName << " = true_" << allocName << ";\n"
      << "    if (type_vec_like->isIntegerTy()) {\n"
      << "      " << allocName << " = " << builder << ".CreatePtrToInt("
@@ -1696,7 +1927,134 @@ void emit_if_rule_condition(const TGPattern &pattern, const DagInit *ruleDag,
   os << ") {\n";
 }
 
-static bool containsDef(const DagInit *dag, StringRef name) {
+// The derivative code only obtains the shadow of an argument where it uses
+// it, as the shadow need not exist otherwise. Each use is described by the
+// arguments that all have to be active for the code that makes it to be
+// emitted.
+using ShadowUses = std::vector<std::set<std::string>>;
+
+static bool compareShadowUse(const std::set<std::string> &lhs,
+                             const std::set<std::string> &rhs) {
+  return lhs.size() != rhs.size() ? lhs.size() < rhs.size() : lhs < rhs;
+}
+
+// Forward mode: a call is emitted if the arguments whose shadows it names, and
+// those required by the GuardedSeqs around it, are all active.
+static void collectFwdShadowUses(const TGPattern &pattern, const DagInit *dag,
+                                 StringRef argName,
+                                 const std::set<std::string> &req,
+                                 ShadowUses &uses) {
+  const Record *Def = cast<DefInit>(dag->getOperator())->getDef();
+  // A shadow outside of a call is taken to be used whenever it is active.
+  if (Def->getName() == "Shadow" || Def->isSubClassOf("Shadow") ||
+      Def->isSubClassOf("BlasCall") || Def->isSubClassOf("BlasDot") ||
+      Def->isSubClassOf("FrobInnerProd") || Def->isSubClassOf("BlasHelper")) {
+    StringSet<> seen;
+    if_rule_condition_inner(pattern, dag, "", "", nulls(), seen);
+    std::set<std::string> names = req;
+    for (StringRef name : seen.keys())
+      names.insert(name.str());
+    // The guard of a call inspects the shadow of its scalar if it is active.
+    if (Def->isSubClassOf("BlasCall") &&
+        !Def->getValueAsString("guardFlag").empty() &&
+        Def->getValueAsString("guardScalar") == argName)
+      names.insert(argName.str());
+    if (names.count(argName.str()))
+      uses.push_back(std::move(names));
+    return;
+  }
+  std::set<std::string> subReq = req;
+  if (Def->isSubClassOf("GuardedSeq"))
+    for (StringRef name : Def->getValueAsListOfStrings("req"))
+      subReq.insert(name.str());
+  for (const Init *arg : dag->getArgs())
+    if (auto *sub = dyn_cast<DagInit>(arg))
+      collectFwdShadowUses(pattern, sub, argName, subReq, uses);
+}
+
+// Reverse mode: the rule of an argument is emitted if that argument and the
+// arguments whose shadows the rule names are all active. Scalars are left out,
+// as the shadow of a scalar is not obtained in reverse mode.
+static void collectRevShadowUses(const TGPattern &pattern, StringRef argName,
+                                 ShadowUses &uses) {
+  const auto nameVec = pattern.getArgNames();
+  for (const Rule &rule : pattern.getRules()) {
+    StringSet<> seen;
+    if_rule_condition_inner(pattern, rule.getRuleDag(), "", "", nulls(), seen);
+    if (!seen.count(argName))
+      continue;
+    std::set<std::string> names = {nameVec[rule.getHandledArgIdx()]};
+    for (StringRef name : seen.keys()) {
+      const ArgType ty = pattern.getTypeOfArg(name);
+      if (isVecLikeArg(ty) || ty == ArgType::fp_out)
+        names.insert(name.str());
+    }
+    uses.push_back(std::move(names));
+  }
+}
+
+// The condition, over the active_<arg> variables, under which the derivative
+// code of pattern uses the shadow of argName ("false" if it never does): in
+// forward mode in the calls of ArgDuals, in reverse mode in the rules of
+// ArgDerivatives. The differential use analysis reports shadows as needed
+// under the same condition.
+std::string shadowUseCond(const TGPattern &pattern, StringRef argName,
+                          bool forward) {
+  ShadowUses uses;
+  if (forward)
+    collectFwdShadowUses(pattern, pattern.getDuals(), argName, {}, uses);
+  else
+    collectRevShadowUses(pattern, argName, uses);
+
+  // Smallest first, to drop the uses that another one implies.
+  llvm::sort(uses, compareShadowUse);
+  ShadowUses minimal;
+  for (const auto &use : uses) {
+    bool implied = false;
+    for (const auto &other : minimal) {
+      if (std::includes(use.begin(), use.end(), other.begin(), other.end())) {
+        implied = true;
+        break;
+      }
+    }
+    if (!implied)
+      minimal.push_back(use);
+  }
+
+  if (minimal.empty())
+    return "false";
+  std::string res;
+  for (const auto &use : minimal) {
+    std::string term;
+    for (const std::string &name : use)
+      term += (term.empty() ? "active_" : " && active_") + name;
+    if (use.size() > 1 && minimal.size() > 1)
+      term = "(" + term + ")";
+    res += (res.empty() ? "" : " || ") + term;
+  }
+  // A single variable is left as it is.
+  const bool simple = minimal.size() == 1 && minimal.front().size() == 1;
+  return simple ? res : "(" + res + ")";
+}
+
+// Emits d_<name>, the shadow of an argument, which is null unless the
+// derivative code uses it.
+static void emit_shadow(const TGPattern &pattern, StringRef name, bool forward,
+                        raw_ostream &os) {
+  const std::string cond = shadowUseCond(pattern, name, forward);
+  os << "    Value *d_" << name << " = ";
+  if (cond == "false") {
+    os << "nullptr;\n";
+    return;
+  }
+  std::string shadow =
+      ("gutils->invertPointerM(orig_" + name + ", Builder2)").str();
+  if (!forward)
+    shadow = "lookup(" + shadow + ", Builder2)";
+  os << cond << '\n' << "     ? " << shadow << '\n' << "     : nullptr;\n";
+}
+
+bool containsDef(const DagInit *dag, StringRef name) {
   auto *Def = cast<DefInit>(dag->getOperator())->getDef();
   if (Def->getName() == name || Def->isSubClassOf(name))
     return true;
@@ -1789,8 +2147,8 @@ void emit_dag(const StringMap<TGPattern> &patternMap, bool forward,
     if (forward)
       emit_if_rule_condition(pattern, ruleDag, "", "      ", os);
     const auto dfnc_name = Def->getValueAsString("s");
-    auto ty =
-        get_blas_ret_ty(dfnc_name) == "fpType" ? ArgType::fp : ArgType::len;
+    auto ty = get_blas_ret_arg_ty(dfnc_name);
+    const char *retTyStr = ty == ArgType::real_fp ? "realFpType" : "fpType";
     os << "        {\n";
     if (forward)
       emit_fwd_call_cond(pattern, ruleDag, condVar, os);
@@ -1833,13 +2191,8 @@ void emit_dag(const StringMap<TGPattern> &patternMap, bool forward,
        << "cublasv2 ? Type::getVoidTy(fpType->getContext()) : " << dfnc_ret_ty
        << ", tys, false);\n";
 
-    // trmm_oop is the trmm of the cuBLAS C API.
-    os << "    auto str_" << dfnc_name << " = blas.prefix + blas.floatType + \""
-       << (dfnc_name == "trmm_oop" ? "trmm" : dfnc_name) << "\" + ";
-    if (dfnc_name == "copy")
-      os << "(cublasv2 ? \"\" : blas.suffix);\n";
-    else
-      os << "blas.suffix;\n";
+    os << "    auto str_" << dfnc_name << " = blas.funcName(\"" << dfnc_name
+       << "\");\n";
 
     os << "    auto derivcall_" << dfnc_name
        << " = gutils->oldFunc->getParent()->getOrInsertFunction(\n"
@@ -1862,27 +2215,115 @@ void emit_dag(const StringMap<TGPattern> &patternMap, bool forward,
       os << "    Value *cubcall = callIfBlasCond(Builder2, callCond, derivcall_"
          << dfnc_name << ", getRenamedPerCallingConv(called->getName(), str_"
          << dfnc_name << "), " << argPrefix << ", Defs);\n";
-      if (ty == ArgType::fp && !resultVarName.isTriviallyEmpty()) {
+      if ((ty == ArgType::fp || ty == ArgType::real_fp) &&
+          !resultVarName.isTriviallyEmpty()) {
         os << "    " << resultVarName << " = cubcall;\n";
         os << "    if (cublasv2) " << resultVarName
-           << " = CreateSelect(Builder2, callCond, "
-              "Builder2.CreateLoad(fpType, "
-           << argPrefix << "[" << argPrefix
-           << ".size()-1]), Constant::getNullValue(fpType));\n";
+           << " = CreateSelect(Builder2, callCond, Builder2.CreateLoad("
+           << retTyStr << ", " << argPrefix << '[' << argPrefix
+           << ".size()-1]), Constant::getNullValue(" << retTyStr << "));\n";
       }
     } else {
       os << "    auto cubcall = cast<CallInst>(Builder2.CreateCall(derivcall_"
          << dfnc_name << ", " << argPrefix << ", Defs));\n";
-      if (ty == ArgType::fp && !resultVarName.isTriviallyEmpty()) {
+      if ((ty == ArgType::fp || ty == ArgType::real_fp) &&
+          !resultVarName.isTriviallyEmpty()) {
         os << "        " << resultVarName << " = cubcall;\n";
         os << "         if (cublasv2) " << resultVarName
-           << " = Builder2.CreateLoad(fpType, " << argPrefix << "[" << argPrefix
-           << ".size()-1]);\n";
+           << " = Builder2.CreateLoad(" << retTyStr << ", " << argPrefix << '['
+           << argPrefix << ".size()-1]);\n";
       }
     }
     if (forward)
       os << "      }\n";
 
+    if (!forward && !runtimeChecked)
+      emit_runtime_continue(ruleDag, argName, "        ", "Builder2", os);
+    os << "        }\n";
+    if (forward)
+      os << "        }\n";
+    return;
+  }
+  if (Def->isSubClassOf("BlasDot")) {
+    const bool isConj = Def->getValueAsBit("isConj");
+    const bool realPart = Def->getValueAsBit("realPart");
+    if (forward)
+      emit_if_rule_condition(pattern, ruleDag, "", "      ", os);
+    os << "        {\n";
+    if (forward)
+      emit_fwd_call_cond(pattern, ruleDag, condVar, os);
+    if (!forward && !runtimeChecked)
+      emit_runtime_condition(ruleDag, argName, "        ", "Builder2", os);
+    os << "      // BlasDot\n";
+    os << "      if (blas.isComplex()) {\n";
+    rev_call_args(forward, argPrefix, pattern, ruleDag, os, "", ArgType::len,
+                  vars);
+    os << "        const auto Defs = gutils->getInvertedBundles(&call, {"
+       << ValueType_helper(pattern, actArg, ruleDag)
+       << "}, Builder2, /* lookup */ " << (!forward) << ");\n";
+    os << "        Value *dotres = ";
+    if (realPart)
+      os << "callRealDotC(Builder2, blas, called->getName(), blasFPType, "
+            "blasIntType, type_vec_like, ArrayRef<Value *>("
+         << argPrefix << "), Defs" << (forward ? ", callCond" : "") << ");\n";
+    else
+      os << "callDotC(Builder2, blas, called->getName(), blasFPType, "
+            "blasIntType, type_vec_like, ArrayRef<Value *>("
+         << argPrefix << "), Defs, " << (isConj ? "true" : "false")
+         << (forward ? ", callCond" : "") << ");\n";
+    if (!resultVarName.isTriviallyEmpty())
+      os << "        " << resultVarName << " = dotres;\n";
+    os << "      } else {\n";
+    auto calleeIt = patternMap.find("dot");
+    const TGPattern *callee =
+        calleeIt != patternMap.end() ? &calleeIt->second : nullptr;
+    rev_call_args(forward, argPrefix, pattern, ruleDag, os, "dot", ArgType::fp,
+                  vars, callee);
+    os << "        const auto Defs = gutils->getInvertedBundles(&call, {"
+       << ValueType_helper(pattern, actArg, ruleDag)
+       << "}, Builder2, /* lookup */ " << (!forward) << ");\n";
+    os << "        SmallVector<Type*, 1> tys; for (auto arg : " << argPrefix
+       << ") tys.push_back(arg->getType());\n";
+    os << "        llvm::FunctionType *FTdot = FunctionType::get("
+       << "cublasv2 ? Type::getVoidTy(fpType->getContext()) : fpType, tys, "
+          "false);\n";
+    os << "        auto str_dot = blas.funcName(\"dot\");\n";
+    os << "        auto derivcall_dot = "
+          "gutils->oldFunc->getParent()->getOrInsertFunction("
+          "getRenamedPerCallingConv(called->getName(), str_dot), FTdot);\n";
+    os << "        if (auto F = dyn_cast<Function>(derivcall_dot.getCallee())) "
+          "{\n"
+       << "          F->addFnAttr(\"enzyme_math\", str_dot);\n"
+       << "          auto newF = attribute_dot(blas, F);\n"
+       << "          derivcall_dot = "
+          "FunctionCallee(derivcall_dot.getFunctionType(), newF);\n"
+       << "        }\n";
+    if (forward) {
+      os << "        Value *cubcall = callIfBlasCond(Builder2, callCond, "
+            "derivcall_dot, getRenamedPerCallingConv(called->getName(), "
+            "str_dot), "
+         << argPrefix << ", Defs);\n";
+      if (!resultVarName.isTriviallyEmpty()) {
+        os << "        " << resultVarName << " = cubcall;\n"
+           << "        if (cublasv2) " << resultVarName
+           << " = CreateSelect(Builder2, callCond, Builder2.CreateLoad(fpType, "
+           << argPrefix << '[' << argPrefix
+           << ".size()-1]), Constant::getNullValue(fpType));\n";
+      }
+    } else {
+      os << "        auto cubcall = "
+            "cast<CallInst>(Builder2.CreateCall(derivcall_dot, "
+         << argPrefix << ", Defs));\n";
+      if (!resultVarName.isTriviallyEmpty()) {
+        os << "        " << resultVarName << " = cubcall;\n"
+           << "        if (cublasv2) " << resultVarName
+           << " = Builder2.CreateLoad(fpType, " << argPrefix << '[' << argPrefix
+           << ".size()-1]);\n";
+      }
+    }
+    os << "      }\n";
+    if (forward)
+      os << "      }\n";
     if (!forward && !runtimeChecked)
       emit_runtime_continue(ruleDag, argName, "        ", "Builder2", os);
     os << "        }\n";
@@ -1929,6 +2370,35 @@ void emit_dag(const StringMap<TGPattern> &patternMap, bool forward,
     return;
   }
 
+  if (Def->getName() == "IfComplex") {
+    assert(ruleDag->getNumArgs() == 2 &&
+           "IfComplex expects (complexDag, realDag)");
+    os << "        {\n"
+       << "      // IfComplex\n"
+       << "      if (blas.isComplex()) {\n";
+    emit_dag(patternMap, forward, resultVarName,
+             cast<DagInit>(ruleDag->getArg(0)), argPrefix + "_c", os, argName,
+             actArg, pattern, runtimeChecked, vars, condVar);
+    os << "      } else {\n";
+    emit_dag(patternMap, forward, resultVarName,
+             cast<DagInit>(ruleDag->getArg(1)), argPrefix + "_r", os, argName,
+             actArg, pattern, runtimeChecked, vars, condVar);
+    os << "      }\n"
+       << "        }\n";
+    return;
+  }
+
+  if (Def->getName() == "BlasConj") {
+    assert(ruleDag->getNumArgs() == 1 && "BlasConj expects 1 argument");
+    emit_dag(patternMap, forward, resultVarName,
+             cast<DagInit>(ruleDag->getArg(0)), argPrefix + "_conj", os,
+             argName, actArg, pattern, runtimeChecked, vars, condVar);
+    os << "      if (" << resultVarName << " && blas.isComplex())\n"
+       << "        " << resultVarName << " = emitBlasConj(Builder2, "
+       << resultVarName << ");\n";
+    return;
+  }
+
   if (Def->isSubClassOf("Seq")) {
     os << "        {\n";
     os << "      // Seq\n";
@@ -1967,8 +2437,11 @@ void emit_dag(const StringMap<TGPattern> &patternMap, bool forward,
   // which is given the arguments of the rule.
   if (Def->isSubClassOf("BlasHelper")) {
     StringRef helper = Def->getValueAsString("fn");
+    const bool returnsScalar = Def->getValueAsBit("returnsScalar");
     if (forward)
       emit_if_rule_condition(pattern, ruleDag, "", "      ", os);
+    if (Def->getValueAsBit("complexOnly"))
+      os << "        if (blas.isComplex())\n";
     os << "        {\n";
     os << "      // " << helper << "\n";
     if (forward)
@@ -1980,10 +2453,16 @@ void emit_dag(const StringMap<TGPattern> &patternMap, bool forward,
     os << "        const auto Defs = gutils->getInvertedBundles(&call, {"
        << ValueType_helper(pattern, actArg, ruleDag)
        << "}, Builder2, /* lookup */ " << (!forward) << ");\n";
-    os << "        " << helper
+    os << "        ";
+    if (returnsScalar && !resultVarName.isTriviallyEmpty())
+      os << resultVarName << " = ";
+    os << helper
        << "(Builder2, blas, called->getName(), blasFPType, blasIntType, "
           "type_vec_like, ArrayRef<Value *>("
-       << argPrefix << "), Defs" << (forward ? ", callCond" : "") << ");\n";
+       << argPrefix << "), Defs";
+    for (StringRef c : Def->getValueAsListOfStrings("consts"))
+      os << ", " << c;
+    os << (forward ? ", callCond" : "") << ");\n";
     if (forward)
       os << "      }\n";
     if (!forward && !runtimeChecked)
@@ -2119,9 +2598,10 @@ void emit_dag(const StringMap<TGPattern> &patternMap, bool forward,
     // The quotient is zero, and the denominator is not evaluated, in the lanes
     // in which the numerator's call is skipped.
     const Record *numDef = cast<DefInit>(sub_Num->getOperator())->getDef();
-    if (!numDef->isSubClassOf("BlasCall"))
-      PrintFatalError(pattern.getLoc(),
-                      "BFDiv is only implemented for a BlasCall numerator");
+    if (!numDef->isSubClassOf("BlasCall") && !numDef->isSubClassOf("BlasDot"))
+      PrintFatalError(
+          pattern.getLoc(),
+          "BFDiv is only implemented for a BlasCall or BlasDot numerator");
     os << "      Value *subnum = nullptr;\n";
     os << "      Value *subdenom = nullptr;\n";
     emit_fwd_call_cond(pattern, sub_Num, condVar, os, divCond);
@@ -2137,20 +2617,28 @@ void emit_dag(const StringMap<TGPattern> &patternMap, bool forward,
     rev_call_arg(forward, ruleDag, pattern, 1, os, vars);
     os << ") subdenomar.push_back(item);\n";
     os << "           assert(subdenomar.size() == 1);\n";
+    os << "           Type *divTy = subnum->getType();\n";
+    os << "           bool divByRef = (divTy == realFpType) ? byRefRealFloat "
+          ": byRefFloat;\n";
     os << "           subdenom = subdenomar[0];\n";
-    os << "           subdenom = load_if_ref(Builder2, fpType, subdenom, "
-          "byRefFloat);\n";
+    os << "           subdenom = load_if_ref(Builder2, divTy, subdenom, "
+          "divByRef);\n";
     os << "           assert(subnum);\n";
     os << "           assert(subdenom);\n";
     os << resultVarName << " = createDivision(Builder2, subnum, subdenom);\n";
-    if (ZeroOnZeroDivisor)
-      os << resultVarName << " = CreateSelect(Builder2, "
-         << "Builder2.CreateFCmpOEQ(subdenom, ConstantFP::get(fpType, 0.0)), "
-         << "ConstantFP::get(fpType, 0.0), " << resultVarName << ");\n";
+    if (ZeroOnZeroDivisor) {
+      os << "           Value *isZeroDenom = Builder2.CreateFCmpOEQ(subdenom, "
+            "ConstantFP::get(divTy, 0.0));\n";
+      os << resultVarName
+         << " = CreateSelect(Builder2, isZeroDenom, ConstantFP::get(divTy, "
+            "0.0), "
+         << resultVarName << ");\n";
+    }
     os << resultVarName << " = CreateSelect(Builder2, " << divCond << ", "
-       << resultVarName << ", Constant::getNullValue(fpType));\n";
-    os << "         } else " << resultVarName
-       << " = Constant::getNullValue(fpType);\n";
+       << resultVarName << ", Constant::getNullValue(divTy));\n";
+    os << "         } else " << resultVarName << " = Constant::getNullValue("
+       << (has_real_return(pattern.getName()) ? "realFpType" : "fpType")
+       << ");\n";
     os << "        }\n";
     return;
   }
@@ -2234,9 +2722,7 @@ void emit_fwd_rewrite_rules(const StringMap<TGPattern> &patternMap,
                             const TGPattern &pattern, raw_ostream &os) {
   os << "  /* fwd-rewrite */                                 \n"
      << "  if (Mode == DerivativeMode::ForwardMode ||        \n"
-     << "      Mode == DerivativeMode::ForwardModeSplit) {   \n"
-     << "                                                    \n"
-     << "    auto callval = call.getCalledOperand();       \n\n";
+     << "      Mode == DerivativeMode::ForwardModeSplit) {   \n\n";
 
   // just make this const one available now to have less variable name repition
   os << "Value * const_one = to_blas_callconv(Builder2, "
@@ -2248,23 +2734,9 @@ void emit_fwd_rewrite_rules(const StringMap<TGPattern> &patternMap,
   const auto activeArgs = pattern.getActiveArgs();
   for (auto inputType : inputTypes) {
     auto ty = inputType.second;
-    if (isVecLikeArg(ty)) {
-      const auto name = nameVec[inputType.first];
-      os << "    Value *d_" << name << " = active_" << name << "\n"
-         << "     ? gutils->invertPointerM(orig_" << name << ", Builder2)\n"
-         << "     : nullptr;\n";
-    }
-    if (ty == ArgType::fp) {
-      const auto name = nameVec[inputType.first];
-      os << "    Value *d_" << name
-         << " = Constant::getNullValue(gutils->getShadowType(fpType));\n";
-      os << "    if (Mode == DerivativeMode::ForwardMode || Mode == "
-            "DerivativeMode::ForwardModeSplit) {\n";
-      os << "      d_" << name << " = active_" << name << "\n"
-         << "     ? gutils->invertPointerM(orig_" << name << ", Builder2)\n"
-         << "     : nullptr;\n";
-      os << "    }\n";
-    }
+    if (isVecLikeArg(ty) || ty == ArgType::fp_out || ty == ArgType::fp ||
+        ty == ArgType::real_fp)
+      emit_shadow(pattern, nameVec[inputType.first], /*forward*/ true, os);
   }
 
   auto duals = pattern.getDuals();
@@ -2277,9 +2749,32 @@ void emit_fwd_rewrite_rules(const StringMap<TGPattern> &patternMap,
       os << "    Builder2.SetInsertPoint(afterPrimal);\n";
     }
   }
+  // Past the placeholder of the call's shadow, which setDiffe erases.
+  if (containsDef(duals, "PrimalRet"))
+    os << "    if (primal_ret)\n"
+       << "      Builder2.SetInsertPoint(gutils->getFirstNonPHIOrPlaceholder(\n"
+       << "          newCall->getNextNode()));\n";
+
+  const bool activeRet =
+      has_active_return(pattern.getName()) && hasActiveFwdRule(pattern);
+  const char *retTyStr =
+      has_real_return(pattern.getName()) ? "realFpType" : "fpType";
+  if (activeRet) {
+    os << "    Value *orig_cublas_res = nullptr;\n"
+       << "    Value *d_cublas_res = nullptr;\n"
+       << "    if (cublasv2) {\n"
+       << "      orig_cublas_res = call.getArgOperand(" << inputTypes.size()
+       << " + offset);\n"
+       << "      if (!gutils->isConstantValue(orig_cublas_res))\n"
+       << "        d_cublas_res = gutils->invertPointerM(orig_cublas_res, "
+          "Builder2);\n"
+       << "    }\n";
+  }
 
   os << "    Value *dres = applyChainRule(\n"
-     << "        call.getType(), Builder2,\n"
+     << "        "
+     << (activeRet ? "cublasv2 ? Type::getVoidTy(call.getContext()) : " : "")
+     << "call.getType(), Builder2,\n"
      << "        [&](";
   bool first = true;
   for (auto activeArg : activeArgs) {
@@ -2287,11 +2782,25 @@ void emit_fwd_rewrite_rules(const StringMap<TGPattern> &patternMap,
     os << ((first) ? "" : ", ") << "Value *d_" << name;
     first = false;
   }
+  if (activeRet) {
+    os << ((first) ? "" : ", ") << "Value *d_cublas_res";
+    first = false;
+  }
   os << "  ) {\n"
      << "      Value *dres = nullptr;\n";
   if (hasActiveFwdRule(pattern)) {
     os << "      Value *rtCond = Builder2.getTrue();\n"
        << "      (void)rtCond;\n";
+    if (activeRet) {
+      os << "      if (cublasv2) {\n"
+         << "        if (!d_cublas_res)\n"
+         << "          rtCond = Builder2.getFalse();\n"
+         << "        else if (gutils->runtimeActivity)\n"
+         << "          rtCond = Builder2.CreateICmpNE(d_cublas_res, "
+            "gutils->getNewFromOriginal(orig_cublas_res), "
+            "\"rt.active.res\");\n"
+         << "      }\n";
+    }
     // With runtime activity, an argument is inactive in the lanes in which its
     // shadow is the argument itself. The original argument is compared, as
     // arg_<name> may by now be a cached copy. Scalars passed by value have no
@@ -2299,9 +2808,13 @@ void emit_fwd_rewrite_rules(const StringMap<TGPattern> &patternMap,
     for (auto activeArg : activeArgs) {
       auto name = nameVec[activeArg];
       auto ty = inputTypes.lookup(activeArg);
+      const char *refGuard =
+          ty == ArgType::fp
+              ? " && byRefFloat"
+              : (ty == ArgType::real_fp ? " && byRefRealFloat" : "");
       os << "      Value *lane_active_" << name << " = Builder2.getTrue();\n"
-         << "      if (gutils->runtimeActivity && d_" << name
-         << (ty == ArgType::fp ? " && byRefFloat" : "") << ")\n"
+         << "      if (gutils->runtimeActivity && d_" << name << refGuard
+         << ")\n"
          << "        lane_active_" << name << " = Builder2.CreateICmpNE(d_"
          << name << ", gutils->getNewFromOriginal(orig_" << name
          << "), \"rt.active." << name << "\");\n"
@@ -2313,8 +2826,26 @@ void emit_fwd_rewrite_rules(const StringMap<TGPattern> &patternMap,
   emit_dag(patternMap, /*forward*/ true, "dres", duals, "args", os, "",
            /*actArg*/ -1, pattern, /*runtimeChecked*/ false, vars, "rtCond");
 
+  if (activeRet) {
+    os << "      if (cublasv2) {\n"
+       << "        if (d_cublas_res) {\n"
+       << "          Value *resVal = dres ? dres : Constant::getNullValue("
+       << retTyStr << ");\n"
+       << "          const Align resAlign(std::min<uint64_t>("
+          "gutils->oldFunc->getParent()->getDataLayout().getTypeAllocSize("
+          "realFpType), 8));\n"
+       << "          storeIfBlasCond(Builder2, rtCond, resVal, d_cublas_res, "
+          "resAlign);\n"
+       << "        }\n"
+       << "        return static_cast<Value *>(nullptr);\n"
+       << "      }\n";
+  }
   os << "      if (!dres && !call.getType()->isVoidTy()) dres = "
-        "Constant::getNullValue(call.getType());\n";
+        "Constant::getNullValue(call.getType());\n"
+     << "      if (dres && !call.getType()->isVoidTy() && dres->getType() != "
+        "call.getType())\n"
+     << "        dres = convertComplexReturn(Builder2, dres, "
+        "call.getType());\n";
   os << "      return dres;\n"
      << "    },\n"
      << "    ";
@@ -2324,9 +2855,18 @@ void emit_fwd_rewrite_rules(const StringMap<TGPattern> &patternMap,
     os << ((first) ? "" : ", ") << "d_" + nameVec[activeArg];
     first = false;
   }
+  if (activeRet) {
+    os << ((first) ? "" : ", ") << "d_cublas_res";
+    first = false;
+  }
   os << ");\n";
-  os << "    if (!gutils->isConstantValue(&call))\n";
+  os << "    if (" << (activeRet ? "!cublasv2 && " : "")
+     << "!gutils->isConstantValue(&call))\n";
   os << "      setDiffe(&call, dres, Builder2);\n";
+  if (containsDef(duals, "AfterPrimal")) {
+    os << "    if (Mode == DerivativeMode::ForwardModeSplit)\n"
+       << "      Builder2.SetInsertPoint(afterPrimal);\n";
+  }
   os << "  }\n";
 }
 
@@ -2350,20 +2890,24 @@ void emit_rev_rewrite_rules(const StringMap<TGPattern> &patternMap,
      << "  if (Mode == DerivativeMode::ReverseModeCombined ||\n"
      << "      Mode == DerivativeMode::ReverseModeGradient) {\n";
 
-  os << "    if (blas.isComplex()) {\n"
-     << "      std::string s;\n"
-     << "      llvm::raw_string_ostream ss(s);\n"
-     << "      ss << \"" << pattern.getName() << "\" << \"\\n\";\n"
-     << "      ss << \"Complex inputs not yet supported in reverse mode for "
-        "BLAS calls\" << "
-        "\"\\n\";\n"
-     << "      EmitNoDerivativeError(ss.str(), call, gutils, Builder2);\n"
-     << "    }\n";
+  if (!pattern.supportsComplexReverse()) {
+    os << "    if (blas.isComplex()) {\n"
+       << "      std::string s;\n"
+       << "      llvm::raw_string_ostream ss(s);\n"
+       << "      ss << \"" << pattern.getName() << "\" << \"\\n\";\n"
+       << "      ss << \"Complex inputs not yet supported in reverse mode for "
+          "BLAS calls\" << "
+          "\"\\n\";\n"
+       << "      EmitNoDerivativeError(ss.str(), call, gutils, Builder2);\n"
+       << "    } else {\n";
+  }
 
+  const char *retTyStr =
+      has_real_return(pattern.getName()) ? "realFpType" : "fpType";
   os << "    Value *alloc = nullptr;\n"
      << "    if (byRef && !cublasv2) {\n"
-     << "      alloc = allocationBuilder.CreateAlloca(fpType, nullptr, "
-        "\"ret\");\n"
+     << "      alloc = allocationBuilder.CreateAlloca(" << retTyStr
+     << ", nullptr, \"ret\");\n"
      << "    }\n\n";
 
   if (hasDiffeRetVal) {
@@ -2375,13 +2919,12 @@ void emit_rev_rewrite_rules(const StringMap<TGPattern> &patternMap,
   for (size_t i = 0; i < nameVec.size(); i++) {
     const auto name = nameVec[i];
     const auto ty = typeMap.lookup(i);
-    if (isVecLikeArg(ty)) {
-      os << "    Value *d_" << name << " = active_" << name << "\n"
-         << "     ? lookup(gutils->invertPointerM(orig_" << name
-         << ", Builder2), Builder2)\n"
-         << "     : nullptr;\n";
+    if (isVecLikeArg(ty) || ty == ArgType::fp_out) {
+      emit_shadow(pattern, name, /*forward*/ false, os);
     } else if (ty == ArgType::fp) {
       os << "    Value *d_" << name << " = UndefValue::get(fpType);\n";
+    } else if (ty == ArgType::real_fp) {
+      os << "    Value *d_" << name << " = UndefValue::get(realFpType);\n";
     }
   }
 
@@ -2391,7 +2934,11 @@ void emit_rev_rewrite_rules(const StringMap<TGPattern> &patternMap,
     const auto name = nameVec[i];
     const auto ty = typeMap.lookup(i);
     // those do have special handling
-    if (ty != ArgType::cblas_layout) {
+    if (ty == ArgType::cblas_layout) {
+      os << "    if (cblas && arg_" << name << ")\n"
+         << "      arg_" << name << " = lookup(arg_" << name
+         << ", Builder2);\n";
+    } else {
       os << "    if (!cache_" << name << " && need_" << name << ")\n"
          << "      arg_" << name << " = lookup(arg_" << name
          << ", Builder2);\n";
@@ -2425,7 +2972,7 @@ void emit_rev_rewrite_rules(const StringMap<TGPattern> &patternMap,
     const auto ty = typeMap.lookup(arg);
     // We don't pass in shadows of fp values,
     // we just create and struct-return the shadows
-    if (ty == ArgType::fp)
+    if (ty == ArgType::fp || ty == ArgType::real_fp)
       continue;
     os << ((first) ? "" : ", ") << "Value *"
        << "d_" + name;
@@ -2439,6 +2986,9 @@ void emit_rev_rewrite_rules(const StringMap<TGPattern> &patternMap,
 
   if (hasDiffeRetVal) {
     os << ((first) ? "" : ", ") << "Value *dif) {\n"
+       << "        if (!cublasv2 && dif->getType() != " << retTyStr << ")\n"
+       << "          dif = convertComplexReturn(Builder2, dif, " << retTyStr
+       << ");\n"
        << "        if (byRef && !cublasv2) {\n"
        << "          Builder2.CreateStore(dif, alloc);\n"
        << "          dif = alloc;\n"
@@ -2493,21 +3043,32 @@ void emit_rev_rewrite_rules(const StringMap<TGPattern> &patternMap,
     StringMap<Twine> vars;
     emit_dag(patternMap, /*forward*/ false, "toadd", ruleDag, "args1", os, name,
              actArg, pattern, /*runtimeChecked*/ false, vars);
-    if (ty == ArgType::fp) {
+    if (ty == ArgType::fp || ty == ArgType::real_fp) {
+      const char *valTy = ty == ArgType::real_fp ? "realFpType" : "fpType";
+      const char *refFlag =
+          ty == ArgType::real_fp ? "byRefRealFloat" : "byRefFloat";
       os << "        if (toadd) {\n";
       os << "          IRBuilder <>Builder3(&call);\n";
       os << "          Builder3.setFastMathFlags(getFast());\n";
       os << "          if (auto I = dyn_cast<Instruction>(toadd)) "
             "Builder3.SetInsertPoint(I->getNextNode() ? I->getNextNode() : "
             "I);\n";
-      os << "          if (byRefFloat) {\n"
-         << "            ((DiffeGradientUtils *)gutils)"
-         << "->addToInvertedPtrDiffe(&call, nullptr, fpType, 0, "
-         << "(called->getParent()->getDataLayout().getTypeSizeInBits(fpType)/"
-            "8), orig_"
-         << name
-         << ", toadd, (isa<Instruction>(toadd) && "
-            "cast<Instruction>(toadd)->getNextNode()) ? Builder3 : Builder2);\n"
+      os << "          if (" << refFlag << ") {\n"
+         << "            const DataLayout &DL = "
+            "called->getParent()->getDataLayout();\n"
+         << "            ((DiffeGradientUtils *)gutils)\n"
+         << "                ->addToInvertedPtrDiffe(\n"
+         << "                    &call, nullptr, " << valTy << ", 0,\n"
+         << "                    DL.getTypeSizeInBits(" << valTy
+         << ") / 8, orig_" << name << ", toadd,\n"
+         << "                    (isa<Instruction>(toadd) &&\n"
+         << "                     cast<Instruction>(toadd)->getNextNode())\n"
+         << "                        ? Builder3\n"
+         << "                        : Builder2,\n"
+         << "                    " << valTy << "->isVectorTy()\n"
+         << "                        ? MaybeAlign(DL.getABITypeAlign(" << valTy
+         << "->getScalarType()))\n"
+         << "                        : MaybeAlign());\n"
          << "          } else {\n"
          << "            addToDiffe(orig_" << name
          << ", toadd, (isa<Instruction>(toadd) && "
@@ -2540,7 +3101,8 @@ void emit_rev_rewrite_rules(const StringMap<TGPattern> &patternMap,
     os << "      Value* inps[] = { gutils->lookupM(dif, Builder2), "
           "Constant::getNullValue(Type::getInt32Ty(dif->getContext())), "
           "ConstantInt::get(Type::getInt64Ty(dif->getContext()), "
-          "DL.getTypeSizeInBits(fpType) / 8) };\n";
+          "DL.getTypeSizeInBits("
+       << retTyStr << ") / 8) };\n";
     os << "      Type *tys[] = { inps[0]->getType(), inps[1]->getType(), "
           "inps[2]->getType() };\n";
     os << "      Builder2.CreateCall(mod->getOrInsertFunction(\"cudaMemset\", "
@@ -2558,7 +3120,7 @@ void emit_rev_rewrite_rules(const StringMap<TGPattern> &patternMap,
     const auto ty = typeMap.lookup(arg);
     // We don't pass in shadows of fp values,
     // we just create and struct-return the shadows
-    if (ty == ArgType::fp)
+    if (ty == ArgType::fp || ty == ArgType::real_fp)
       continue;
     os << ((first) ? "" : ", ") << "d_" + name;
     first = false;
@@ -2580,7 +3142,37 @@ void emit_rev_rewrite_rules(const StringMap<TGPattern> &patternMap,
     os << "  );\n";
   }
 
+  if (!pattern.supportsComplexReverse())
+    os << "    }\n";
   os << "  }\n";
+}
+
+// For the rules that read it through PrimalRet, the value the call returned:
+// null unless the derivative can use it.
+static void emit_primal_ret(const TGPattern &pattern, raw_ostream &os) {
+  bool used = containsDef(pattern.getDuals(), "PrimalRet");
+  for (const auto &rule : pattern.getRules())
+    used |= containsDef(rule.getRuleDag(), "PrimalRet");
+  if (!used)
+    return;
+  if (!has_active_return(pattern.getName()))
+    PrintFatalError(pattern.getLoc(), "PrimalRet needs a returned scalar");
+  // A routine that returns its result through a pointer (cuBLAS v2), or in
+  // another type, has no such value.
+  os << "  Value *primal_ret = nullptr;\n"
+     << "  if (newCall->getType() == "
+     << (has_real_return(pattern.getName()) ? "realFpType" : "fpType")
+     << ") {\n"
+     << "    if (Mode == DerivativeMode::ForwardMode) {\n"
+     << "      if (!unnecessaryInstructions.count(&call))\n"
+     << "        primal_ret = newCall;\n"
+     << "    } else {\n"
+     << "      auto kept = gutils->knownRecomputeHeuristic.find(&call);\n"
+     << "      if (kept != gutils->knownRecomputeHeuristic.end() &&\n"
+     << "          !kept->second)\n"
+     << "        primal_ret = newCall;\n"
+     << "    }\n"
+     << "  }\n";
 }
 
 // Further optimization: re-use / share caches where possible
@@ -2647,6 +3239,7 @@ void emitBlasDerivatives(const RecordKeeper &RK, raw_ostream &os) {
 
     emit_caching(newPattern, os);
     emit_extract_calls(newPattern, os);
+    emit_primal_ret(newPattern, os);
 
     emit_fwd_rewrite_rules(patternMap, newPattern, os);
     emit_rev_rewrite_rules(patternMap, newPattern, os);

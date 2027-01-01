@@ -51,7 +51,11 @@ os << "  bool need_" << name << " = false;\n";
     auto name = nameVec[i];
     os << "  bool cache_" << name << " = cacheMode";
     // scalars passed by value don't have to be cached
-    if (!isVecLikeArg(ty))
+    if (ty == ArgType::fp_out)
+      os << " && false";
+    else if (ty == ArgType::fp)
+      os << " && blas.hostRefFloat()";
+    else if (!isVecLikeArg(ty))
       os << " && byRef";
     os << " && overwritten_" << name << " && need_" << name << ";\n";
   }
@@ -78,15 +82,79 @@ StringSet<> get_input_mat(const DagInit *ruleDag) {
     return inputs;
 }
 
+StringSet<> get_all_input_mats(const TGPattern &pattern) {
+  StringSet<> inputs;
+  for (const auto &rule : pattern.getRules())
+    get_input_mat(rule.getRuleDag(), inputs);
+  return inputs;
+}
+
+static void collect_shadow_args(const DagInit *ruleDag, StringSet<> &shadows) {
+  auto *Def = cast<DefInit>(ruleDag->getOperator())->getDef();
+  if (Def->getName() == "Shadow" || Def->isSubClassOf("Shadow")) {
+    if (ruleDag->getNumArgs() == 1 && ruleDag->getArgName(0))
+      shadows.insert(ruleDag->getArgName(0)->getAsUnquotedString());
+    return;
+  }
+  for (size_t i = 0; i < ruleDag->getNumArgs(); i++) {
+    if (auto *subDag = dyn_cast<DagInit>(ruleDag->getArg(i)))
+      collect_shadow_args(subDag, shadows);
+  }
+}
+
 void emit_input_caching(const TGPattern &pattern, raw_ostream &os) {
   // now we check for primal<X> usages, those must be cached,
   // if the corresponding rule is active
   auto rules = pattern.getRules();
   const auto nameVec = pattern.getArgNames();
   const auto activeArgs = pattern.getActiveArgs();
+  const auto typeMap = pattern.getArgTypeMap();
   if (rules.size() != activeArgs.size()) {
     llvm::errs() << " rules.size() = " << rules.size() << "   activeArgs.size()=" << activeArgs.size() << "\n";
     PrintFatalError(pattern.getLoc(), "Wrong number of rules per number of input arguments");
+  }
+  if (pattern.cacheAfterPrimal()) {
+    // When cacheAfterPrimal is set, cache_<X> holds the post-primal value of X,
+    // so any rule using input<X> caches the pre-primal value separately in
+    // cache_input_<X>.
+    auto allInputs = get_all_input_mats(pattern);
+    for (size_t argIdx : activeArgs) {
+      if (!isVecLikeArg(typeMap.lookup(argIdx)))
+        continue;
+      auto inpName = nameVec[argIdx];
+      if (!allInputs.count(inpName))
+        continue;
+      os << "  bool cache_input_" << inpName << " = false;\n";
+    }
+    for (size_t i = 0; i < rules.size(); i++) {
+      auto rule = rules[i];
+      const auto activeArg = activeArgs[i];
+      const auto name = nameVec[activeArg];
+      const DagInit *ruleDag = rule.getRuleDag();
+      auto ruleInputs = get_input_mat(ruleDag);
+      if (ruleInputs.empty())
+        continue;
+      StringSet<> shadows;
+      collect_shadow_args(ruleDag, shadows);
+      for (size_t argIdx : activeArgs) {
+        if (!isVecLikeArg(typeMap.lookup(argIdx)))
+          continue;
+        auto inpName = nameVec[argIdx];
+        if (!ruleInputs.count(inpName))
+          continue;
+        os << "  // cache pre-primal " << inpName << " for input<" << inpName
+           << ">\n"
+           << "  if (cacheMode && active_" << name;
+        for (size_t sIdx : activeArgs) {
+          if (shadows.count(nameVec[sIdx]) && nameVec[sIdx] != name)
+            os << " && active_" << nameVec[sIdx];
+        }
+        os << ") {\n"
+           << "    cache_input_" << inpName << " = true;\n"
+           << "  }\n";
+      }
+    }
+    return;
   }
   for (size_t i = 0; i < rules.size(); i++) {
     auto rule = rules[i];
@@ -109,6 +177,16 @@ void emit_input_caching(const TGPattern &pattern, raw_ostream &os) {
 void emit_cacheTypes(const TGPattern &pattern, raw_ostream &os) {
   auto typeMap = pattern.getArgTypeMap();
   auto nameVec = pattern.getArgNames();
+  if (pattern.cacheAfterPrimal()) {
+    auto allInputs = get_all_input_mats(pattern);
+    for (size_t argIdx : pattern.getActiveArgs()) {
+      auto ty = typeMap.lookup(argIdx);
+      if (isVecLikeArg(ty) && allInputs.count(nameVec[argIdx])) {
+        os << "  if (cache_input_" << nameVec[argIdx] << ")\n"
+           << "    cacheTypes.push_back(getUnqual(fpType));\n";
+      }
+    }
+  }
   for (size_t i = 0; i < nameVec.size(); i++) {
     auto ty = typeMap.lookup(i);
     const char* scalarType;
@@ -119,8 +197,11 @@ void emit_cacheTypes(const TGPattern &pattern, raw_ostream &os) {
       scalarType = "charType";
     } else if (ty == ArgType::fp) {
       scalarType = "fpType";
+    } else if (ty == ArgType::real_fp) {
+      scalarType = "realFpType";
     } else {
-      assert(ty == ArgType::cblas_layout || isVecLikeArg(ty) || ty == ArgType::info);
+      assert(ty == ArgType::cblas_layout || isVecLikeArg(ty) ||
+             ty == ArgType::info || ty == ArgType::fp_out);
       continue;
     }
   os
@@ -138,10 +219,14 @@ void emit_cacheTypes(const TGPattern &pattern, raw_ostream &os) {
   }
 }
 
-void emit_vec_like_copy(const TGPattern &pattern, raw_ostream &os) {
+void emit_vec_like_copy(const TGPattern &pattern, raw_ostream &os,
+                        bool inputOnly) {
   auto actArgs = pattern.getActiveArgs();
   auto typeMap = pattern.getArgTypeMap();
   auto nameVec = pattern.getArgNames();
+  StringSet<> allInputs;
+  if (inputOnly)
+    allInputs = get_all_input_mats(pattern);
 
   std::string valueTypes = "";
   { bool comma = false;
@@ -158,11 +243,17 @@ void emit_vec_like_copy(const TGPattern &pattern, raw_ostream &os) {
     if (ty != ArgType::ap && ty != ArgType::mldData && ty != ArgType::vincData)
       continue;
     auto name = nameVec[argIdx];
+    if (inputOnly && !allInputs.count(name))
+      continue;
+    const std::string cacheFlag =
+        inputOnly ? ("cache_input_" + name) : ("cache_" + name);
+    const std::string allocLabel =
+        inputOnly ? ("cache.input." + name) : ("cache." + name);
     auto dimensions = pattern.getRelatedLengthArgs(argIdx);
 
     if (ty == ArgType::ap) {
       os
-<< "    if (cache_" << name << ") {\n"
+<< "    if (" << cacheFlag << ") {\n"
 << "      Value *n_val = load_if_ref(BuilderZ, intType, arg_" << nameVec[dimensions[0]] << ", byRef);\n"
 << "      Value *zero_int = ConstantInt::get(intType, 0);\n"
 << "      Value *n_pos = BuilderZ.CreateSelect(BuilderZ.CreateICmpSLE(n_val, zero_int), zero_int, n_val);\n"
@@ -170,26 +261,38 @@ void emit_vec_like_copy(const TGPattern &pattern, raw_ostream &os) {
 << "      Type *sizeTy = DL.getIntPtrType(call.getContext(), 0);\n"
 << "      Value *n_ext = BuilderZ.CreateZExtOrTrunc(n_pos, sizeTy);\n"
 << "      Value *malloc_size = BuilderZ.CreateLShr(BuilderZ.CreateMul(n_ext, BuilderZ.CreateAdd(n_ext, ConstantInt::get(sizeTy, 1))), 1);\n"
-<< "      CallInst *malloccall = nullptr;\n"
-<< "      auto malins = CreateAllocation(BuilderZ, fpType, malloc_size, \"cache." << name << "\", &malloccall);\n"
-<< "      if (malloccall) {\n"
-<< "        auto ident = MDNode::getDistinct(malloccall->getContext(), {ConstantAsMetadata::get(ConstantInt::getFalse(malloccall->getContext()))});\n"
-<< "        malloccall->setMetadata(\"enzyme_cache_alloc\", MDNode::get(malloccall->getContext(), {ident}));\n"
-<< "      }\n"
+<< "      MDNode *ident = nullptr;\n"
+<< "      auto malins = CreateBlasTmp(BuilderZ, allocationBuilder, cublas, fpType, malloc_size, \"" << allocLabel << "\", ident, /*guaranteedFree=*/false);\n"
+<< "      if (malins->getType() != getUnqual(fpType))\n"
+<< "        malins = BuilderZ.CreatePointerCast(malins, getUnqual(fpType));\n"
 << "      ValueType valueTypes[] = {" << valueTypes << "};\n"
 << "      valueTypes[" << argIdx << "] = ValueType::Primal;\n";
       for (auto len_pos : pattern.getRelatedLengthArgs(argIdx, /*hideuplo*/true)) {
         os << "      if (byRef) valueTypes[" << len_pos << "] = ValueType::Primal;\n";
       }
       os
-<< "      Value *src = arg_" << name << ";\n"
-<< "      if (src->getType()->isIntegerTy())\n"
-<< "        src = BuilderZ.CreateIntToPtr(src, malins->getType());\n"
-<< "      Value *bytes = BuilderZ.CreateMul(malloc_size, ConstantInt::get(sizeTy, DL.getTypeAllocSize(fpType)));\n"
-<< "      Value *margs[] = {malins, src, bytes, llvm::ConstantInt::getFalse(IntegerType::getInt1Ty(call.getContext()))};\n"
-<< "      Type *tys[] = {margs[0]->getType(), margs[1]->getType(), margs[2]->getType()};\n"
-<< "      auto memcpyF = getIntrinsicDeclaration(gutils->oldFunc->getParent(), Intrinsic::memcpy, tys);\n"
-<< "      BuilderZ.CreateCall(memcpyF, margs, gutils->getInvertedBundles(&call, valueTypes, BuilderZ, /*lookup*/false));\n"
+<< "      if (cublas) {\n"
+<< "        Value *dst = malins;\n"
+<< "        if (type_vec_like->isIntegerTy())\n"
+<< "          dst = BuilderZ.CreatePtrToInt(dst, type_vec_like);\n"
+<< "        else if (dst->getType() != type_vec_like)\n"
+<< "          dst = BuilderZ.CreatePointerCast(dst, type_vec_like);\n"
+<< "        Value *n_elems = BuilderZ.CreateZExtOrTrunc(malloc_size, intType);\n"
+<< "        Value *arg_n_elems = to_blas_callconv(BuilderZ, n_elems, byRef, cublas, julia_decl_type, allocationBuilder);\n"
+<< "        Value *arg_one = to_blas_callconv(BuilderZ, ConstantInt::get(intType, 1), byRef, cublas, julia_decl_type, allocationBuilder);\n"
+<< "        Value *args[6] = {arg_handle, arg_n_elems, arg_" << name << ", arg_one, dst, arg_one};\n"
+<< "        const auto bundles = gutils->getInvertedBundles(&call, valueTypes, BuilderZ, /*lookup*/false);\n"
+<< "        callMemcpyStridedBlas(BuilderZ, called, blas, args, cublas_retty, bundles);\n"
+<< "      } else {\n"
+<< "        Value *src = arg_" << name << ";\n"
+<< "        if (src->getType()->isIntegerTy())\n"
+<< "          src = BuilderZ.CreateIntToPtr(src, malins->getType());\n"
+<< "        Value *bytes = BuilderZ.CreateMul(malloc_size, ConstantInt::get(sizeTy, DL.getTypeAllocSize(fpType)));\n"
+<< "        Value *margs[] = {malins, src, bytes, llvm::ConstantInt::getFalse(IntegerType::getInt1Ty(call.getContext()))};\n"
+<< "        Type *tys[] = {margs[0]->getType(), margs[1]->getType(), margs[2]->getType()};\n"
+<< "        auto memcpyF = getIntrinsicDeclaration(gutils->oldFunc->getParent(), Intrinsic::memcpy, tys);\n"
+<< "        BuilderZ.CreateCall(memcpyF, margs, gutils->getInvertedBundles(&call, valueTypes, BuilderZ, /*lookup*/false));\n"
+<< "      }\n"
 << "      cacheValues.push_back(malins);\n"
 << "    }\n";
   } else if (ty == ArgType::vincData) {
@@ -198,7 +301,7 @@ void emit_vec_like_copy(const TGPattern &pattern, raw_ostream &os) {
     auto incName = nameVec[argIdx+1];
     auto dimensions = pattern.getRelatedLengthArgs(argIdx);
     os
-<< "    if (cache_" << vecName << ") {\n"
+<< "    if (" << cacheFlag << ") {\n"
 << "      Value *malloc_size;\n"
 << "      // arg_malloc_size will keep the original type\n"
 << "      Value *arg_malloc_size;\n";
@@ -217,12 +320,10 @@ os
     os
 << "      arg_malloc_size = malloc_size;\n"
 << "      malloc_size = load_if_ref(BuilderZ, intType, malloc_size, byRef);\n"
-<< "      CallInst *malloccall = nullptr;\n"
-<< "      auto malins = CreateAllocation(BuilderZ, fpType, malloc_size, \"cache." << vecName << "\", &malloccall);\n"
-<< "      if (malloccall) {\n"
-<< "        auto ident = MDNode::getDistinct(malloccall->getContext(), {ConstantAsMetadata::get(ConstantInt::getFalse(malloccall->getContext()))});\n"
-<< "        malloccall->setMetadata(\"enzyme_cache_alloc\", MDNode::get(malloccall->getContext(), {ident}));\n"
-<< "      }\n"
+<< "      MDNode *ident = nullptr;\n"
+<< "      auto malins = CreateBlasTmp(BuilderZ, allocationBuilder, cublas, fpType, malloc_size, \"" << allocLabel << "\", ident, /*guaranteedFree=*/false);\n"
+<< "      if (malins->getType() != getUnqual(fpType))\n"
+<< "        malins = BuilderZ.CreatePointerCast(malins, getUnqual(fpType));\n"
 << "      ValueType valueTypes[] = {" << valueTypes << "};\n"
 << "      valueTypes[" << argIdx << "] = ValueType::Primal;\n"
 << "      if (byRef) valueTypes[" << argIdx+1 << "] = ValueType::Primal;\n";
@@ -230,8 +331,15 @@ os
 os << "      if (byRef) valueTypes[" << len_pos << "] = ValueType::Primal;\n";
     }
 os << "      if (cublas) {\n"
-<< "          Value *args[6] = {arg_handle, arg_malloc_size, arg_" << vecName << ", arg_" << incName << ", malins, ConstantInt::get(intType, 1)};\n"
-<< "          callMemcpyStridedBlas(BuilderZ, called, blas, args, cublas_retty, gutils->getInvertedBundles(&call, valueTypes, BuilderZ, /*lookup*/false));\n"
+<< "          Value *dst = malins;\n"
+<< "          if (type_vec_like->isIntegerTy())\n"
+<< "            dst = BuilderZ.CreatePtrToInt(dst, type_vec_like);\n"
+<< "          else if (dst->getType() != type_vec_like)\n"
+<< "            dst = BuilderZ.CreatePointerCast(dst, type_vec_like);\n"
+<< "          Value *arg_one = to_blas_callconv(BuilderZ, ConstantInt::get(intType, 1), byRef, cublas, julia_decl_type, allocationBuilder);\n"
+<< "          Value *args[6] = {arg_handle, arg_malloc_size, arg_" << vecName << ", arg_" << incName << ", dst, arg_one};\n"
+<< "          const auto bundles = gutils->getInvertedBundles(&call, valueTypes, BuilderZ, /*lookup*/false);\n"
+<< "          callMemcpyStridedBlas(BuilderZ, called, blas, args, cublas_retty, bundles);\n"
 << "        } else if (EnzymeBlasCopy) {\n"
 << "        Value *args[5] = {arg_malloc_size, arg_" << vecName << ", arg_" << incName << ", malins, to_blas_callconv(BuilderZ, ConstantInt::get(intType, 1), byRef, cublas, julia_decl_type, allocationBuilder)};\n"
 << "        callMemcpyStridedBlas(BuilderZ, called, blas, args, Type::getVoidTy(call.getContext()), gutils->getInvertedBundles(&call, valueTypes, BuilderZ, /*lookup*/false));\n"
@@ -266,7 +374,7 @@ os << "      if (cublas) {\n"
       dim2 = "arg_" + nameVec[dimensions[2]];
     }
     os
-<< "    if (cache_" << matName << ") {\n"
+<< "    if (" << cacheFlag << ") {\n"
 << "      auto charTy = IntegerType::get(intType->getContext(), 8);\n"
 << "      Value *M, *N;\n";
 
@@ -300,23 +408,37 @@ os
 << "      auto *len1 = load_if_ref(BuilderZ, intType, M, byRef);\n"
 << "      auto *len2 = load_if_ref(BuilderZ, intType, N, byRef);\n"
 << "      auto *matSize = BuilderZ.CreateMul(len1, len2);\n"
-<< "      CallInst *malloccall = nullptr;\n"
-<< "      auto malins = CreateAllocation(BuilderZ, fpType, matSize, \"cache." << matName << "\", &malloccall);\n"
-<< "      if (malloccall) {\n"
-<< "        auto ident = MDNode::getDistinct(malloccall->getContext(), {ConstantAsMetadata::get(ConstantInt::getFalse(malloccall->getContext()))});\n"
-<< "        malloccall->setMetadata(\"enzyme_cache_alloc\", MDNode::get(malloccall->getContext(), {ident}));\n"
-<< "      }\n"
+<< "      MDNode *ident = nullptr;\n"
+<< "      auto malins = CreateBlasTmp(BuilderZ, allocationBuilder, cublas, fpType, matSize, \"" << allocLabel << "\", ident, /*guaranteedFree=*/false);\n"
+<< "      if (malins->getType() != getUnqual(fpType))\n"
+<< "        malins = BuilderZ.CreatePointerCast(malins, getUnqual(fpType));\n"
 << "      SmallVector<ValueType, 7> valueTypes = {" << valueTypes << "};\n"
 <<"       valueTypes[" << argIdx << "] = ValueType::Primal;\n"
 << "      if (byRef) valueTypes[" << argIdx+1 << "] = ValueType::Primal;\n";
     for (auto len_pos : pattern.getRelatedLengthArgs(argIdx, /*hideuplo*/true) ) {
 os << "      if (byRef) valueTypes[" << len_pos << "] = ValueType::Primal;\n";
     }
-os << "      if (EnzymeLapackCopy) {\n"
+os << "      if (cublas) {\n"
+<< "        Value *dst = malins;\n"
+<< "        if (type_vec_like->isIntegerTy())\n"
+<< "          dst = BuilderZ.CreatePtrToInt(dst, type_vec_like);\n"
+<< "        else if (dst->getType() != type_vec_like)\n"
+<< "          dst = BuilderZ.CreatePointerCast(dst, type_vec_like);\n"
+<< "        Value *oneFp = to_blas_fp_callconv(BuilderZ, getBlasFPConstant(fpType, 1.0), byRefFloat, blasFPType, allocationBuilder, \"cache.one\");\n"
+<< "        Value *zeroFp = to_blas_fp_callconv(BuilderZ, getBlasFPConstant(fpType, 0.0), byRefFloat, blasFPType, allocationBuilder, \"cache.zero\");\n"
+<< "        Value *args[9] = {arg_handle, M, N, oneFp, arg_" << matName << ", arg_" << ldName << ", zeroFp, dst, M};\n"
+<< "        const auto bundles = gutils->getInvertedBundles(&call, valueTypes, BuilderZ, /*lookup*/false);\n"
+<< "        callMatAxpby(BuilderZ, blas, called->getName(), blasFPType, blasIntType, type_vec_like, args, bundles);\n"
+<< "      } else if (EnzymeLapackCopy) {\n"
 << uplostr
-<< "        // The copy is dense: its leading dimension is max(1, M).\n"
+<< "        Value *ldDst = M;\n"
+<< "        if (cblas && M != N && !isa<UndefValue>(arg_layout)) {\n"
+<< "          Value *isRM = BuilderZ.CreateICmpEQ(arg_layout, ConstantInt::get(type_layout, 101));\n"
+<< "          ldDst = CreateSelect(BuilderZ, isRM, N, M);\n"
+<< "        }\n"
+<< "        // The copy is dense: its leading dimension is max(1, ldDst).\n"
 << "        Value *one = to_blas_callconv(BuilderZ, ConstantInt::get(intType, 1), byRef, cublas, julia_decl_type, allocationBuilder, \"ld.one\");\n"
-<< "        Value *ld_cache = get_blas_dense_ld(BuilderZ, M, byRef, intType, one);\n"
+<< "        Value *ld_cache = get_blas_dense_ld(BuilderZ, ldDst, byRef, intType, one);\n"
 << "        SmallVector<Value *, 7> args = {uplo, M, N, arg_" << matName << ", arg_" << ldName << ", malins, ld_cache};\n"
 << "        if (!byRef) {\n"
 << "           args.insert(args.begin(), arg_layout); valueTypes.insert(valueTypes.begin(), ValueType::Primal); }\n"
@@ -326,7 +448,14 @@ os << "      if (EnzymeLapackCopy) {\n"
 << "      } else {\n"
 << "        auto dmemcpy = getOrInsertMemcpyMat(*gutils->oldFunc->getParent(), fpType, cast<PointerType>(malins->getType()), intType, 0, 0);\n"
 << "        Value *len_lda = load_if_ref(BuilderZ, intType, arg_" << ldName << ", byRef);\n"
-<< "        Value *args[5] = {malins, arg_" << matName << ", len1, len2, len_lda};\n"
+<< "        Value *cpyInner = len1;\n"
+<< "        Value *cpyOuter = len2;\n"
+<< "        if (cblas && M != N && !isa<UndefValue>(arg_layout)) {\n"
+<< "          Value *isRM = BuilderZ.CreateICmpEQ(arg_layout, ConstantInt::get(type_layout, 101));\n"
+<< "          cpyInner = CreateSelect(BuilderZ, isRM, len2, len1);\n"
+<< "          cpyOuter = CreateSelect(BuilderZ, isRM, len1, len2);\n"
+<< "        }\n"
+<< "        Value *args[5] = {malins, arg_" << matName << ", cpyInner, cpyOuter, len_lda};\n"
 << "        if (args[1]->getType()->isIntegerTy())\n"
 << "          args[1] = BuilderZ.CreateIntToPtr(args[1], malins->getType());\n"
 << "        else if (args[1]->getType() != malins->getType())\n"
@@ -352,19 +481,16 @@ void emit_cache_for_reverse(const TGPattern &pattern, raw_ostream &os) {
 << "       Mode == DerivativeMode::ReverseModePrimal) && cachetype) {\n"
 << "    SmallVector<Value *, 2> cacheValues;\n";
 if (pattern.cacheAfterPrimal()) {
-  for (const auto &rule : rules) {
-    if (!get_input_mat(rule.getRuleDag()).empty())
-      PrintFatalError(pattern.getLoc(),
-                      "cacheAfterPrimal cannot be combined with input<...>");
-  }
+  if (!get_all_input_mats(pattern).empty())
+    emit_vec_like_copy(pattern, os, /*inputOnly=*/true);
   os << "BuilderZ.SetInsertPoint(gutils->getNewFromOriginal(&call)->getNextNode());\n";
 }
-  os << "    if (byRef) {\n";
   for (size_t i = 0; i < nameVec.size(); i++) {
     auto ty = typeMap.lookup(i);
     auto name = nameVec[i];
 
     const char* scalType;
+    const char* refCond = "byRef";
     if (ty == ArgType::len || ty == ArgType::vincInc || ty == ArgType::mldLD) {
       scalType = "intType";
     } else if (ty == ArgType::trans || ty == ArgType::uplo ||
@@ -372,14 +498,16 @@ if (pattern.cacheAfterPrimal()) {
       scalType = "charType";
     } else if (ty == ArgType::fp) {
       scalType = "fpType";
+      refCond = "blas.hostRefFloat()";
+    } else if (ty == ArgType::real_fp) {
+      scalType = "realFpType";
     } else {
       continue;
     }
-    os 
-<< "        addValueToCache(arg_" << name <<", cache_" << name <<", "  
-<< scalType << ", cacheValues, BuilderZ, \"" << name << "\");\n";
+    os << "    if (" << refCond << ")\n"
+       << "      addValueToCache(arg_" << name << ", cache_" << name << ", "
+       << scalType << ", cacheValues, BuilderZ, \"" << name << "\");\n";
   }
-  os << "    }\n";
 
   // handle vec, ap and mat
   emit_vec_like_copy(pattern, os);
@@ -406,9 +534,7 @@ if (pattern.cacheAfterPrimal()) {
     if (ty == ArgType::vincData) {
       assert(typeMap.lookup(i+1) == ArgType::vincInc);
       auto vecName = nameVec[i];
-      auto incName = nameVec[i+1];
       os
-<< "  Value *true_" << incName << " = arg_" << incName << ";\n"
 << "  Value *free_" << vecName << " = nullptr;\n";
     } else if (ty == ArgType::ap) {
       auto apName = nameVec[i];
@@ -416,10 +542,7 @@ if (pattern.cacheAfterPrimal()) {
     } else if (ty == ArgType::mldData) {
       assert(typeMap.lookup(i+1) == ArgType::mldLD);
       auto vecName = nameVec[i];
-      auto ldName = nameVec[i+1];
       os
-<< "  Value *true_" << ldName << " = arg_" << ldName << ";\n"
-<< "  Value *" << ldName << " = true_" << ldName << ";\n"
 << "  Value *free_" << vecName << " = nullptr;\n";
      
     }
@@ -430,8 +553,9 @@ if (pattern.cacheAfterPrimal()) {
         seen |= inps.find(name) != inps.end();
     }
     if (seen) {
-      os << "  Value *input_" << name << " = nullptr;\n"
-         << "  Value *free_input_" << name << " = nullptr;\n";
+      os << "  Value *input_" << name << " = nullptr;\n";
+      if (pattern.cacheAfterPrimal())
+        os << "  Value *free_input_" << name << " = nullptr;\n";
     }
   }
 

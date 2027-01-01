@@ -44,43 +44,25 @@ entry:
 ; CHECK: define internal void @diffef(i8* noalias %y, i8* %"y'", i8* noalias %A, i8* %"A'", i8* noalias %x, i8* noalias %alpha, i8* noalias %beta)
 ; CHECK: invertentry:
 ; CHECK-NEXT:   store i64 1, i64* %byref.int.one, align 4
-; CHECK-NEXT:   %[[n0:.+]] = bitcast i8* %n_p to i64*
-; CHECK-NEXT:   %[[n:.+]] = load i64, i64* %[[n0]], align 4
-; CHECK-NEXT:   %mallocsize = mul nuw nsw i64 %[[n]], 8
-; CHECK-NEXT:   %malloccall = tail call noalias nonnull i8* @malloc(i64 %mallocsize)
-; CHECK-NEXT:   %[[tmpd:.+]] = bitcast i8* %malloccall to double*
-; CHECK-NEXT:   %[[tmp:.+]] = bitcast double* %[[tmpd]] to i8*
+; CHECK-NEXT:   store double 2.000000e+00, double* %byref.constant.fp.2.0, align 8
+; CHECK-NEXT:   %fpcast.constant.fp.2.0 = bitcast double* %byref.constant.fp.2.0 to i8*
 ; CHECK-NEXT:   store i64 1, i64* %byref.constant.int.1, align 4
 ; CHECK-NEXT:   %[[lda0:.+]] = bitcast i8* %lda_p to i64*
 ; CHECK-NEXT:   %[[lda1:.+]] = load i64, i64* %[[lda0]], align 4
 ; CHECK-NEXT:   %[[one1:.+]] = load i64, i64* %byref.constant.int.1, align 4
 ; CHECK-NEXT:   %[[diag1:.+]] = add i64 %[[lda1]], %[[one1]]
 ; CHECK-NEXT:   store i64 %[[diag1]], i64* %byref.Add, align 4
-; CHECK-NEXT:   store i64 1, i64* %byref.constant.int.11, align 4
-; CHECK-NEXT:   call void @dcopy_64_(i8* %n_p, i8* %"A'", i64* %byref.Add, i8* %[[tmp]], i64* %byref.constant.int.11)
+; CHECK-NEXT:   call void @dscal_64_(i8* %n_p, i8* %fpcast.constant.fp.2.0, i8* %"A'", i64* %byref.Add)
 ; CHECK-NEXT:   call void {{.*}}@dsyr2_64_{{.*}}(i8* %uplo, i8* %n_p, i8* %alpha, i8* %x, i8* %incx_p, i8* %"y'", i8* %incy_p, i8* %"A'", i8* %lda_p, i64 1)
-; CHECK-NEXT:   store double -1.000000e+00, double* %byref.constant.fp.-1, align 8
-; CHECK-NEXT:   %fpcast.constant.fp.-1 = bitcast double* %byref.constant.fp.-1 to i8*
-; CHECK-NEXT:   store i64 1, i64* %byref.constant.int.12, align 4
-; CHECK-NEXT:   %[[lda2:.+]] = bitcast i8* %lda_p to i64*
-; CHECK-NEXT:   %[[lda3:.+]] = load i64, i64* %[[lda2]], align 4
-; CHECK-NEXT:   %[[one2:.+]] = load i64, i64* %byref.constant.int.12, align 4
-; CHECK-NEXT:   %[[diag2:.+]] = add i64 %[[lda3]], %[[one2]]
-; CHECK-NEXT:   store i64 %[[diag2]], i64* %byref.Add3, align 4
-; CHECK-NEXT:   store i64 1, i64* %byref.constant.int.14, align 4
-; CHECK-NEXT:   call void @daxpy_64_(i8* %n_p, i8* %fpcast.constant.fp.-1, i8* %"A'", i64* %byref.Add3, i8* %[[tmp]], i64* %byref.constant.int.14)
 ; CHECK-NEXT:   store double 5.000000e-01, double* %byref.constant.fp.0.5, align 8
 ; CHECK-NEXT:   %fpcast.constant.fp.0.5 = bitcast double* %byref.constant.fp.0.5 to i8*
-; CHECK-NEXT:   store i64 1, i64* %byref.constant.int.15, align 4
-; CHECK-NEXT:   store i64 1, i64* %byref.constant.int.16, align 4
-; CHECK-NEXT:   %[[lda4:.+]] = bitcast i8* %lda_p to i64*
-; CHECK-NEXT:   %[[lda5:.+]] = load i64, i64* %[[lda4]], align 4
-; CHECK-NEXT:   %[[one3:.+]] = load i64, i64* %byref.constant.int.16, align 4
-; CHECK-NEXT:   %[[diag3:.+]] = add i64 %[[lda5]], %[[one3]]
-; CHECK-NEXT:   store i64 %[[diag3]], i64* %byref.Add7, align 4
-; CHECK-NEXT:   call void @daxpy_64_(i8* %n_p, i8* %fpcast.constant.fp.0.5, i8* %[[tmp]], i64* %byref.constant.int.15, i8* %"A'", i64* %byref.Add7)
-; CHECK-NEXT:   %[[free:.+]] = bitcast double* %[[tmpd]] to i8*
-; CHECK-NEXT:   tail call void @free(i8* nonnull %[[free]])
+; CHECK-NEXT:   store i64 1, i64* %byref.constant.int.11, align 4
+; CHECK-NEXT:   %[[lda2:.+]] = bitcast i8* %lda_p to i64*
+; CHECK-NEXT:   %[[lda3:.+]] = load i64, i64* %[[lda2]], align 4
+; CHECK-NEXT:   %[[one2:.+]] = load i64, i64* %byref.constant.int.11, align 4
+; CHECK-NEXT:   %[[diag2:.+]] = add i64 %[[lda3]], %[[one2]]
+; CHECK-NEXT:   store i64 %[[diag2]], i64* %byref.Add2, align 4
+; CHECK-NEXT:   call void @dscal_64_(i8* %n_p, i8* %fpcast.constant.fp.0.5, i8* %"A'", i64* %byref.Add2)
 ; CHECK-NOT:    call void @dcopy_64_
 ; CHECK:      __enzyme_vec_scal_d_64__{{.*}}.exit:
 ; CHECK:        ret void

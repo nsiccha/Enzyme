@@ -103,6 +103,11 @@ bool reverseIgnoresPrimalArgument(const llvm::Function &F, unsigned argno,
 /// reverse pass, with all its arguments.
 bool callIgnoresPrimalInReverse(const GradientUtils *gutils,
                                 const llvm::CallInst &call, unsigned argno);
+/// Whether the derivative of the BLAS call `CI` reads the value `CI` itself
+/// returned, rather than computing it again.
+bool is_blas_return_needed_in_reverse(const GradientUtils *gutils,
+                                      const llvm::CallInst *CI,
+                                      DerivativeMode mode);
 
 bool checkLoopyReductionPHI(const GradientUtils *gutils,
                             const llvm::PHINode *P0,
@@ -218,6 +223,14 @@ LLVM_ATTRIBUTE_ALWAYS_INLINE bool is_value_needed_in_reverse_impl(
                          << " in reverse as is active div\n";
           return seen[idx] = true;
         }
+      }
+    }
+    if (auto CI = dyn_cast<CallInst>(inst)) {
+      if (is_blas_return_needed_in_reverse(gutils, CI, mode)) {
+        if (EnzymePrintDiffUse)
+          llvm::errs() << " Need: " << to_string(VT) << " of " << *inst
+                       << " in reverse as its derivative reads it\n";
+        return seen[idx] = true;
       }
     }
     if (gutils->mode == DerivativeMode::ForwardModeError &&

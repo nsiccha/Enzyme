@@ -31,12 +31,15 @@ entry:
 ; CHECK-LABEL: define internal void @diffef(
 ; CHECK: %cache.B = bitcast i8* %malloccall to double*
 ; CHECK: invertentry:
-; CHECK: %[[M:.+]] = load i64, i64* %m,
-; CHECK-NEXT: %[[N:.+]] = load i64, i64* %n,
+; CHECK: %[[M0:.+]] = load i64, i64* %m,
+; CHECK-NEXT: %[[M_EMPTY:.+]] = icmp slt i64 %[[M0]], 1
+; CHECK-NEXT: %[[DENSE_LD:.+]] = select i1 %[[M_EMPTY]], i64* %byref.int.one, i64* %m
+; CHECK: %[[M:.+]] = load i64, i64* %m, align 4, !noalias
+; CHECK-NEXT: %[[N:.+]] = load i64, i64* %n, align 4, !noalias
 ; CHECK: %k.i = select i1 %[[LEFT:.+]], i64 %[[M]], i64 %[[N]]
 ; CHECK: %p.i = select i1 %[[LEFT]], i64 %[[N]], i64 %[[M]]
-; CHECK: %ld1.i = select i1 %w.first.i, i64* %ldb, i64* %m
-; CHECK: %ld2.i = select i1 %w.first.i, i64* %m, i64* %ldb
+; CHECK: %ld1.i = select i1 %w.first.i, i64* %ldb, i64* %[[DENSE_LD]]
+; CHECK: %ld2.i = select i1 %w.first.i, i64* %[[DENSE_LD]], i64* %ldb
 ; CHECK: %k.eff.i = sub i64 %k.i,
 ; CHECK: %[[NO_K:.+]] = icmp sle i64 %k.eff.i, 0
 ; CHECK-NEXT: %[[NO_P:.+]] = icmp sle i64 %p.i, 0

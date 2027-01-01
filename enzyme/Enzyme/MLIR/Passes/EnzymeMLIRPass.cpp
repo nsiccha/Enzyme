@@ -581,98 +581,150 @@ struct DifferentiatePass
     return success();
   }
 
-  void lowerEnzymeCalls(MEnzymeLogic &Logic, SymbolTableCollection &symbolTable,
+  bool lowerEnzymeCalls(MEnzymeLogic &logic, SymbolTableCollection &symbolTable,
                         FunctionOpInterface op) {
-    {
-      SmallVector<Operation *> toLower;
-      op->walk([&](enzyme::ForwardDiffOp dop) {
-        auto *symbolOp =
+    SmallVector<enzyme::ForwardDiffOp> fwdOps;
+    SmallVector<enzyme::AutoDiffOp> revOps;
+    SmallVector<enzyme::AutoDiffSplitModePrimalOp> splitOps;
+    collectDiffOps(op, fwdOps, revOps, splitOps);
+    if (fwdOps.empty() && revOps.empty() && splitOps.empty())
+      return false;
+
+    bool changed = false;
+    if (!fwdOps.empty()) {
+      for (enzyme::ForwardDiffOp dop : fwdOps) {
+        Operation *symbolOp =
             symbolTable.lookupNearestSymbolFrom(dop, dop.getFnAttr());
         auto callableOp = cast<FunctionOpInterface>(symbolOp);
-
-        lowerEnzymeCalls(Logic, symbolTable, callableOp);
-        toLower.push_back(dop);
-      });
-
-      for (auto T : toLower) {
-        if (auto F = dyn_cast<enzyme::ForwardDiffOp>(T)) {
-          auto res = HandleAutoDiff(Logic, symbolTable, F);
-          if (!res.succeeded()) {
-            diffFailed = true;
-            signalPassFailure();
-            return;
-          }
-        } else {
-          llvm_unreachable("Illegal type");
-        }
+        changed |= lowerEnzymeCalls(logic, symbolTable, callableOp);
       }
-    };
 
-    {
-      SmallVector<Operation *> toLower;
-      op->walk([&](enzyme::AutoDiffOp dop) {
-        auto *symbolOp =
-            symbolTable.lookupNearestSymbolFrom(dop, dop.getFnAttr());
-        auto callableOp = cast<FunctionOpInterface>(symbolOp);
-
-        lowerEnzymeCalls(Logic, symbolTable, callableOp);
-        toLower.push_back(dop);
-      });
-
-      for (auto T : toLower) {
-        if (auto F = dyn_cast<enzyme::AutoDiffOp>(T)) {
-          auto res = HandleAutoDiffReverse(Logic, symbolTable, F);
-          if (!res.succeeded()) {
-            diffFailed = true;
-            signalPassFailure();
-            return;
-          }
-        } else {
-          llvm_unreachable("Illegal type");
+      for (enzyme::ForwardDiffOp dop : fwdOps) {
+        LogicalResult res = HandleAutoDiff(logic, symbolTable, dop);
+        if (failed(res)) {
+          diffFailed = true;
+          signalPassFailure();
+          return true;
         }
+        changed = true;
       }
     }
 
-    {
-      SmallVector<Operation *> toLower;
-      op->walk([&](enzyme::AutoDiffSplitModePrimalOp dop) {
-        auto *symbolOp =
+    if (!revOps.empty()) {
+      for (enzyme::AutoDiffOp dop : revOps) {
+        Operation *symbolOp =
             symbolTable.lookupNearestSymbolFrom(dop, dop.getFnAttr());
         auto callableOp = cast<FunctionOpInterface>(symbolOp);
+        changed |= lowerEnzymeCalls(logic, symbolTable, callableOp);
+      }
 
-        lowerEnzymeCalls(Logic, symbolTable, callableOp);
-        toLower.push_back(dop);
-      });
+      for (enzyme::AutoDiffOp dop : revOps) {
+        LogicalResult res = HandleAutoDiffReverse(logic, symbolTable, dop);
+        if (failed(res)) {
+          diffFailed = true;
+          signalPassFailure();
+          return true;
+        }
+        changed = true;
+      }
+    }
 
-      for (auto T : toLower) {
-        if (auto F = dyn_cast<enzyme::AutoDiffSplitModePrimalOp>(T)) {
-          auto res = HandleSplitModeAutoDiff(Logic, symbolTable, F);
-          if (!res.succeeded()) {
-            diffFailed = true;
-            signalPassFailure();
-            return;
-          }
-        } else {
-          llvm_unreachable("Illegal type");
+    if (!splitOps.empty()) {
+      for (enzyme::AutoDiffSplitModePrimalOp dop : splitOps) {
+        Operation *symbolOp =
+            symbolTable.lookupNearestSymbolFrom(dop, dop.getFnAttr());
+        auto callableOp = cast<FunctionOpInterface>(symbolOp);
+        changed |= lowerEnzymeCalls(logic, symbolTable, callableOp);
+      }
+
+      for (enzyme::AutoDiffSplitModePrimalOp dop : splitOps) {
+        LogicalResult res = HandleSplitModeAutoDiff(logic, symbolTable, dop);
+        if (failed(res)) {
+          diffFailed = true;
+          signalPassFailure();
+          return true;
+        }
+        changed = true;
+      }
+    }
+
+    return changed;
+  }
+
+  bool visitFunctions(Operation *op, MEnzymeLogic &logic,
+                      SymbolTableCollection &symbolTable) {
+    if (auto funcOp = dyn_cast<FunctionOpInterface>(op))
+      return lowerEnzymeCalls(logic, symbolTable, funcOp);
+
+    bool changed = false;
+    for (Region &region : op->getRegions()) {
+      for (Block &block : region) {
+        for (Operation &nested : llvm::make_early_inc_range(block))
+          changed |= visitFunctions(&nested, logic, symbolTable);
+      }
+    }
+    return changed;
+  }
+
+  static void
+  collectDiffOps(Operation *op, SmallVectorImpl<enzyme::ForwardDiffOp> &fwdOps,
+                 SmallVectorImpl<enzyme::AutoDiffOp> &revOps,
+                 SmallVectorImpl<enzyme::AutoDiffSplitModePrimalOp> &splitOps) {
+    for (Region &region : op->getRegions()) {
+      for (Block &block : region) {
+        for (Operation &nested : block) {
+          collectDiffOps(&nested, fwdOps, revOps, splitOps);
+          if (auto fwdOp = dyn_cast<enzyme::ForwardDiffOp>(&nested))
+            fwdOps.push_back(fwdOp);
+          else if (auto revOp = dyn_cast<enzyme::AutoDiffOp>(&nested))
+            revOps.push_back(revOp);
+          else if (auto splitOp =
+                       dyn_cast<enzyme::AutoDiffSplitModePrimalOp>(&nested))
+            splitOps.push_back(splitOp);
         }
       }
     }
-  };
+  }
 };
 
 } // end anonymous namespace
 
+/// Removes activity summary attributes from all `FunctionOpInterface` ops
+/// nested under `op`, skipping function bodies.
+static bool removeSummariesOnFunctions(Operation *op) {
+  if (isa<FunctionOpInterface>(op))
+    return removeSummaries(op);
+
+  bool removed = false;
+  for (Region &region : op->getRegions()) {
+    for (Block &block : region) {
+      for (Operation &nested : block)
+        removed |= removeSummariesOnFunctions(&nested);
+    }
+  }
+  return removed;
+}
+
 void DifferentiatePass::runOnOperation() {
-  MEnzymeLogic Logic(dataflowActivity);
+  MEnzymeLogic logic(dataflowActivity);
   SymbolTableCollection symbolTable;
-  symbolTable.getSymbolTable(getOperation());
-  getOperation()->walk([&](FunctionOpInterface op) {
-    lowerEnzymeCalls(Logic, symbolTable, op);
-  });
-  getOperation()->walk([&](FunctionOpInterface op) { removeSummaries(op); });
+  bool changed = visitFunctions(getOperation(), logic, symbolTable);
+  changed |= removeSummariesOnFunctions(getOperation());
 
   // Lower custom-rule calls for pipelines that only handle standard dialects.
-  if (lowerCustomRules && !diffFailed &&
-      failed(lowerCustomReverseRulesToFunc(getOperation())))
-    signalPassFailure();
+  if (lowerCustomRules && !diffFailed) {
+    bool hasCustomRules =
+        getOperation()
+            ->walk([](enzyme::CustomReverseRuleOp) {
+              return WalkResult::interrupt();
+            })
+            .wasInterrupted();
+    if (hasCustomRules) {
+      if (failed(lowerCustomReverseRulesToFunc(getOperation())))
+        signalPassFailure();
+      changed = true;
+    }
+  }
+  if (!changed)
+    markAllAnalysesPreserved();
 }

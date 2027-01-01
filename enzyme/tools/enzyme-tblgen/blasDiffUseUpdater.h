@@ -22,15 +22,28 @@ inline void emit_BLASDiffUse(TGPattern &pattern, llvm::raw_ostream &os) {
 
   os << "  const bool byRef = blas.prefix == \"\" || blas.prefix == "
         "\"cublas_\";\n";
-  os << "const bool byRefFloat = byRef || blas.prefix == \"cublas\";\n";
+  os << "const bool byRefFloat = blas.byRefFloat();\n";
   os << "(void)byRefFloat;\n";
+  os << "  const bool byRefRealFloat = byRef || blas.prefix == \"cublas\";\n";
+  os << "  (void)byRefRealFloat;\n";
   if (lv23)
     os << "  const bool cblas = blas.prefix == \"cblas_\";\n";
   os << "  const bool cublas = blas.prefix == \"cublas_\" || blas.prefix == "
         "\"cublas\";\n";
-  os << "  const bool cublasv2 = blas.prefix == \"cublas\" && "
-        "llvm::StringRef(blas.suffix).contains(\"v2\");\n";
+  if (has_active_return(name)) {
+    os << "  if (byRef && !cublas && CI->getType()->isVoidTy())\n"
+       << "    return false;\n";
+  }
+  os << "  const bool cublasv2 = blas.cublasv2();\n";
   os << "  (void)cublasv2;\n";
+  // The derivative code of forward mode and that of reverse mode use different
+  // shadows.
+  os << "  const bool fwdShadow = shadow && (mode == "
+        "DerivativeMode::ForwardMode || mode == "
+        "DerivativeMode::ForwardModeSplit);\n";
+  os << "  const bool revShadow = shadow && !fwdShadow;\n";
+  os << "  (void)fwdShadow;\n";
+  os << "  (void)revShadow;\n";
   // lv 2 or 3 functions have an extra arg under the cblas_ abi
   os << "  const int offset = (";
   if (lv23) {
@@ -96,23 +109,32 @@ inline void emit_BLASDiffUse(TGPattern &pattern, llvm::raw_ostream &os) {
     os << "  if (val == arg_" << argname
        << " || gutils->usedInRooting(CI, valTys, val, shadow)) {\n";
 
+    // In forward mode the shadow is needed by the calls that use it, whether
+    // the argument is passed by reference or not.
+    const std::string fwdCond =
+        shadowUseCond(pattern, argname, /*forward*/ true);
+    if (fwdCond != "false")
+      os << "    if (fwdShadow && " << fwdCond << ") return true;\n";
+
     // We need the shadow of the value we're updating
     if (typeMap[argPos] == ArgType::fp) {
-      os << "    if (shadow && byRefFloat && active_" << argname
+      os << "    if (revShadow && byRefFloat && active_" << argname
+         << ") return true;\n";
+    } else if (typeMap[argPos] == ArgType::real_fp) {
+      os << "    if (revShadow && byRefRealFloat && active_" << argname
          << ") return true;\n";
     } else if (typeMap[argPos] == ArgType::vincData ||
                typeMap[argPos] == ArgType::mldData ||
-               typeMap[argPos] == ArgType::ap) {
+               typeMap[argPos] == ArgType::ap ||
+               typeMap[argPos] == ArgType::fp_out) {
       if (std::count(actArgs.begin(), actArgs.end(), argPos)) {
-        os << "    if (shadow && gutils->runtimeActivity && active_" << argname
-           << ") return true;\n";
+        os << "    if (revShadow && gutils->runtimeActivity && active_"
+           << argname << ") return true;\n";
       }
-      for (auto derivOp : pattern.getRules()) {
-        if (hasAdjoint(pattern, derivOp.getRuleDag(), argname)) {
-          os << "    if (shadow && active_"
-             << nameVec[derivOp.getHandledArgIdx()] << ") return true;\n";
-        }
-      }
+      const std::string revCond =
+          shadowUseCond(pattern, argname, /*forward*/ false);
+      if (revCond != "false")
+        os << "    if (revShadow && " << revCond << ") return true;\n";
     }
 
     os << "    if (!shadow && need_" << argname
@@ -149,6 +171,37 @@ inline void emit_BLASDiffUse(TGPattern &pattern, llvm::raw_ostream &os) {
   os << "}\n";
 }
 
+// Whether the value the call CI returns is needed by its own reverse rules:
+// those that read it through PrimalRet, if their argument is active.
+inline void emit_BLASRetDiffUse(const TGPattern &pattern,
+                                llvm::raw_ostream &os) {
+  const bool lv23 = pattern.isBLASLevel2or3();
+  const auto rules = pattern.getRules();
+  const auto actArgs = pattern.getActiveArgs();
+  bool used = false;
+  for (size_t i = 0; i < rules.size(); i++) {
+    if (!containsDef(rules[i].getRuleDag(), "PrimalRet"))
+      continue;
+    if (!used) {
+      used = true;
+      os << "if (blas.function == \"" << pattern.getName() << "\") {\n"
+         << "  if (CI->getType() != blas.fpType(CI->getContext(), "
+         << (has_real_return(pattern.getName()) ? "true" : "false") << "))\n"
+         << "    return false;\n"
+         << "  const bool cublas = blas.prefix == \"cublas_\" || blas.prefix "
+            "== \"cublas\";\n"
+         << "  const int offset = "
+         << (lv23 ? "blas.prefix == \"cblas_\" || cublas" : "cublas") << ";\n";
+    }
+    os << "  if (!gutils->isConstantValue(CI->getArgOperand("
+       << (actArgs[i] - (lv23 ? 1 : 0)) << " + offset)))\n"
+       << "    return true;\n";
+  }
+  if (used)
+    os << "  return false;\n"
+       << "}\n";
+}
+
 inline void emitBlasDiffUse(const RecordKeeper &RK, llvm::raw_ostream &os) {
   emitSourceFileHeader("Rewriters", os);
   const auto &blasPatterns = RK.getAllDerivedDefinitions("CallBlasPattern");
@@ -162,6 +215,11 @@ inline void emitBlasDiffUse(const RecordKeeper &RK, llvm::raw_ostream &os) {
                                                       parsedPattern);
     patternMap.insert(newEntry);
   }
+
+  os << "#ifdef BLAS_RETURN_DIFF_USE\n";
+  for (auto &&newPattern : newBlasPatterns)
+    emit_BLASRetDiffUse(newPattern, os);
+  os << "#else\n";
 
   os << "switch(user->getOpcode()) {\n";
   emitDiffUse(RK, os, InstDerivatives);
@@ -202,6 +260,7 @@ inline void emitBlasDiffUse(const RecordKeeper &RK, llvm::raw_ostream &os) {
   }
   os << "    }\n";
   os << "}\n";
+  os << "#endif\n";
 }
 
 #endif // ENZYME_TBLGEN_BLAS_DIFF_USE_UPDATER_H

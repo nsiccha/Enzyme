@@ -1177,8 +1177,8 @@ bool GradientUtils::assumeDynamicLoopOfSizeOne(Loop *L) const {
         if (!isConstantValue(SI->getPointerOperand()))
           return false;
       }
-      if (auto MTI = dyn_cast<MemTransferInst>(&OI)) {
-        if (!isConstantValue(MTI->getArgOperand(0)))
+      if (auto MI = dyn_cast<MemIntrinsic>(&OI)) {
+        if (!isConstantValue(MI->getRawDest()))
           return false;
       }
     }
@@ -11758,73 +11758,41 @@ nofast:;
   SmallVector<BasicBlock *, 4> targets;
   {
     size_t idx = 0;
-    // Preserve insertion order so cache stores are emitted deterministically.
-    MapVector<BasicBlock * /*storingblock*/,
-              std::map<ConstantInt * /*target*/,
-                       std::vector<BasicBlock *> /*predecessors*/>>
-        storing;
+    DenseMap<BasicBlock *, ConstantInt *> predToTarget;
     for (const auto &pair : targetToPreds) {
+      ConstantInt *val = ConstantInt::get(T, idx);
       for (auto pred : pair.second) {
-        storing[pred.first][ConstantInt::get(T, idx)].push_back(pred.second);
+        assert(pred.second == ctx && "expected edge into context block");
+        auto res = predToTarget.try_emplace(pred.first, val);
+        if (!res.second && res.first->second != val)
+          llvm_unreachable("multi exit edges not supported");
       }
       targets.push_back(pair.first);
       ++idx;
     }
     assert(targets.size() > 0);
 
-    // Each predecessor stores the index of its target before its terminator,
-    // whether or not it then branches to this block. A predecessor that can
-    // also branch elsewhere may be followed, in the same iteration, by another
-    // predecessor, which stores a different index into the same slot: a block
-    // that either jumps to the merge or goes on to a later arm of it. The slot
-    // then holds several values in turn, and the reverse pass must read the
-    // last one. With an invariant group on these stores LLVM may take the
-    // first one for the value of the slot, and replace the load in the reverse
-    // pass by it once the two addresses are the same value, as in a first
-    // reverse iteration that loop unrolling peels off.
-    for (const auto &pair : storing) {
-      bool onlyBranchesHere = hasTerminator(pair.first);
-      if (onlyBranchesHere)
-        for (BasicBlock *succ : successors(pair.first)) {
-          bool recorded = false;
-          for (const auto &targpair : pair.second)
-            recorded |= is_contained(targpair.second, succ);
-          onlyBranchesHere &= recorded;
-        }
-      if (!onlyBranchesHere) {
-        OverwrittenCaches.insert(cache);
-        break;
-      }
+    // Merge the predecessor index via a PHI in ctx and store it once there.
+    // Storing in each predecessor block writes conflicting values to the same
+    // cache slot under the same !invariant.group when one predecessor can
+    // reach another before entering ctx (e.g. a multi-branch if/elseif chain),
+    // which is UB and allows GVN to fold the reverse load to an earlier store.
+    IRBuilder<> ctxbuilder(ctx, ctx->begin());
+    PHINode *phi = ctxbuilder.CreatePHI(T, pred_size(ctx));
+    for (BasicBlock *pred : predecessors(ctx)) {
+      auto found = predToTarget.find(pred);
+      assert(found != predToTarget.end() &&
+             "predecessor missing from targetToPreds");
+      phi->addIncoming(found->second, pred);
     }
-
-    for (const auto &pair : storing) {
-      IRBuilder<> pbuilder(pair.first);
-
-      if (hasTerminator(pair.first))
-        pbuilder.SetInsertPoint(pair.first->getTerminator());
-
-      pbuilder.setFastMathFlags(getFast());
-
-      Value *tostore = ConstantInt::get(T, 0);
-
-      if (pair.second.size() == 1) {
-        tostore = pair.second.begin()->first;
-      } else {
-        assert(0 && "multi exit edges not supported");
-        exit(1);
-        // for(auto targpair : pair.second) {
-        //     tostore = pbuilder.CreateOr(tostore, pred);
-        //}
-      }
-      storeInstructionInCache(lctx, pbuilder, tostore, cache);
-    }
+    storeInstructionInCache(lctx, phi, cache);
   }
 
   bool isi1 = T->isIntegerTy() && cast<IntegerType>(T)->getBitWidth() == 1;
   Value *which = lookupValueFromCache(
       T,
       /*forwardPass*/ isOriginalBlock(*BuilderM.GetInsertBlock()), BuilderM,
-      LimitContext(/*reversePass*/ reverseBlocks.size() > 0, ctx), cache, isi1,
+      lctx, cache, isi1,
       /*available*/ ValueToValueMapTy());
   assert(which);
   assert(which->getType() == T);
@@ -12571,6 +12539,28 @@ void GradientUtils::forceAugmentedReturns() {
       }
     }
   }
+}
+
+void InvertedPointerVH::setVal(llvm::Value *V) {
+  arrayTy = nullptr;
+  arrayElems.clear();
+  if (auto *CA = llvm::dyn_cast_or_null<llvm::ConstantArray>(V)) {
+    arrayTy = CA->getType();
+    arrayElems.reserve(CA->getNumOperands());
+    for (llvm::Use &Op : CA->operands())
+      arrayElems.emplace_back(gutils, Op.get());
+    V = nullptr;
+  }
+  llvm::CallbackVH::setValPtr(V);
+}
+
+llvm::Value *InvertedPointerVH::getValPtr() const {
+  if (!arrayTy)
+    return llvm::CallbackVH::getValPtr();
+  llvm::SmallVector<llvm::Constant *, 4> elems;
+  for (const InvertedPointerVH &elem : arrayElems)
+    elems.push_back(llvm::cast<llvm::Constant>(elem.getValPtr()));
+  return llvm::ConstantArray::get(arrayTy, elems);
 }
 
 void InvertedPointerVH::deleted() {

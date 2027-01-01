@@ -670,6 +670,12 @@ LogicalResult PostOrderWalkDriver::processWorklist() {
   return LogicalResult::success(result);
 }
 
+struct RemoveUnusedEnzymeOpsPass
+    : public enzyme::impl::RemoveUnusedEnzymeOpsPassBase<
+          RemoveUnusedEnzymeOpsPass> {
+  void runOnOperation() override;
+};
+
 } // end anonymous namespace
 
 LogicalResult mlir::enzyme::removeNestedEnzymeOps(Operation *root) {
@@ -678,28 +684,40 @@ LogicalResult mlir::enzyme::removeNestedEnzymeOps(Operation *root) {
   return driver.processWorklist();
 }
 
-namespace {
-struct RemoveUnusedEnzymeOpsPass
-    : public enzyme::impl::RemoveUnusedEnzymeOpsPassBase<
-          RemoveUnusedEnzymeOpsPass> {
-  void runOnOperation() override {
-    auto op = getOperation();
+/// Returns interrupt if `op` is an Enzyme op handled by
+/// RemoveUnusedEnzymeOpsPass.
+static WalkResult checkRemovableEnzymeOp(Operation *op) {
+  if (isa<enzyme::InitOp, enzyme::PushOp, enzyme::PopOp, enzyme::GetOp,
+          enzyme::SetOp, enzyme::IgnoreDerivativesOp>(op))
+    return WalkResult::interrupt();
+  return WalkResult::advance();
+}
 
-    applyPatterns(op);
+/// Returns true if `root` contains any Enzyme op handled by
+/// RemoveUnusedEnzymeOpsPass.
+static bool hasRemovableEnzymeOps(Operation *root) {
+  return root->walk(checkRemovableEnzymeOp).wasInterrupted();
+}
 
-    annotateRegionOpsInLoops(op);
-    bool failed = false;
-    op->walk([&](FunctionOpInterface func) {
-      failed |= removeNestedEnzymeOps(func).failed();
-    });
-
-    if (failed) {
-      signalPassFailure();
-      return;
-    }
-
-    applyPatterns(op);
+void RemoveUnusedEnzymeOpsPass::runOnOperation() {
+  Operation *op = getOperation();
+  if (!hasRemovableEnzymeOps(op)) {
+    markAllAnalysesPreserved();
+    return;
   }
-};
 
-} // end anonymous namespace
+  applyPatterns(op);
+
+  annotateRegionOpsInLoops(op);
+  bool failed = false;
+  op->walk([&](FunctionOpInterface func) {
+    failed |= removeNestedEnzymeOps(func).failed();
+  });
+
+  if (failed) {
+    signalPassFailure();
+    return;
+  }
+
+  applyPatterns(op);
+}

@@ -50,6 +50,7 @@ entry:
 ; CHECK-NEXT: %[[ISZERO:.+]] = fcmp oeq double %[[B]], 0.000000e+00
 ; CHECK-NEXT: br i1 %[[ISZERO]], label %beta.zero.i, label %beta.nonzero.i
 ; CHECK: beta.zero.i:
+; CHECK: zero.clear.i:
 ; CHECK-NEXT: %[[BYTES:.+]] = mul i64 %eff.inner.y.i, 8
 ; CHECK: zero.i:
 ; CHECK: %[[IDX:.+]] = mul i64 %zero.j.i,

@@ -6,22 +6,32 @@
 inline void emit_BLASTypes(raw_ostream &os) {
   os << "const bool byRef = blas.prefix == \"\" || blas.prefix == "
         "\"cublas_\";\n";
-  os << "const bool byRefFloat = byRef || blas.prefix == "
-        "\"cublas\";\n";
+  os << "const bool byRefFloat = blas.byRefFloat();\n";
   os << "(void)byRefFloat;\n";
+  os << "const bool byRefRealFloat = byRef || blas.prefix == \"cublas\";\n";
+  os << "(void)byRefRealFloat;\n";
   os << "const bool cblas = blas.prefix == \"cblas_\";\n";
   os << "const bool cublas = blas.prefix == \"cublas_\" || blas.prefix == "
         "\"cublas\";\n";
-  os << "const bool cublasv2 = blas.prefix == "
-        "\"cublas\" && StringRef(blas.suffix).contains(\"v2\");\n";
+  os << "const bool cublasv2 = blas.cublasv2();\n";
 
   os << "TypeTree ttFloat;\n"
      << "llvm::Type *floatType = blas.fpType(call.getContext(), true); \n"
      << "if (byRefFloat) {\n"
      << "  ttFloat.insert({-1},BaseType::Pointer);\n"
      << "  ttFloat.insert({-1,0},floatType);\n"
+     << "  if (blas.isComplex())\n"
+     << "    ttFloat.insert({-1, (int)(floatType->getPrimitiveSizeInBits() / "
+        "8)}, floatType);\n"
      << "} else { \n"
      << "  ttFloat.insert({-1},floatType);\n"
+     << "}\n"
+     << "TypeTree ttRealFloat;\n"
+     << "if (byRefRealFloat) {\n"
+     << "  ttRealFloat.insert({-1}, BaseType::Pointer);\n"
+     << "  ttRealFloat.insert({-1, 0}, floatType);\n"
+     << "} else {\n"
+     << "  ttRealFloat.insert({-1}, floatType);\n"
      << "}\n";
 
   os << "TypeTree ttFloatRet;\n"
@@ -72,7 +82,10 @@ inline void emit_BLASTA(TGPattern &pattern, raw_ostream &os) {
   auto name = pattern.getName();
   bool lv23 = pattern.isBLASLevel2or3();
 
-  os << "if (blas.function == \"" << name << "\") {\n";
+  os << "if (blas.function == \"" << name << '\"';
+  if (has_active_return(name))
+    os << " && (!byRef || cublas || !call.getType()->isVoidTy())";
+  os << ") {\n";
 
   os << "  const int offset = (";
   if (lv23) {
@@ -83,6 +96,11 @@ inline void emit_BLASTA(TGPattern &pattern, raw_ostream &os) {
   os << " ? 1 : 0);\n";
 
   auto argTypeMap = pattern.getArgTypeMap();
+  const size_t fixedArgs = lv23 ? argTypeMap.size() - 1 : argTypeMap.size();
+  os << "  const size_t minArgs = " << fixedArgs << " + offset"
+     << (has_active_return(name) ? " + (cublasv2 ? 1 : 0)" : "") << ";\n"
+     << "  if (call.arg_size() < minArgs)\n"
+     << "    return;\n";
 
   // Now we can build TypeTrees
   for (size_t j = 0; j < argTypeMap.size(); j++) {
@@ -111,33 +129,11 @@ inline void emit_BLASTA(TGPattern &pattern, raw_ostream &os) {
       break;
     case ArgType::vincData:
       assert(argTypeMap.lookup(j + 1) == ArgType::vincInc);
-      // TODO, we need a get length arg number from vector since always assuming
-      // it is arg 0 is wrong.
-      if (!lv23)
-        os << "  if (auto n = dyn_cast<ConstantInt>(call.getArgOperand(0 + "
-              "offset))) {\n"
-           << "    if (auto inc = dyn_cast<ConstantInt>(call.getArgOperand("
-           << i << " + offset))) {\n"
-           << "      assert(!inc->isNegative());\n"
-           << "      TypeTree ttData = ttPtr;\n"
-           << "      for (size_t i = 1; i < n->getZExtValue(); i++)\n"
-           << "          ttData.insert({-1, int(i * inc->getZExtValue())}, "
-              "floatType);\n"
-           << "      updateAnalysis(call.getArgOperand(" << i
-           << " + offset), ttData, &call);\n"
-           << "    } else {\n"
-           << "      updateAnalysis(call.getArgOperand(" << i
-           << " + offset), ttPtr, &call);\n"
-           << "    }\n"
-           << "  } else {\n"
-           << "    updateAnalysis(call.getArgOperand(" << i
-           << " + offset), ttPtr, &call);\n"
-           << "  }\n";
-      else
-        os << "  updateAnalysis(call.getArgOperand(" << i
-           << (lv23 ? " + offset" : "") << "), ttPtr, &call);\n";
+      os << "  updateAnalysis(call.getArgOperand(" << i
+         << " + offset), ttPtr, &call);\n";
       break;
     case ArgType::mldData:
+    case ArgType::ap:
       os << "  updateAnalysis(call.getArgOperand(" << i
          << " + offset), ttPtr, &call);\n";
       break;
@@ -145,20 +141,24 @@ inline void emit_BLASTA(TGPattern &pattern, raw_ostream &os) {
       os << "  updateAnalysis(call.getArgOperand(" << i
          << " + offset), ttFloat, &call);\n";
       break;
-    case ArgType::ap:
-      // TODO
+    case ArgType::real_fp:
+      os << "  updateAnalysis(call.getArgOperand(" << i
+         << " + offset), ttRealFloat, &call);\n";
+      break;
+    case ArgType::fp_out:
+      os << "  updateAnalysis(call.getArgOperand(" << i
+         << " + offset), ttPtr, &call);\n";
       break;
     case ArgType::cblas_layout:
-      // TODO
+      os << "  if (cblas)\n"
+         << "    updateAnalysis(call.getArgOperand(0), ttInt, &call);\n";
       break;
     case ArgType::uplo:
     case ArgType::trans:
-      os << "  updateAnalysis(call.getArgOperand(" << i
-         << " + offset), ttChar, &call);\n";
-      break;
     case ArgType::diag:
     case ArgType::side:
-      // TODO
+      os << "  updateAnalysis(call.getArgOperand(" << i
+         << " + offset), ttChar, &call);\n";
       break;
     }
   }
@@ -169,8 +169,7 @@ inline void emit_BLASTA(TGPattern &pattern, raw_ostream &os) {
        << "    updateAnalysis(call.getArgOperand(" << ptrRetArg
        << " + offset), ttPtr, &call);\n"
        << "    updateAnalysis(&call, ttCuBlasRet, &call);\n"
-       << "  } else {\n"
-       << "    assert(call.getType()->isFloatingPointTy());\n"
+       << "  } else if (!call.getType()->isVoidTy()) {\n"
        << "    updateAnalysis(&call, ttFloatRet, &call);\n"
        << "  }\n";
   } else {

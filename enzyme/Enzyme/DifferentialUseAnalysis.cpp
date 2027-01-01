@@ -70,6 +70,19 @@ static bool allocationNeededInReverse(const GradientUtils *gutils,
                                       const Value *val);
 
 static bool hasRuleInstead(const CallBase &call, const TargetLibraryInfo &TLI);
+/// With runtime activity, the reverse pass compares the pointer of a floating
+/// point store or load with its shadow, unless the pointer is into an
+/// allocation of this function, which always differs from its shadow (see
+/// visitCommonStore and addToInvertedPtrDiffe).
+static bool differsFromShadowInReverse(const GradientUtils *gutils,
+                                       const Value *ptr, DerivativeMode mode) {
+  if (mode != DerivativeMode::ReverseModePrimal &&
+      mode != DerivativeMode::ReverseModeGradient &&
+      mode != DerivativeMode::ReverseModeCombined)
+    return false;
+  auto base = getBaseObject(ptr);
+  return isa<AllocaInst>(base) || isAllocationCall(base, gutils->TLI);
+}
 
 bool DifferentialUseAnalysis::is_use_directly_needed_in_reverse(
     const GradientUtils *gutils, const Value *val, DerivativeMode mode,
@@ -154,7 +167,8 @@ bool DifferentialUseAnalysis::is_use_directly_needed_in_reverse(
       }
 
       // And runtime activity updates
-      if (gutils->runtimeActivity && SI->getPointerOperand() == val) {
+      if (gutils->runtimeActivity && SI->getPointerOperand() == val &&
+          !differsFromShadowInReverse(gutils, val, mode)) {
         auto &DL = gutils->newFunc->getParent()->getDataLayout();
         auto ET = SI->getValueOperand()->getType();
         auto storeSize = (DL.getTypeSizeInBits(ET) + 7) / 8;
@@ -168,7 +182,7 @@ bool DifferentialUseAnalysis::is_use_directly_needed_in_reverse(
             vd = defaultTypeTreeForLLVM(ET, const_cast<StoreInst *>(SI));
           }
         }
-        bool hasFloat = true;
+        bool hasFloat = false;
         for (ssize_t i = -1; i < (ssize_t)storeSize; ++i) {
           if (vd[{(int)i}].isFloat()) {
             hasFloat = true;
@@ -247,7 +261,8 @@ bool DifferentialUseAnalysis::is_use_directly_needed_in_reverse(
 
   if (!shadow)
     if (auto LI = dyn_cast<LoadInst>(user)) {
-      if (gutils->runtimeActivity) {
+      if (gutils->runtimeActivity &&
+          !differsFromShadowInReverse(gutils, LI->getPointerOperand(), mode)) {
         auto vd = TR.queryOrTrueType(const_cast<llvm::Instruction *>(user));
         if (!vd.isKnown()) {
           auto ET = LI->getType();
@@ -260,7 +275,7 @@ bool DifferentialUseAnalysis::is_use_directly_needed_in_reverse(
         }
         auto &DL = gutils->newFunc->getParent()->getDataLayout();
         auto LoadSize = (DL.getTypeSizeInBits(LI->getType()) + 1) / 8;
-        bool hasFloat = true;
+        bool hasFloat = false;
         for (ssize_t i = -1; i < (ssize_t)LoadSize; ++i) {
           if (vd[{(int)i}].isFloat()) {
             hasFloat = true;
@@ -2425,6 +2440,27 @@ void pushLoopyPHIPreheader(const GradientUtils *gutils, llvm::Value *V,
         break;
     }
   }
+}
+
+bool is_blas_return_needed_in_reverse(const GradientUtils *gutils,
+                                      const CallInst *CI, DerivativeMode mode) {
+  // Forward mode keeps no value for later.
+  if (mode == DerivativeMode::ForwardMode ||
+      mode == DerivativeMode::ForwardModeError)
+    return false;
+  if (CI->getType()->isVoidTy())
+    return false;
+  auto blasMetaData =
+      extractBLAS(getFuncNameFromCall(const_cast<CallInst *>(CI)));
+  if (!blasMetaData)
+    return false;
+  if (gutils->isConstantInstruction(const_cast<CallInst *>(CI)))
+    return false;
+  BlasInfo blas = *blasMetaData;
+#define BLAS_RETURN_DIFF_USE
+#include "BlasDiffUse.inc"
+#undef BLAS_RETURN_DIFF_USE
+  return false;
 }
 
 } // namespace DifferentialUseAnalysis

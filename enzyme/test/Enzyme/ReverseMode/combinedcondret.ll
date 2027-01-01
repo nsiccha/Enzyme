@@ -36,7 +36,7 @@ exit:
 
 ; The returned value reads memory the call may write, from a block the call
 ; does not dominate.
-define double @cond_dep(double %x, double* %p, i64* %q, i1 %c) {
+define double @cond_dep(double %x, double* %p, double* %q, i1 %c) {
 entry:
   %v = fmul double %x, 3.000000e+00
   br i1 %c, label %docall, label %exit
@@ -46,18 +46,16 @@ docall:
   br label %exit
 
 exit:
-  %n = load i64, i64* %q, align 8
-  %nf = sitofp i64 %n to double
+  %nf = load double, double* %q, align 8
   %r = fadd double %v, %nf
   ret double %r
 }
 
 ; Two returns after the call, one of them reading memory the call may write.
-define double @two_returns(double %x, double* %p, i64* %q, i1 %c) {
+define double @two_returns(double %x, double* %p, double* %q, i1 %c) {
 entry:
   call fastcc void @square(double* nocapture nofree noundef nonnull %p)
-  %n = load i64, i64* %q, align 8
-  %nf = sitofp i64 %n to double
+  %nf = load double, double* %q, align 8
   br i1 %c, label %first, label %second
 
 first:
@@ -74,15 +72,15 @@ entry:
   ret { double, double } %res
 }
 
-define { double, double } @wrap_dep(double %x, double* %p, double* %dp, i64* %q, i1 %c) {
+define { double, double } @wrap_dep(double %x, double* %p, double* %dp, double* %q, i1 %c) {
 entry:
-  %res = call { double, double } (...) @__enzyme_autodiff(double (double, double*, i64*, i1)* @cond_dep, metadata !"enzyme_primal_return", double %x, metadata !"enzyme_dup", double* %p, double* %dp, metadata !"enzyme_const", i64* %q, metadata !"enzyme_const", i1 %c)
+  %res = call { double, double } (...) @__enzyme_autodiff(double (double, double*, double*, i1)* @cond_dep, metadata !"enzyme_primal_return", double %x, metadata !"enzyme_dup", double* %p, double* %dp, metadata !"enzyme_const", double* %q, metadata !"enzyme_const", i1 %c)
   ret { double, double } %res
 }
 
-define { double, double } @wrap_two_returns(double %x, double* %p, double* %dp, i64* %q, i1 %c) {
+define { double, double } @wrap_two_returns(double %x, double* %p, double* %dp, double* %q, i1 %c) {
 entry:
-  %res = call { double, double } (...) @__enzyme_autodiff(double (double, double*, i64*, i1)* @two_returns, metadata !"enzyme_primal_return", double %x, metadata !"enzyme_dup", double* %p, double* %dp, metadata !"enzyme_const", i64* %q, metadata !"enzyme_const", i1 %c)
+  %res = call { double, double } (...) @__enzyme_autodiff(double (double, double*, double*, i1)* @two_returns, metadata !"enzyme_primal_return", double %x, metadata !"enzyme_dup", double* %p, double* %dp, metadata !"enzyme_const", double* %q, metadata !"enzyme_const", i1 %c)
   ret { double, double } %res
 }
 
@@ -102,12 +100,11 @@ attributes #0 = { argmemonly noinline nounwind }
 ; The call is not combined: the forward pass runs it augmented, so the load and
 ; the store of the return value stay on the path that skips it.
 
-; CHECK: define internal { double, double } @diffecond_dep(double %x, double* nocapture %p, double* nocapture %"p'", i64* nocapture readonly %q, i1 %c, double %differeturn)
+; CHECK: define internal { double, double } @diffecond_dep(double %x, double* nocapture %p, double* nocapture %"p'", double* nocapture readonly %q, i1 %c, double %differeturn)
 ; CHECK: {{^}}docall:
 ; CHECK-NEXT:   %_augmented = call {{(fast )?}}fastcc double @augmented_square(double* nofree %p, double* nofree %"p'")
 ; CHECK: {{^}}exit:
-; CHECK-NEXT:   %n = load i64, i64* %q, align 8
-; CHECK-NEXT:   %nf = sitofp i64 %n to double
+; CHECK-NEXT:   %nf = load double, double* %q, align 8
 ; CHECK-NEXT:   %r = fadd double %v, %nf
 ; CHECK-NEXT:   store double %r, double* %toreturn, align 8
 ; CHECK-NEXT:   br label %invertexit
@@ -115,7 +112,7 @@ attributes #0 = { argmemonly noinline nounwind }
 ; The call is not combined: a moved store of one return value would overwrite
 ; the other's on the path that took the other return.
 
-; CHECK: define internal { double, double } @diffetwo_returns(double %x, double* nocapture %p, double* nocapture %"p'", i64* nocapture readonly %q, i1 %c, double %differeturn)
+; CHECK: define internal { double, double } @diffetwo_returns(double %x, double* nocapture %p, double* nocapture %"p'", double* nocapture readonly %q, i1 %c, double %differeturn)
 ; CHECK: %_augmented = call {{(fast )?}}fastcc double @augmented_square(double* nofree %p, double* nofree %"p'")
 ; CHECK: {{^}}first:
 ; CHECK-NEXT:   store double %nf, double* %toreturn, align 8

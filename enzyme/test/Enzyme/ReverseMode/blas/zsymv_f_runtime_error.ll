@@ -39,10 +39,11 @@ entry:
 
 ; CHECK-LABEL: define internal void @diffef(i8* noalias %y, i8* %"y'",
 ; CHECK: invertentry:
-; CHECK: call i32 @puts(
-; CHECK-NEXT: call void @exit(i32 1)
+; CHECK-NOT: call i32 @puts(
 ; CHECK: %[[SRC:.+]] = bitcast i8* %beta to <2 x double>*
-; CHECK: %[[B:.+]] = load <2 x double>, <2 x double>* %[[SRC]]
+; CHECK-NEXT: %[[B0:.+]] = load <2 x double>, <2 x double>* %[[SRC]]
+; CHECK: store <2 x double> %conj, <2 x double>* %byref.conj
+; CHECK: %[[B:.+]] = load <2 x double>, <2 x double>* %byref.conj
 ; CHECK-NEXT: %[[R:.+]] = extractelement <2 x double> %[[B]], i64 0
 ; CHECK-NEXT: %[[I:.+]] = extractelement <2 x double> %[[B]], i64 1
 ; CHECK-NEXT: %[[R0:.+]] = fcmp oeq double %[[R]], 0.000000e+00

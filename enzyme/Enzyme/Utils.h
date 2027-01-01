@@ -260,6 +260,20 @@ llvm::Value *CreateAllocation(llvm::IRBuilder<> &B, llvm::Type *T,
                               llvm::Instruction **ZeroMem = nullptr,
                               bool isDefault = false);
 llvm::CallInst *CreateDealloc(llvm::IRBuilder<> &B, llvm::Value *ToFree);
+
+/// Allocates a temporary of \p Count elements of \p T for the derivative of a
+/// BLAS call: with cudaMalloc if \p onDevice, because cuBLAS takes its vectors
+/// and matrices in device memory, and with CreateAllocation otherwise. Any
+/// alloca this needs is created by \p AllocaB. \p Ident receives the tag that
+/// pairs a host allocation with its free.
+llvm::Value *CreateBlasTmp(llvm::IRBuilder<> &B, llvm::IRBuilder<> &AllocaB,
+                           bool onDevice, llvm::Type *T, llvm::Value *Count,
+                           const llvm::Twine &Name, llvm::MDNode *&Ident,
+                           bool guaranteedFree = true);
+/// Frees a temporary created by CreateBlasTmp.
+void FreeBlasTmp(llvm::IRBuilder<> &B, bool onDevice, llvm::Value *Tmp,
+                 llvm::MDNode *Ident, bool markCacheFree = false);
+
 void ZeroMemory(llvm::IRBuilder<> &Builder, llvm::Type *T, llvm::Value *obj,
                 bool isTape);
 
@@ -288,6 +302,13 @@ bool isLargeTapeType(llvm::Type *T);
 bool exceedsTargetParamLimit(const llvm::Module &M,
                              llvm::ArrayRef<llvm::Type *> Others,
                              llvm::Type *Tape);
+
+/// Cap the alignment of a load or store to heap-allocated tape memory (from
+/// CreateAllocation) to at most 8 bytes, matching
+/// CacheUtility::getCacheAlignment.
+static inline llvm::Align getHeapTapeAlignment(llvm::Align ABIAlign) {
+  return std::min(ABIAlign, llvm::Align(8));
+}
 
 class GradientUtils;
 extern llvm::StringMap<std::function<llvm::Value *(
@@ -1027,6 +1048,18 @@ static inline bool endsWith(llvm::StringRef string, llvm::StringRef suffix) {
 #endif // LLVM_VERSION_MAJOR
 }
 
+/// Spelling of a BLAS routine whose library symbol is not
+/// <type letter><name>, as declared in BlasDerivatives.td.
+struct BlasSymbol {
+  /// Name of the derivative rule.
+  const char *function;
+  /// Name of the routine in the library, without type letters.
+  const char *stem;
+  /// Type letters of the c and z variants.
+  const char *c;
+  const char *z;
+};
+
 struct BlasInfo {
   std::string floatType;
   std::string prefix;
@@ -1038,6 +1071,27 @@ struct BlasInfo {
     return floatType == "c" || floatType == "C" || floatType == "z" ||
            floatType == "Z";
   }
+
+  /// Whether scalars of the element type are passed by reference: always in
+  /// Fortran and to cuBLAS, and for complex types in CBLAS.
+  bool byRefFloat() const {
+    return prefix == "" || prefix == "cublas_" || prefix == "cublas" ||
+           (prefix == "cblas_" && isComplex());
+  }
+  /// Whether such a scalar is passed by a reference that can be read on the
+  /// host. The scalars of the cuBLAS C API may live on the device.
+  bool hostRefFloat() const { return byRefFloat() && prefix != "cublas"; }
+  /// Whether this is the cuBLAS v2 C API (which returns scalars via a trailing
+  /// pointer argument).
+  bool cublasv2() const {
+    return prefix == "cublas" && llvm::StringRef(suffix).contains("v2");
+  }
+
+  /// Return the BLAS library symbol name for routine \p func in this library's
+  /// calling convention and scalar precision (handling 2-letter complex
+  /// prefixes such as scnrm2/dznrm2 and csscal/zdscal, cuBLAS trmm_oop/geam,
+  /// and cuBLAS v2 copy).
+  std::string funcName(llvm::StringRef func) const;
 
   llvm::Type *fpType(llvm::LLVMContext &ctx, bool to_scalar = false) const;
   llvm::IntegerType *intType(llvm::LLVMContext &ctx) const;
@@ -3087,8 +3141,30 @@ void callTriSolve(llvm::IRBuilder<> &B, BlasInfo blas,
                   llvm::ArrayRef<llvm::OperandBundleDef> bundles,
                   llvm::Value *cond = nullptr);
 
-/// Combined reverse-mode adjoint w.r.t. A and B for real Cholesky solve
-/// (potrs): F F^T X = B (F = L or U^T), using post-primal X. Uses a 5 n^2 r
+/// Solve (F F^H) * X = B in place in B given the Cholesky factor in A,
+/// dispatching to two trsv calls when nrhs == 1 and potrs otherwise.
+/// \p args are [layout or handle,] uplo, n, nrhs, A, lda, B, ldb, info.
+void callPotrsSolve(llvm::IRBuilder<> &B, BlasInfo blas,
+                    llvm::StringRef calledName, llvm::Type *blasFPType,
+                    llvm::Type *blasIntType, llvm::Type *vecType,
+                    llvm::ArrayRef<llvm::Value *> args,
+                    llvm::ArrayRef<llvm::OperandBundleDef> bundles,
+                    llvm::Value *cond = nullptr);
+
+/// Compute B := alpha * op(A) * B (or B * op(A)) when \p isSolve is false, or
+/// solve op(A) * X = alpha * B (or X * op(A) = alpha * B) in place in B when
+/// \p isSolve is true, dispatching single-vector shapes to trmv / trsv on CPU.
+/// \p args are [layout or handle,] side, uplo, trans, diag, m, n, alpha, A,
+/// lda, B, ldb.
+void callTriMatOp(llvm::IRBuilder<> &B, BlasInfo blas,
+                  llvm::StringRef calledName, llvm::Type *blasFPType,
+                  llvm::Type *blasIntType, llvm::Type *vecType,
+                  llvm::ArrayRef<llvm::Value *> args,
+                  llvm::ArrayRef<llvm::OperandBundleDef> bundles, bool isSolve,
+                  llvm::Value *cond = nullptr);
+
+/// Combined reverse-mode adjoint w.r.t. A and B for the Cholesky solve
+/// (potrs): F F^H X = B (F = L or U^H), using post-primal X. Uses a 5 n^2 r
 /// path with TriRankKUpdate (and trsv/trmv when nrhs == 1) when nrhs <= n, and
 /// a 4 n^2 r + n^3 syr2k + trmm path when nrhs > n.
 /// \p args are [layout or handle,] uplo, n, nrhs, A, lda, X, ldx, dB, lddb,
@@ -3123,8 +3199,8 @@ void callPotrfFwd(llvm::IRBuilder<> &B, BlasInfo blas,
                   llvm::ArrayRef<llvm::OperandBundleDef> bundles,
                   llvm::Value *cond = nullptr);
 
-/// Reverse-mode adjoint for real Cholesky factorization (potrf): A = L L^T or
-/// U^T U. Updates the uplo triangle of dA in place using a blocked Murray
+/// Reverse-mode adjoint for the Cholesky factorization (potrf): A = L L^H or
+/// U^H U. Updates the uplo triangle of dA in place using a blocked Murray
 /// (2016) algorithm (triangle-only storage convention, zero heap allocation).
 /// \p args are [layout or handle,] uplo, n, A, lda, dA, ldda.
 void callPotrfRev(llvm::IRBuilder<> &B, BlasInfo blas,
@@ -3155,6 +3231,192 @@ llvm::Constant *getBlasFPConstant(llvm::Type *fpType, double val);
 /// equals the real constant \p c (with imaginary part 0 for `<2 x fp>`).
 llvm::Value *isBlasFPConst(llvm::IRBuilder<> &B, llvm::Type *fpType,
                            llvm::Value *val, double c);
+
+/// Convert a complex value between `<2 x fp>` and a 2-element `{fp, fp}`
+/// struct (used by C99/Fortran complex return ABIs). Returns \p val unchanged
+/// when its type already matches \p targetTy.
+llvm::Value *convertComplexReturn(llvm::IRBuilder<> &B, llvm::Value *val,
+                                  llvm::Type *targetTy);
+
+/// Return the complex conjugate of \p val if it is a `<2 x fp>` vector, and
+/// \p val unchanged otherwise.
+llvm::Value *emitBlasConj(llvm::IRBuilder<> &B, llvm::Value *val);
+
+/// Conjugate a BLAS scalar argument (by value or by reference), unless the
+/// i1 \p unless is given and true. Returns \p arg unchanged for real types.
+llvm::Value *emitBlasConjArg(llvm::IRBuilder<> &B, llvm::Type *fpType,
+                             llvm::Value *arg, llvm::IRBuilder<> &entryBuilder,
+                             const llvm::Twine &name = "conj",
+                             llvm::Value *unless = nullptr);
+
+/// Conjugates a complex vector (!\p isMat) or matrix (\p isMat) in place.
+/// \p args are [handle,] [trans,] n, x, incx for a vector, and
+/// [layout/handle,] [trans,] m, n, A, lda for a matrix. With \p ifTrans, trans
+/// is given and nothing is done unless it is 'T'.
+void callConjInPlace(llvm::IRBuilder<> &B, BlasInfo blas,
+                     llvm::StringRef calledName, llvm::Type *blasFPType,
+                     llvm::Type *blasIntType, llvm::Type *vecType,
+                     llvm::ArrayRef<llvm::Value *> args,
+                     llvm::ArrayRef<llvm::OperandBundleDef> bundles, bool isMat,
+                     bool ifTrans, llvm::Value *cond = nullptr);
+
+/// Conjugate the uplo triangle of a complex n x n matrix in place, leaving the
+/// other triangle untouched. \p args are [layout/handle,] uplo, n, A, lda.
+void callTriConjInPlace(llvm::IRBuilder<> &B, BlasInfo blas,
+                        llvm::StringRef calledName, llvm::Type *blasFPType,
+                        llvm::Type *blasIntType, llvm::Type *vecType,
+                        llvm::ArrayRef<llvm::Value *> args,
+                        llvm::ArrayRef<llvm::OperandBundleDef> bundles,
+                        llvm::Value *cond = nullptr);
+
+/// Lift a real BLAS scalar argument to a complex `<2 x fp>` argument `{r, 0}`
+/// in the target BLAS calling convention. Returns \p arg unchanged for real
+/// BLAS types.
+llvm::Value *emitBlasRealToComplexArg(llvm::IRBuilder<> &B, llvm::Type *fpType,
+                                      llvm::Type *realFpType, llvm::Value *arg,
+                                      bool byRefFloat, llvm::Type *blasFPType,
+                                      llvm::IRBuilder<> &entryBuilder,
+                                      const llvm::Twine &name = "to.complex");
+
+/// Compute complex dot product `x^H * y` (when \p isConj) or `x^T * y`
+/// (when !\p isConj), returning a `<2 x fp>` value.
+/// \p args are [handle,] n, x, incx, y, incy.
+llvm::Value *callDotC(llvm::IRBuilder<> &B, BlasInfo blas,
+                      llvm::StringRef calledName, llvm::Type *blasFPType,
+                      llvm::Type *blasIntType, llvm::Type *vecType,
+                      llvm::ArrayRef<llvm::Value *> args,
+                      llvm::ArrayRef<llvm::OperandBundleDef> bundles,
+                      bool isConj, llvm::Value *cond = nullptr);
+
+/// Compute `Re(x^H * y)` for complex vectors, returning a scalar real value
+/// (`float` or `double`).
+/// \p args are [handle,] n, x, incx, y, incy.
+llvm::Value *callRealDotC(llvm::IRBuilder<> &B, BlasInfo blas,
+                          llvm::StringRef calledName, llvm::Type *blasFPType,
+                          llvm::Type *blasIntType, llvm::Type *vecType,
+                          llvm::ArrayRef<llvm::Value *> args,
+                          llvm::ArrayRef<llvm::OperandBundleDef> bundles,
+                          llvm::Value *cond = nullptr);
+
+/// Emit `y += alpha * conj(x)` for complex vectors.
+/// \p args are [handle,] n, alpha, x, incx, y, incy.
+void callConjAxpy(llvm::IRBuilder<> &B, BlasInfo blas,
+                  llvm::StringRef calledName, llvm::Type *blasFPType,
+                  llvm::Type *blasIntType, llvm::Type *vecType,
+                  llvm::ArrayRef<llvm::Value *> args,
+                  llvm::ArrayRef<llvm::OperandBundleDef> bundles,
+                  llvm::Value *cond = nullptr);
+
+/// Compute `t = x^T * y` (!isConj) or `t = x^H * y` (isConj) and write
+/// `*res = t` when `accum == 0` or `*res += t` when `accum != 0`.
+/// \p args are n, x, incx, y, incy, accum, res.
+void callDotSubAddImpl(llvm::IRBuilder<> &B, BlasInfo blas,
+                       llvm::StringRef calledName, llvm::Type *blasFPType,
+                       llvm::Type *blasIntType, llvm::Type *vecType,
+                       llvm::ArrayRef<llvm::Value *> args,
+                       llvm::ArrayRef<llvm::OperandBundleDef> bundles,
+                       bool isConj, llvm::Value *cond = nullptr);
+
+/// Clear a single scalar output slot `*res = 0`.
+/// \p args are [handle,] res.
+void callScalarZero(llvm::IRBuilder<> &B, BlasInfo blas,
+                    llvm::StringRef calledName, llvm::Type *blasFPType,
+                    llvm::Type *blasIntType, llvm::Type *vecType,
+                    llvm::ArrayRef<llvm::Value *> args,
+                    llvm::ArrayRef<llvm::OperandBundleDef> bundles,
+                    llvm::Value *cond = nullptr);
+
+/// Reverse-mode complex `gemv` adjoint w.r.t. `A`.
+/// \p args are [layout/handle,] transa, m, n, alpha, x, incx, dy, incy, dA,
+/// ldda.
+void callGemvRevA(llvm::IRBuilder<> &B, BlasInfo blas,
+                  llvm::StringRef calledName, llvm::Type *blasFPType,
+                  llvm::Type *blasIntType, llvm::Type *vecType,
+                  llvm::ArrayRef<llvm::Value *> args,
+                  llvm::ArrayRef<llvm::OperandBundleDef> bundles,
+                  llvm::Value *cond = nullptr);
+
+/// Zeroes the imaginary part of the diagonal of an n x n complex matrix (e.g.,
+/// Hermitian output of herk/her2k/her/her2).
+/// \p args are [layout/handle,] n, mat, ld.
+void callHermZeroDiagImag(llvm::IRBuilder<> &B, BlasInfo blas,
+                          llvm::StringRef calledName, llvm::Type *blasFPType,
+                          llvm::Type *blasIntType, llvm::Type *vecType,
+                          llvm::ArrayRef<llvm::Value *> args,
+                          llvm::ArrayRef<llvm::OperandBundleDef> bundles,
+                          llvm::Value *cond = nullptr);
+
+/// Complex reverse-mode `symv` adjoint w.r.t. symmetric `A`:
+/// dA_{ii} += conj(alpha)*conj(x_i)*dy_i,
+/// dA_{ij} += conj(alpha)*(conj(x_j)*dy_i + conj(x_i)*dy_j) for i != j in uplo.
+/// \p args are [layout/handle,] uplo, n, alpha, x, incx, dy, incy, dA, ldda.
+void callSymvRevA(llvm::IRBuilder<> &B, BlasInfo blas,
+                  llvm::StringRef calledName, llvm::Type *blasFPType,
+                  llvm::Type *blasIntType, llvm::Type *vecType,
+                  llvm::ArrayRef<llvm::Value *> args,
+                  llvm::ArrayRef<llvm::OperandBundleDef> bundles,
+                  llvm::Value *cond = nullptr);
+
+/// Complex reverse-mode `spmv` adjoint w.r.t. packed symmetric `ap`.
+/// \p args are [layout,] uplo, n, alpha, x, incx, dy, incy, dap.
+void callSpmvRevA(llvm::IRBuilder<> &B, BlasInfo blas,
+                  llvm::StringRef calledName, llvm::Type *blasFPType,
+                  llvm::Type *blasIntType, llvm::Type *vecType,
+                  llvm::ArrayRef<llvm::Value *> args,
+                  llvm::ArrayRef<llvm::OperandBundleDef> bundles,
+                  llvm::Value *cond = nullptr);
+
+/// Reverse-mode `hemv` adjoint w.r.t. Hermitian `A` via `her2` with diagonal
+/// preservation (halving the real update and preserving Im(dA_ii)).
+/// \p args are [layout/handle,] uplo, n, alpha, x, incx, dy, incy, dA, ldda.
+void callHemvRevA(llvm::IRBuilder<> &B, BlasInfo blas,
+                  llvm::StringRef calledName, llvm::Type *blasFPType,
+                  llvm::Type *blasIntType, llvm::Type *vecType,
+                  llvm::ArrayRef<llvm::Value *> args,
+                  llvm::ArrayRef<llvm::OperandBundleDef> bundles,
+                  llvm::Value *cond = nullptr);
+
+/// Reverse-mode `hpmv` adjoint w.r.t. packed Hermitian `ap` via `hpr2` with
+/// diagonal preservation.
+/// \p args are [layout/handle,] uplo, n, alpha, x, incx, dy, incy, dap.
+void callHpmvRevA(llvm::IRBuilder<> &B, BlasInfo blas,
+                  llvm::StringRef calledName, llvm::Type *blasFPType,
+                  llvm::Type *blasIntType, llvm::Type *vecType,
+                  llvm::ArrayRef<llvm::Value *> args,
+                  llvm::ArrayRef<llvm::OperandBundleDef> bundles,
+                  llvm::Value *cond = nullptr);
+
+/// Reverse-mode `hemm` adjoint w.r.t. `A` via `her2k` with diagonal
+/// preservation.
+/// \p args are [layout/handle,] side, uplo, m, n, alpha, B, ldb, dC, lddc,
+/// dA, ldda.
+void callHemmRevA(llvm::IRBuilder<> &B, BlasInfo blas,
+                  llvm::StringRef calledName, llvm::Type *blasFPType,
+                  llvm::Type *blasIntType, llvm::Type *vecType,
+                  llvm::ArrayRef<llvm::Value *> args,
+                  llvm::ArrayRef<llvm::OperandBundleDef> bundles,
+                  llvm::Value *cond = nullptr);
+
+/// Triangular Frobenius inner product over the `uplo` triangle of n x n
+/// matrices (`hermDiag` uses real-only diagonal products and returns real).
+/// \p args are [layout/handle,] uplo, n, A, lda, B.
+llvm::Value *
+callTriInnerProdImpl(llvm::IRBuilder<> &B, BlasInfo blas,
+                     llvm::StringRef calledName, llvm::Type *blasFPType,
+                     llvm::Type *blasIntType, llvm::Type *vecType,
+                     llvm::ArrayRef<llvm::Value *> args,
+                     llvm::ArrayRef<llvm::OperandBundleDef> bundles,
+                     bool hermDiag, llvm::Value *cond = nullptr);
+
+/// Reverse-mode `syrk`/`syr2k`/`herk`/`her2k` scalar `alpha` adjoint via an
+/// O(nk) temporary.
+/// \p args are [layout/handle,] uplo, trans, n, k, A, lda[, B, ldb], dC, lddc.
+llvm::Value *callRankKRevAlphaImpl(
+    llvm::IRBuilder<> &B, BlasInfo blas, llvm::StringRef calledName,
+    llvm::Type *blasFPType, llvm::Type *blasIntType, llvm::Type *vecType,
+    llvm::ArrayRef<llvm::Value *> args,
+    llvm::ArrayRef<llvm::OperandBundleDef> bundles, llvm::StringRef helperName,
+    bool isHerm, bool isRank2K, llvm::Value *cond = nullptr);
 
 static inline bool isKnownFalse(llvm::Value *V) {
   auto *CI = llvm::dyn_cast_or_null<llvm::ConstantInt>(V);
@@ -3199,6 +3461,12 @@ llvm::Value *callIfBlasCond(llvm::IRBuilder<> &B, llvm::Value *cond,
                             llvm::ArrayRef<llvm::Value *> args,
                             llvm::ArrayRef<llvm::OperandBundleDef> bundles);
 
+/// Store \p val into \p ptr with \p align when \p cond holds, using an
+/// AlwaysInline helper if \p cond is dynamic so the caller's basic block is
+/// not split mid-forward-pass.
+void storeIfBlasCond(llvm::IRBuilder<> &B, llvm::Value *cond, llvm::Value *val,
+                     llvm::Value *ptr, llvm::Align align);
+
 /// Return an i1 that is true unless \p alpha (and, if non-null, \p dalpha)
 /// equals zero (preserving IEEE NaN comparisons without fast-math flags).
 llvm::Value *isBlasFPNonZero(llvm::IRBuilder<> &B, llvm::Type *fpType,
@@ -3224,7 +3492,8 @@ llvm::Value *get_cached_mat_width(llvm::IRBuilder<> &B,
                                   llvm::Value *arg_ld, llvm::Value *dim_1,
                                   llvm::Value *dim_2, bool cacheMat, bool byRef,
                                   bool cublas, llvm::IntegerType *intType,
-                                  llvm::Value *one);
+                                  llvm::Value *one,
+                                  llvm::Value *layout = nullptr);
 
 template <typename T>
 static inline void append(llvm::SmallVectorImpl<T> &vec) {}
@@ -3243,6 +3512,17 @@ static inline llvm::SmallVector<llvm::Value *, 1> concat_values(T &&...t) {
 
 llvm::Value *is_normal(llvm::IRBuilder<> &B, llvm::Value *trans, bool byRef,
                        bool cublas);
+llvm::Value *is_conj_trans(llvm::IRBuilder<> &B, llvm::Value *trans, bool byRef,
+                           bool cublas);
+/// The flag of a conjugate transpose, passed the way \p trans is.
+llvm::Value *conj_trans_like(llvm::IRBuilder<> &B, llvm::Value *trans,
+                             bool byRef, bool cublas,
+                             llvm::IntegerType *julia_decl,
+                             llvm::IRBuilder<> &entryBuilder,
+                             const llvm::Twine &name);
+/// Whether \p trans is 'T', a transpose without conjugation.
+llvm::Value *is_plain_trans(llvm::IRBuilder<> &B, llvm::Value *trans,
+                            bool byRef, bool cublas);
 llvm::Value *is_left(llvm::IRBuilder<> &B, llvm::Value *side, bool byRef,
                      bool cublas);
 llvm::Value *is_lower(llvm::IRBuilder<> &B, llvm::Value *uplo, bool byRef,

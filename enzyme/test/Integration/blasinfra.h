@@ -2008,9 +2008,10 @@ cublasDger(cublasHandle_t *handle, int M, int N, double *alpha, double *X,
   return cublasStatus_t::CUBLAS_STATUS_SUCCESS;
 }
 
-__attribute__((noinline)) cublasStatus_t cublasDcopy(cublasHandle_t *handle,
-                                                     int N, double *X, int incX,
-                                                     double *Y, int incY) {
+__attribute__((noinline)) cublasStatus_t cublasDcopy_v2(cublasHandle_t *handle,
+                                                        int N, double *X,
+                                                        int incX, double *Y,
+                                                        int incY) {
   calls.push_back((BlasCall){ABIType::CUBLAS,
                              handle,
                              inDerivative,
@@ -2032,6 +2033,17 @@ __attribute__((noinline)) cublasStatus_t cublasDcopy(cublasHandle_t *handle,
                              UNUSED_TRANS,
                              UNUSED_TRANS,
                              UNUSED_TRANS});
+  return cublasStatus_t::CUBLAS_STATUS_SUCCESS;
+}
+
+__attribute__((noinline)) cublasStatus_t cudaMalloc(void **devPtr,
+                                                    size_t size) {
+  *devPtr = malloc(size ? size : 1);
+  return cublasStatus_t::CUBLAS_STATUS_SUCCESS;
+}
+
+__attribute__((noinline)) cublasStatus_t cudaFree(void *devPtr) {
+  free(devPtr);
   return cublasStatus_t::CUBLAS_STATUS_SUCCESS;
 }
 

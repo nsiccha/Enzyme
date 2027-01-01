@@ -123,44 +123,33 @@ declare double @__enzyme_autodiff(...)
 ; Which index stands for which arm follows the order of the blocks in memory,
 ; so the checks leave the indices open.
 
-; %loop and %b1 store on both of their paths, %armC and %armD store again: no
-; store into either cache, and no load from it, carries an invariant group.
+; Upstream #4374 merges the predecessor index via a PHI in %merge and issues one
+; store per cache per iteration there, so no predecessor overwrites the slot.
 ; CHECK-LABEL: define internal { double } @diffeearlyarms(
 ; CHECK: entry:
 ; CHECK:   %malloccall = tail call noalias nonnull {{.*}}@malloc(i64 %n), !enzyme_cache_alloc
 ; CHECK: loop:
-; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1{{$}}
-; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1{{$}}
-; CHECK-NEXT:   br i1 %small, label %merge, label %b1
+; CHECK-NOT: store i8
+; CHECK:   br i1 %small, label %merge, label %b1
 ; CHECK: b1:
-; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1{{$}}
-; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1{{$}}
-; CHECK-NEXT:   br i1 %zero, label %merge, label %b2
-; CHECK: armC:
-; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1{{$}}
-; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1{{$}}
-; CHECK-NEXT:   br label %merge
-; CHECK: armD:
-; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1{{$}}
-; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1{{$}}
-; CHECK-NEXT:   br label %merge
+; CHECK-NOT: store i8
+; CHECK:   br i1 %zero, label %merge, label %b2
+; CHECK: merge:
+; CHECK:   %[[idx1:.+]] = phi i8
+; CHECK:   store i8 %[[idx1]], {{i8\*|ptr}} %{{[0-9]+}}, align 1
+; CHECK:   store i8 %[[idx1]], {{i8\*|ptr}} %{{[0-9]+}}, align 1
 ; CHECK: invertmerge:
-; CHECK:   %[[phis:.+]] = load i8, {{i8\*|ptr}} %{{[0-9]+}}, align 1{{$}}
-; CHECK:   %[[arm:.+]] = load i8, {{i8\*|ptr}} %{{[0-9]+}}, align 1{{$}}
+; CHECK:   %[[phis:.+]] = load i8, {{i8\*|ptr}} %{{[0-9]+}}, align 1
+; CHECK:   %[[arm:.+]] = load i8, {{i8\*|ptr}} %{{[0-9]+}}, align 1
 ; CHECK-NEXT:   switch i8 %[[arm]], label %invert
 
-; Each predecessor of %merge in @latearms branches to %merge only: one store
-; per cache and iteration, which keeps the invariant group of its cache, as
-; does the load.
 ; CHECK-LABEL: define internal { double } @diffelatearms(
-; CHECK: armA:
-; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1
-; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1
-; CHECK-NEXT:   br label %merge
-; CHECK: armD:
-; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1
-; CHECK:   store i8 {{[0-3]}}, {{i8\*|ptr}} %{{[0-9]+}}, align 1
-; CHECK-NEXT:   br label %merge
+; CHECK: loop:
+; CHECK-NOT: store i8
+; CHECK: merge:
+; CHECK:   %[[idx2:.+]] = phi i8
+; CHECK:   store i8 %[[idx2]], {{i8\*|ptr}} %{{[0-9]+}}, align 1
+; CHECK:   store i8 %[[idx2]], {{i8\*|ptr}} %{{[0-9]+}}, align 1
 ; CHECK: invertmerge:
 ; CHECK:   load i8, {{i8\*|ptr}} %{{[0-9]+}}, align 1
 ; CHECK:   %[[arm2:.+]] = load i8, {{i8\*|ptr}} %{{[0-9]+}}, align 1

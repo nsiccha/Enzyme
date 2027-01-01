@@ -97,7 +97,7 @@ attributes #0 = { nounwind readnone willreturn "enzyme_math"="sqrt" "enzyme_shou
 ; CHECK-NEXT:   %[[idx:.+]] = select i1 %big, i8 {{[0-9]+}}, i8 {{[0-9]+}}
 ; CHECK-NEXT:   br label %invertexit
 ; CHECK: invertexit:
-; CHECK-NEXT:   %_cache.0 = phi i8 [ {{[0-9]+}}, %entry ], [ %[[idx]], %body ]
+; CHECK-NEXT:   %{{.+}} = phi i8 [ {{[0-9]+}}, %entry ], [ %[[idx]], %body ]
 ; CHECK-NOT:    @checked_sqrt
 ; CHECK:        br i1 %early, label %invertentry, label %staging
 ; CHECK: staging:

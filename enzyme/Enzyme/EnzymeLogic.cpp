@@ -7447,6 +7447,8 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
           gep = ib.CreateInBoundsGEP(tapeType, tapeMemory, Idxs, "");
         }
         auto storeinst = ib.CreateStore(VMap[v], gep);
+        if (recursive && !omp)
+          storeinst->setAlignment(getHeapTapeAlignment(storeinst->getAlign()));
         if (MDNode *MD = tapeTrueTypes[tapeSlots[i]])
           storeinst->setMetadata("enzyme_truetype", MD);
         PostCacheStore(storeinst, ib);
@@ -8485,6 +8487,7 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
                       aug.tapeType,
                       cast<PointerType>(tape->getType())->getAddressSpace()));
         auto truetape = bb.CreateLoad(aug.tapeType, tapep, "tapeld");
+        truetape->setAlignment(getHeapTapeAlignment(truetape->getAlign()));
         truetape->setMetadata("enzyme_mustcache",
                               MDNode::get(truetape->getContext(), {}));
         if (aug.tapeTrueType)
@@ -9349,6 +9352,8 @@ Function *EnzymeLogic::CreatePrimalAndGradient(
                                ->getAddressSpace()));
         LoadInst *truetape =
             BuilderZ.CreateLoad(augmenteddata->tapeType, tapep, "truetape");
+        if (!omp)
+          truetape->setAlignment(getHeapTapeAlignment(truetape->getAlign()));
         truetape->setMetadata("enzyme_mustcache",
                               MDNode::get(truetape->getContext(), {}));
         if (augmenteddata->tapeTrueType)
@@ -10242,6 +10247,8 @@ Function *EnzymeLogic::CreateForwardDiff(
               additionalValue, getUnqual(augmenteddata->tapeType));
           LoadInst *truetape =
               BuilderZ.CreateLoad(augmenteddata->tapeType, tapep, "truetape");
+          if (!omp)
+            truetape->setAlignment(getHeapTapeAlignment(truetape->getAlign()));
           truetape->setMetadata("enzyme_mustcache",
                                 MDNode::get(truetape->getContext(), {}));
           if (augmenteddata->tapeTrueType)
