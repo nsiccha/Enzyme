@@ -1517,46 +1517,28 @@ std::pair<const SCEV *, const SCEV *> CacheUtility::computeLoopLimit(Loop *L) {
       std::remove(ExitingBlocks.begin(), ExitingBlocks.end(), nullptr),
       ExitingBlocks.end());
 
-  // Compute the exit in the scenarios where an unreachable
-  // is not hit
+  // getExitingBlocks returns blocks inside the loop. LoopInfo builds the
+  // loop backwards from its backedges, so each of these blocks already has
+  // a path to the header within L. Searching for that path again can visit
+  // exponentially many paths through a chain of branches that rejoin.
   for (BasicBlock *ExitingBlock : ExitingBlocks) {
     assert(L->contains(ExitingBlock));
 
     ScalarEvolution::ExitLimit EL =
         SE.computeExitLimit(L, ExitingBlock, /*AllowPredicates*/ true);
 
-    bool seenHeaders = false;
-    SmallPtrSet<BasicBlock *, 4> Seen;
-    std::deque<BasicBlock *> Todo = {ExitingBlock};
-    while (Todo.size()) {
-      auto cur = Todo.front();
-      Todo.pop_front();
-      if (Seen.count(cur))
-        continue;
-      if (!L->contains(cur))
-        continue;
-      if (cur == L->getHeader()) {
-        seenHeaders = true;
-        break;
-      }
-      for (auto S : successors(cur)) {
-        Todo.push_back(S);
-      }
-    }
-    if (seenHeaders) {
-      // An exit whose exact count is unknown, such as a convergence check
-      // combined with an iteration bound, may still bound the loop through
-      // the symbolic or constant maximum of the exit limit.
-      if (const SCEV *ExitBound = exitIterationBound(SE, EL))
-        ExitBounds.emplace_back(ExitingBlock, ExitBound);
+    // An exit whose exact count is unknown, such as a convergence check
+    // combined with an iteration bound, may still bound the loop through
+    // the symbolic or constant maximum of the exit limit.
+    if (const SCEV *ExitBound = exitIterationBound(SE, EL))
+      ExitBounds.emplace_back(ExitingBlock, ExitBound);
 
-      if (MayExitMaxBECount == nullptr ||
-          EL.ExactNotTaken == SE.getCouldNotCompute())
-        MayExitMaxBECount = EL.ExactNotTaken;
+    if (MayExitMaxBECount == nullptr ||
+        EL.ExactNotTaken == SE.getCouldNotCompute())
+      MayExitMaxBECount = EL.ExactNotTaken;
 
-      if (EL.ExactNotTaken != MayExitMaxBECount) {
-        MayExitMaxBECount = SE.getCouldNotCompute();
-      }
+    if (EL.ExactNotTaken != MayExitMaxBECount) {
+      MayExitMaxBECount = SE.getCouldNotCompute();
     }
   }
   if (MayExitMaxBECount == nullptr) {
