@@ -6986,9 +6986,9 @@ public:
         return false;
 #endif
       default:
+        Value *toset = nullptr;
         if (!gutils->isConstantValue(&I)) {
-          Value *toset =
-              Constant::getNullValue(gutils->getShadowType(I.getType()));
+          toset = Constant::getNullValue(gutils->getShadowType(I.getType()));
           // The derivative would call a function through the null pointer.
           if (ID == Intrinsic::load_relative) {
             std::string s;
@@ -6998,35 +6998,36 @@ public:
                                                 gutils, Builder2))
               toset = shadow;
           }
-          setDiffe(&I, toset, Builder2);
         }
-        if (gutils->isConstantInstruction(&I))
-          return false;
-        if (ID == Intrinsic::umax || ID == Intrinsic::smax ||
-            ID == Intrinsic::abs || ID == Intrinsic::sadd_with_overflow ||
-            ID == Intrinsic::uadd_with_overflow ||
-            ID == Intrinsic::smul_with_overflow ||
-            ID == Intrinsic::umul_with_overflow ||
-            ID == Intrinsic::ssub_with_overflow ||
-            ID == Intrinsic::usub_with_overflow)
-          if (looseTypeAnalysis) {
+        if (!gutils->isConstantInstruction(&I)) {
+          bool isInteger =
+              ID == Intrinsic::umax || ID == Intrinsic::smax ||
+              ID == Intrinsic::abs || ID == Intrinsic::sadd_with_overflow ||
+              ID == Intrinsic::uadd_with_overflow ||
+              ID == Intrinsic::smul_with_overflow ||
+              ID == Intrinsic::umul_with_overflow ||
+              ID == Intrinsic::ssub_with_overflow ||
+              ID == Intrinsic::usub_with_overflow;
+          if (isInteger && looseTypeAnalysis) {
             EmitWarning("CannotDeduceType", I,
                         "failed to deduce type of intrinsic ", I);
-            return false;
+          } else {
+            std::string s;
+            llvm::raw_string_ostream ss(s);
+            ss << "cannot handle (forward) unknown intrinsic\n";
+            if (Intrinsic::isOverloaded(ID))
+              ss << Intrinsic::getName(ID, ArrayRef<Type *>(),
+                                       gutils->oldFunc->getParent(), nullptr);
+            else
+              ss << Intrinsic::getName(ID);
+            ss << "\n" << I;
+            EmitNoDerivativeError(ss.str(), I, gutils, Builder2);
           }
-        std::string s;
-        llvm::raw_string_ostream ss(s);
-        if (Intrinsic::isOverloaded(ID))
-          ss << "cannot handle (forward) unknown intrinsic\n"
-             << Intrinsic::getName(ID, ArrayRef<Type *>(),
-                                   gutils->oldFunc->getParent(), nullptr)
-             << "\n"
-             << I;
-        else
-          ss << "cannot handle (forward) unknown intrinsic\n"
-             << Intrinsic::getName(ID) << "\n"
-             << I;
-        EmitNoDerivativeError(ss.str(), I, gutils, Builder2);
+        }
+        // This erases the placeholder of the shadow, where Builder2 inserts.
+        // An error handler that emits code needs that position, so it is last.
+        if (toset)
+          setDiffe(&I, toset, Builder2);
         return false;
       }
       return false;
