@@ -191,11 +191,11 @@ func.func @dremf(%x: f64, %y: f64, %dr: f64) -> (f64, f64) {
 }
 
 // CHECK: func.func private @differemf(%[[x:.+]]: f64, %[[y:.+]]: f64, %[[dr:.+]]: f64) -> (f64, f64) {
-// CHECK-NEXT:    %[[div:.+]] = arith.divf %[[x]], %[[y]] fastmath<fast> : f64
-// CHECK-NEXT:    %[[abs:.+]] = math.absf %[[div]] fastmath<fast> : f64
-// CHECK-NEXT:    %[[floor:.+]] = math.floor %[[abs]] fastmath<fast> : f64
-// CHECK-NEXT:    %[[cs:.+]] = math.copysign %[[floor]], %[[div]] fastmath<fast> : f64
-// CHECK-NEXT:    %[[neg:.+]] = arith.negf %[[cs]] fastmath<fast> : f64
+// CHECK-NEXT:    %[[rem:.+]] = arith.remf %[[x]], %[[y]] fastmath<fast> : f64
+// CHECK-NEXT:    %[[sub:.+]] = arith.subf %[[x]], %[[rem]] fastmath<fast> : f64
+// CHECK-NEXT:    %[[div:.+]] = arith.divf %[[sub]], %[[y]] fastmath<fast> : f64
+// CHECK-NEXT:    %[[round:.+]] = math.round %[[div]] fastmath<fast> : f64
+// CHECK-NEXT:    %[[neg:.+]] = arith.negf %[[round]] fastmath<fast> : f64
 // CHECK-NEXT:    %[[dy:.+]] = arith.mulf %[[dr]], %[[neg]] fastmath<fast> : f64
 // CHECK-NEXT:    return %[[dr]], %[[dy]] : f64, f64
 // CHECK-NEXT:  }

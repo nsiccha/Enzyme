@@ -280,6 +280,7 @@ def CbrtF : MathInst<"CbrtOp">;
 def CopySignF : MathInst<"CopySignOp">;
 def IsNanF : MathInst<"IsNaNOp">;
 def FloorF : MathInst<"FloorOp">;
+def RoundF : MathInst<"RoundOp">;
 def RsqrtF : MathInst<"RsqrtOp">;
 def SincosSinF : Inst<"SincosOp", "math", ".getSin()">;
 def SincosCosF : Inst<"SincosOp", "math", ".getCos()">;

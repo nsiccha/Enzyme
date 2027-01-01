@@ -79,11 +79,14 @@ def : MLIRDerivative<"arith", "MinimumFOp", (Op $x, $y),
                             (DiffeRet)))
                     ]>;
 
+// The whole number n of r = x - n * y comes from the exact remainder r. The
+// rounded quotient x / y can reach the next whole number: 1 / 0.1 is 10, but the
+// remainder of 1 and 0.1 is 1 - 9 * 0.1.
 def : MLIRDerivative<"arith", "RemFOp", (Op $x, $y),
                     [
                       (DiffeRet),
                       (CheckedMulF (DiffeRet),
-                        (NegF (CopySignF (FloorF (AbsF (DivF $x, $y):$div)), $div)))
+                        (NegF (RoundF (DivF (SubF $x, (RemF $x, $y)), $y))))
                     ]
                   >;
 
