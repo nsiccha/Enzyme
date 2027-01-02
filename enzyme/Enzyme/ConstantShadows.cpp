@@ -47,6 +47,23 @@
 using namespace llvm;
 using namespace llvm::PatternMatch;
 
+// LLVM 24 calls setPRE setScalarPRE. The overload that takes an int is chosen
+// where the new name exists.
+template <typename Options>
+static auto withoutScalarPRE(Options &O, int)
+    -> decltype(O.setScalarPRE(false)) {
+  return O.setScalarPRE(false);
+}
+template <typename Options>
+static auto withoutScalarPRE(Options &O, long) -> decltype(O.setPRE(false)) {
+  return O.setPRE(false);
+}
+static GVNPass gvnWithoutPRE() {
+  GVNOptions Options;
+  Options.setLoadPRE(false);
+  return GVNPass(withoutScalarPRE(Options, 0));
+}
+
 namespace {
 /// A pointer to memory that is constant, and its shadow, which is the same.
 struct Pair {
@@ -180,13 +197,13 @@ SmallVector<std::pair<BasicBlockEdge, Pair>, 4>
 equalEdges(Function &F, ArrayRef<Pair> Pairs) {
   SmallVector<std::pair<BasicBlockEdge, Pair>, 4> Edges;
   for (BasicBlock &BB : F) {
-    auto Br = dyn_cast<BranchInst>(BB.getTerminator());
-    if (!Br || !Br->isConditional() ||
+    Instruction *Br = BB.getTerminator();
+    if (!Br || !isConditionalBranch(Br) ||
         Br->getSuccessor(0) == Br->getSuccessor(1))
       continue;
     for (bool Is : {true, false}) {
       SmallVector<Pair, 2> Equal;
-      impliedPairs(Br->getCondition(), Is, Pairs, Equal);
+      impliedPairs(getBranchCondition(Br), Is, Pairs, Equal);
       for (const Pair &P : Equal)
         Edges.push_back({{&BB, Br->getSuccessor(Is ? 0 : 1)}, P});
     }
@@ -334,10 +351,10 @@ void markComparedStores(Function &F, ArrayRef<Pair> Pairs) {
     };
     SmallVector<BasicBlockEdge, 2> Edges;
     for (BasicBlock &BB : F)
-      if (auto Br = dyn_cast<BranchInst>(BB.getTerminator()))
-        if (Br->isConditional() && Br->getSuccessor(0) != Br->getSuccessor(1))
+      if (Instruction *Br = BB.getTerminator())
+        if (isConditionalBranch(Br) && Br->getSuccessor(0) != Br->getSuccessor(1))
           for (bool Is : {true, false})
-            if (implied(Br->getCondition(), Is))
+            if (implied(getBranchCondition(Br), Is))
               Edges.push_back({&BB, Br->getSuccessor(Is ? 0 : 1)});
     auto depends = [&](Value *Stored) {
       SmallVector<Value *, 8> Todo = {Stored};
@@ -396,12 +413,12 @@ void markWritesByTape(Function &F, unsigned Tape) {
   DominatorTree DT(F);
   auto None = MDNode::get(F.getContext(), {});
   for (BasicBlock &BB : F) {
-    auto Br = dyn_cast<BranchInst>(BB.getTerminator());
-    if (!Br || !Br->isConditional() ||
+    Instruction *Br = BB.getTerminator();
+    if (!Br || !isConditionalBranch(Br) ||
         Br->getSuccessor(0) == Br->getSuccessor(1) ||
-        !isKeptAnswer(Br->getCondition()))
+        !isKeptAnswer(getBranchCondition(Br)))
       continue;
-    for (BasicBlock *Next : Br->successors())
+    for (BasicBlock *Next : llvm::successors(&BB))
       for (BasicBlock &To : F)
         if (DT.dominates(BasicBlockEdge(&BB, Next), &To))
           for (Instruction &I : To)
@@ -433,7 +450,7 @@ SmallVector<WeakTrackingVH, 4> compareAsPrimal(Function &F,
   for (Value *V : Derived)
     if (auto I = dyn_cast<Instruction>(V)) {
       Instruction *Copy = I->clone();
-      Copy->insertBefore(I);
+      insertBeforeInst(Copy, I);
       Twins[I] = Copy;
       Copies.push_back(Copy);
     }
@@ -824,7 +841,7 @@ findConstantShadowUses(Function &F, Function &Rule, Function *Augmented,
   // Leave only what the rule does if the comparisons say so.
   for (int i = 0; i < 2; i++) {
     run(EarlyCSEPass());
-    run(GVNPass(GVNOptions().setPRE(false).setLoadPRE(false)));
+    run(gvnWithoutPRE());
     run(SimplifyCFGPass());
   }
   removeUnreachableBlocks(*Flat);

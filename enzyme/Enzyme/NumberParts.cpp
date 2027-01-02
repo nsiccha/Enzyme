@@ -273,7 +273,7 @@ static Value *wholeNumber(BitCastInst *BC, ByteSources &sources,
   B.SetCurrentDebugLocation(BC->getDebugLoc());
   auto AS = cast<PointerType>(ptr->getType())->getAddressSpace();
   auto load = B.CreateAlignedLoad(
-      T, B.CreatePointerCast(ptr, PointerType::get(T, AS)), lowest->getAlign());
+      T, B.CreatePointerCast(ptr, getPointerType(T, AS)), lowest->getAlign());
   load->setAAMetadata(commonTags(loads));
   return load;
 }
@@ -358,7 +358,7 @@ static bool mergeStoredParts(BasicBlock &BB, ByteSources &sources,
     auto AS = cast<PointerType>(ptr->getType())->getAddressSpace();
     auto store = B.CreateAlignedStore(
         number,
-        B.CreatePointerCast(ptr, PointerType::get(number->getType(), AS)),
+        B.CreatePointerCast(ptr, getPointerType(number->getType(), AS)),
         lowest->getAlign());
     store->setAAMetadata(commonTags(parts));
     SmallVector<WeakTrackingVH, 8> values;

@@ -1618,8 +1618,13 @@ static bool mayUseShadowsInReverse(const CallBase &call,
     if (call.hasFnAttr(mark) || hasMetadata(&call, mark))
       return true;
   for (auto &I : instructions(*F)) {
+#if LLVM_VERSION_MAJOR >= 24
+    if (isa<PseudoProbeInst>(&I))
+      continue;
+#else
     if (I.isDebugOrPseudoInst())
       continue;
+#endif
     if (budget == 0)
       return true;
     --budget;

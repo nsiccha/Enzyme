@@ -5827,7 +5827,7 @@ static bool joinGCPreserveExits(CallInst *Begin, ArrayRef<CallInst *> Ends,
     }
   }
 
-  Live.front()->moveBefore(Join->getTerminator());
+  moveBeforeInst(Live.front(), Join->getTerminator());
   for (auto *End : ArrayRef<CallInst *>(Live).drop_front())
     End->eraseFromParent();
   return true;
@@ -6032,7 +6032,7 @@ static bool CanonicalizeGCPreserveEnds(Function &F,
     if (Result == MergeResult::Failed || Result == MergeResult::NoMergePoint) {
       if (auto *Anchor = earliestGCPreserveBlock(Begin, *DT)) {
         auto *Next = Begin->getNextNode();
-        Begin->moveBefore(Anchor->getTerminator());
+        moveBeforeInst(Begin, Anchor->getTerminator());
         if (!PDT)
           PDT = std::make_unique<AbortIgnoringPostDom>(F, Unreachable);
         Split = false;
@@ -6042,7 +6042,7 @@ static bool CanonicalizeGCPreserveEnds(Function &F,
           PDT.reset();
         }
         if (Result == MergeResult::Failed || Result == MergeResult::NoMergePoint)
-          Begin->moveBefore(Next);
+          moveBeforeInst(Begin, Next);
         else
           changed = true;
       }
@@ -6490,9 +6490,14 @@ class MixedCallSplitter {
         call.hasFnAttr(Attribute::AllocSize))
       return false;
     auto name = called.getName();
+#if LLVM_VERSION_MAJOR >= 24
+    bool isLibFunc = TLI.getLibFunc(name) != NotLibFunc;
+#else
     LibFunc known;
+    bool isLibFunc = TLI.getLibFunc(name, known);
+#endif
     if (name.contains("__enzyme") || startsWith(name, "enzyme_wrapmpi$$") ||
-        customCallHandlers.count(name) || TLI.getLibFunc(name, known))
+        customCallHandlers.count(name) || isLibFunc)
       return false;
     for (auto attrs : {called.getAttributes(), call.getAttributes()})
       for (unsigned i : attrs.indexes())
@@ -6892,7 +6897,7 @@ class MixedCallSplitter {
     auto entry = cast<BasicBlock>(VMap[&F.getEntryBlock()]);
     auto into = &*entry->getFirstInsertionPt();
     while (!setup->empty())
-      setup->front().moveBefore(into);
+      moveBeforeInst(&setup->front(), into);
     setup->eraseFromParent();
     for (auto &[whole, pieces] : joined)
       useDirectly(whole, *pieces);

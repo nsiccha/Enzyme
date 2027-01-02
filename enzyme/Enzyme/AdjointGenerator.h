@@ -5016,11 +5016,10 @@ public:
     using namespace llvm;
     auto preheader = L->getLoopPreheader();
     auto guard = preheader ? preheader->getSinglePredecessor() : nullptr;
-    auto branch =
-        guard ? dyn_cast<BranchInst>(guard->getTerminator()) : nullptr;
-    if (!branch || !branch->isConditional())
+    Instruction *branch = guard ? guard->getTerminator() : nullptr;
+    if (!branch || !isConditionalBranch(branch))
       return {nullptr, SkippedIf::Unknown};
-    auto cmp = dyn_cast<ICmpInst>(branch->getCondition());
+    auto cmp = dyn_cast<ICmpInst>(getBranchCondition(branch));
     auto limit = cmp ? dyn_cast<ConstantInt>(cmp->getOperand(1)) : nullptr;
     if (!limit ||
         withoutExtensions(gutils->OrigSE->getSCEV(cmp->getOperand(0))) != count)
@@ -5085,8 +5084,8 @@ public:
       return false;
     // A negative trip count skips all the stores, but multiplying it by
     // the element size can wrap to a small positive transfer length.
-    auto branch = cast<BranchInst>(guard.first->getTerminator());
-    range.condition = branch->getCondition();
+    const Instruction *branch = guard.first->getTerminator();
+    range.condition = getBranchCondition(branch);
     range.onTrue = branch->getSuccessor(0) == L->getLoopPreheader();
     return true;
   }
